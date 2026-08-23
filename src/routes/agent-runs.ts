@@ -3,7 +3,7 @@
 
 import { Router, Request, Response } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
-import { x402Available, x402Guard } from '../services/x402'
+import { x402Available, x402Satisfied } from '../services/x402'
 import { canAccessAgent, resolveAccessSubject } from '../services/agent-access'
 import { getPool } from '../lib/db'
 import { decryptApiKey } from '../lib/crypto'
@@ -15,11 +15,11 @@ import { recordUsage } from '../services/usage'
 const router = Router()
 
 // POST /api/v1/agent/runs — SSE streaming agent conversation
-// When x402 is enabled, unsubscribed callers get HTTP 402 + payment headers.
-router.post('/runs', (req: Request, res: Response, next: () => void) => {
-  if (x402Available()) x402Guard(req, res, next)
-  else next()
-}, async (req: Request, res: Response) => {
+// x402 pay-per-request applies ONLY to conversations targeting an UNSUBSCRIBED
+// agent (hasAgentId && !hasInline && no subscription). Pure-inline requests and
+// subscribed/owned-agent conversations are never charged — the gate is applied
+// in the handler after the access check, not as a blanket middleware.
+router.post('/runs', async (req: Request, res: Response) => {
   const { agentId, message, enableMemory, contextBudget, history, prompt, skills, tenantKeyId } = req.body
   const tenantAddress = req.tenant?.walletAddress || 'unknown'
   const endUserId = req.headers['x-end-user-id'] as string || undefined
@@ -56,14 +56,25 @@ router.post('/runs', (req: Request, res: Response, next: () => void) => {
   }
 
   // Access boundary: chat only with agents the caller owns or is subscribed to.
-  // Callers who paid through x402 (per-request) are exempt (x402Guard marked them).
-  // B-end (partner) callers may proxy an end-user's subscription via X-End-User-Id.
+  // Pure-inline requests (no agentId) skip the boundary entirely. When x402 is
+  // enabled, a caller with no subscription to a target agent may still pay
+  // per-request (x402 balance / PAYMENT-SIGNATURE / X-PAYMENT) — that gate runs
+  // ONLY in this unsubscribed branch, so inline and subscribed conversations are
+  // never charged or 402'd. B-end (partner) callers may proxy an end-user's
+  // subscription via X-End-User-Id.
   const isPaidThrough = (req as any).x402Access === true
   const accessSubject = resolveAccessSubject(tenantAddress, req.tenant?.kind, endUserId)
   if (hasAgentId && !hasInline && !isPaidThrough && accessSubject && accessSubject !== 'unknown') {
     const ok = await canAccessAgent(accessSubject, Number(agentId))
     if (!ok) {
-      return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
+      // Not subscribed: allow pay-per-request only when x402 is enabled.
+      // x402Satisfied replies HTTP 402 itself when the caller can't pay.
+      if (!x402Available() || !(await x402Satisfied(req, res))) {
+        if (!res.headersSent) {
+          return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
+        }
+        return // 402 already sent by the x402 gate
+      }
     }
   }
 

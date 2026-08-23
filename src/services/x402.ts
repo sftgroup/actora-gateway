@@ -50,70 +50,84 @@ export async function deduct(address: string, amount = priceWei()): Promise<bool
 }
 
 /**
- * Express middleware for pay-per-request endpoints. Resolution order:
+ * Core x402 pay-per-request gate for a single request. Resolution order:
  *   1. `PAYMENT-SIGNATURE` (x402 v2, EIP-712 + native verifyOnly)
  *   2. `X-PAYMENT: <txHash>` (v1, verify-and-allow)
  *   3. ledger balance → deduct one unit
  *   4. reply HTTP 402 with the v2 challenge headers
  * `identity` is the charging dimension for the balance path (e.g. tenant
  * api-key holder / end user).
+ *
+ * @returns `true` when the request is paid through (also sets `req.x402Access`
+ *          so downstream business checks can exempt the caller), or `false`
+ *          after replying HTTP 402 with the payment challenge.
  */
-export function x402Guard(req: Request, res: any, next: (err?: unknown) => void) {
+export async function x402Satisfied(req: Request, res: any): Promise<boolean> {
   const chain = resolveChain()
   const headerPayment = String(req.headers['x-payment'] ?? '')
   const sigHeader = String(req.headers['payment-signature'] ?? '')
 
-  ;(async () => {
-    // ── v2: PAYMENT-SIGNATURE (EIP-712 proof + native verifyOnly tx) ───────
-    if (sigHeader && paymentsService.x402) {
-      const expected = paymentsService.x402.paymentRequired(String(req.originalUrl))
-      const result = await paymentsService.x402.verifyPaymentSignature(sigHeader, expected)
-      if (result && (await paymentsService.deduct(result.payer, result.settledAmount))) {
-        res.set('payment-response', encodeHeader({
-          status: 'success',
-          reference: `req:${randomUUID()}`,
-          settledAmount: result.settledAmount.toString(),
-          network: paymentsService.x402.network(),
-          payer: result.payer,
-        }))
-        log.info(`x402Guard allow via PAYMENT-SIGNATURE (scheme=${result.accepted.scheme}, amount=${result.settledAmount}, payer=${result.payer.slice(0, 10)})`)
-        // Mark paid-through so downstream access checks (e.g. agent-runs) exempt this caller
-        ;(req as any).x402Access = true
-        next()
-        return
-      }
-      log.warn('x402Guard rejected PAYMENT-SIGNATURE')
-    }
-    // ── v1: X-PAYMENT ──────────────────────────────────────────────────────
-    if (headerPayment) {
-      const credited = await verifyAndCredit(headerPayment, chain)
-      if (credited !== null) {
-        log.info(`x402Guard allow via X-PAYMENT (tx=${headerPayment})`)
-        ;(req as any).x402Access = true
-        next()
-        return
-      }
-    }
-    const identity = (String(req.headers['x-end-user-id'] ?? '') || String((req as any).user?.address ?? '')).toLowerCase()
-    if (!identity) {
-      paymentRequired(res, chain, String(req.originalUrl))
-      res.json({ error: 'Payment required' })
-      return
-    }
-    const balance = await balanceOf(identity)
-    if (balance >= priceWei() && (await deduct(identity))) {
-      log.info(`x402Guard allow via balance (identity=${identity}, remaining=${(balance - priceWei()).toString()})`)
+  // ── v2: PAYMENT-SIGNATURE (EIP-712 proof + native verifyOnly tx) ───────
+  if (sigHeader && paymentsService.x402) {
+    const expected = paymentsService.x402.paymentRequired(String(req.originalUrl))
+    const result = await paymentsService.x402.verifyPaymentSignature(sigHeader, expected)
+    if (result && (await paymentsService.deduct(result.payer, result.settledAmount))) {
+      res.set('payment-response', encodeHeader({
+        status: 'success',
+        reference: `req:${randomUUID()}`,
+        settledAmount: result.settledAmount.toString(),
+        network: paymentsService.x402.network(),
+        payer: result.payer,
+      }))
+      log.info(`x402Guard allow via PAYMENT-SIGNATURE (scheme=${result.accepted.scheme}, amount=${result.settledAmount}, payer=${result.payer.slice(0, 10)})`)
+      // Mark paid-through so downstream access checks (e.g. agent-runs) exempt this caller
       ;(req as any).x402Access = true
-      next()
-      return
+      return true
     }
-    log.info(`x402Guard 402 (identity=${identity || 'unknown'}, balance=${balance.toString()})`)
+    log.warn('x402Guard rejected PAYMENT-SIGNATURE')
+  }
+  // ── v1: X-PAYMENT ──────────────────────────────────────────────────────
+  if (headerPayment) {
+    const credited = await verifyAndCredit(headerPayment, chain)
+    if (credited !== null) {
+      log.info(`x402Guard allow via X-PAYMENT (tx=${headerPayment})`)
+      ;(req as any).x402Access = true
+      return true
+    }
+  }
+  const identity = (String(req.headers['x-end-user-id'] ?? '') || String((req as any).user?.address ?? '')).toLowerCase()
+  if (!identity) {
     paymentRequired(res, chain, String(req.originalUrl))
     res.json({ error: 'Payment required' })
-  })().catch((err) => {
-    log.error(`x402Guard failed: ${(err as Error).message}`)
-    next(err)
-  })
+    return false
+  }
+  const balance = await balanceOf(identity)
+  if (balance >= priceWei() && (await deduct(identity))) {
+    log.info(`x402Guard allow via balance (identity=${identity}, remaining=${(balance - priceWei()).toString()})`)
+    ;(req as any).x402Access = true
+    return true
+  }
+  log.info(`x402Guard 402 (identity=${identity || 'unknown'}, balance=${balance.toString()})`)
+  paymentRequired(res, chain, String(req.originalUrl))
+  res.json({ error: 'Payment required' })
+  return false
+}
+
+/**
+ * Express middleware for pay-per-request endpoints. Thin wrapper around
+ * `x402Satisfied` — keeps the classic middleware signature for endpoints that
+ * gate the whole route (e.g. `/api/v1/x402/echo`).
+ */
+export function x402Guard(req: Request, res: any, next: (err?: unknown) => void) {
+  x402Satisfied(req, res)
+    .then((ok) => {
+      if (ok) next()
+      // else: HTTP 402 was already sent by the gate
+    })
+    .catch((err) => {
+      log.error(`x402Guard failed: ${(err as Error).message}`)
+      next(err)
+    })
 }
 
 /** Check x402 availability: enabled + pay-to wallet configured. */
