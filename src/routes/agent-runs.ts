@@ -16,13 +16,8 @@ const router = Router()
 
 // POST /api/v1/agent/runs — SSE streaming agent conversation
 // When x402 is enabled, unsubscribed callers get HTTP 402 + payment headers.
-// B-end (partner) tenants are exempt: the partner platform (e.g. AItrader) pays
-// for conversation centrally — it brings its own LLM key (byok, never charged
-// against tenant quota) and settles with AgentX at the tenant level. End-users
-// of the partner platform are ordinary app users and never touch the chain or
-// an x402 wallet, so per-end-user pay-per-call does not apply to them.
 router.post('/runs', (req: Request, res: Response, next: () => void) => {
-  if (x402Available() && req.tenant?.kind !== 'partner') x402Guard(req, res, next)
+  if (x402Available()) x402Guard(req, res, next)
   else next()
 }, async (req: Request, res: Response) => {
   const { agentId, message, enableMemory, contextBudget, history, prompt, skills, tenantKeyId } = req.body
