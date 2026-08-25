@@ -155,8 +155,9 @@ router.post('/tasks/:id/retry', async (req: Request, res: Response) => {
 
 // ── Session Key engine info for the end-user frontend ──────────────────────
 // AItrader REQ-2 配套：供前端获知 Session Key 自动扣费能力是否启用、链、chainId
-// 及浏览器可直连的引擎 baseUrl（nonce / createSession 为公开 + EIP-712 验签端点，
-// 私钥不经 Gateway）。未启用时 enabled=false，前端隐藏授权入口。
+// 及引擎 baseUrl（前端仅直连公开 nonce；创建会话经本路由 /session-key/create 代理，
+// 因引擎 /sessions 需 Bearer token，私钥不经 Gateway）。未启用时 enabled=false，
+// 前端隐藏授权入口。
 router.get('/session-key/info', async (req: Request, res: Response) => {
   try {
     const enabled = isUserSessionPayerEnabled()
@@ -169,6 +170,40 @@ router.get('/session-key/info', async (req: Request, res: Response) => {
   } catch (err: any) {
     console.error('[a2a] session-key/info error:', err.message)
     res.status(500).json({ error: 'Failed to get session-key info' })
+  }
+})
+
+// ── Session Key createSession proxy（AItrader REQ-1 配套）─────────────────
+// 引擎 /api/v1/sessions（含 POST 创建）要求 Bearer API token（仅 /health、/nonce
+// 公开），token 属服务端机密、不能下发浏览器。前端先把 EIP-712 签名 + 会话密钥
+// 发到本端点，由 Gateway 携带 Bearer 转发引擎；引擎仍以 EIP-712 验签把关
+// （签名绑定 userId / contracts / 限额），因此本端点无需额外鉴权即可安全开放。
+// 响应原样透传引擎（含 data 包裹与 DUPLICATE_SESSION 等错误结构）。
+router.post('/session-key/create', async (req: Request, res: Response) => {
+  try {
+    if (!isUserSessionPayerEnabled()) {
+      res.status(400).json({ error: 'Session Key 能力未启用' })
+      return
+    }
+    const body = req.body
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'Invalid body' })
+      return
+    }
+    const engineRes = await fetch(`${config.sessionKeyServerUrl}/api/v1/sessions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(config.sessionKeyApiToken ? { Authorization: `Bearer ${config.sessionKeyApiToken}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    })
+    const json = await engineRes.json().catch(() => ({}))
+    res.status(engineRes.status).json(json)
+  } catch (err: any) {
+    console.error('[a2a] session-key/create proxy error:', err.message)
+    res.status(502).json({ error: 'Session Key 引擎请求失败' })
   }
 })
 
