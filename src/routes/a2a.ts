@@ -9,9 +9,11 @@
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { config } from '../config'
 import { paymentsService } from '../services/payments'
 import { getWorkerStatus } from '../services/a2a-worker'
 import { emitA2ATaskEvent, subscribeA2ATaskEvents, getA2ATaskEvent } from '../services/a2a-events'
+import { isUserSessionPayerEnabled } from '../services/user-session-payer'
 
 const router = Router()
 
@@ -97,6 +99,79 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
   }
 })
 
+// ── Retry an awaiting_payment task after Session Key authorization ─────────
+// AItrader REQ-1 配套：用户授权并一次性 fund x402-pay Session Key 后，任务仍在
+// awaiting_payment（ledger 尚未入账）。本端点不做扣费，仅将任务回 processing，
+// 由 a2a-worker 重放：canAccessAgentOrPay 余额不足 → session-key 分支自动代签
+// 转账 payTo → verify 入账 → 原 refId 扣费放行。无可用会话则再次挂起（不静默失败）。
+// 调用者：payment_payer（X-End-User-Id: 0x…）本人 或 Admin（X-Admin-Key）。
+router.post('/tasks/:id/retry', async (req: Request, res: Response) => {
+  try {
+    const taskId = parseInt(req.params.id)
+    if (!taskId || isNaN(taskId)) {
+      res.status(400).json({ error: 'Invalid task id' })
+      return
+    }
+
+    const caller = (String(req.headers['x-end-user-id'] ?? '')).toLowerCase()
+    const adminKey = String(req.headers['x-admin-key'] ?? '').replace(/^Bearer\s+/i, '')
+    const isAdmin = Boolean(adminKey && process.env.ADMIN_KEY && adminKey === process.env.ADMIN_KEY)
+
+    const pool = getPool()
+    const { rows } = await pool.query(
+      `SELECT task_id, status, payment_payer FROM a2a_task_results WHERE task_id = $1`,
+      [taskId]
+    )
+    if (rows.length === 0) {
+      res.status(404).json({ error: 'Task not found', taskId })
+      return
+    }
+    const task = rows[0]
+    if (Number(task.status) !== 4) {
+      res.status(409).json({ error: `Task is not awaiting payment (status=${task.status})`, taskId })
+      return
+    }
+    if (!isAdmin && (!task.payment_payer || caller !== String(task.payment_payer).toLowerCase())) {
+      res.status(403).json({ error: 'Only the task payer or an admin can retry this task', taskId })
+      return
+    }
+
+    // 回 processing（不扣费，保留 payment 字段供重挂起展示）；清 payment_pending_since
+    // 避免 24h 超时扫描误杀重放中的任务。
+    await pool.query(
+      `UPDATE a2a_task_results SET status = 1, error_message = NULL, payment_pending_since = NULL
+       WHERE task_id = $1`,
+      [taskId]
+    )
+    emitA2ATaskEvent({ type: 'status', taskId, status: 1, ts: Date.now() })
+
+    console.log(`[a2a] retry task #${taskId}: re-activating for session-key auto-pay replay`)
+    res.json({ retried: true, taskId })
+  } catch (err: any) {
+    console.error('[a2a] retry error:', err.message)
+    res.status(500).json({ error: 'Failed to retry task' })
+  }
+})
+
+// ── Session Key engine info for the end-user frontend ──────────────────────
+// AItrader REQ-2 配套：供前端获知 Session Key 自动扣费能力是否启用、链、chainId
+// 及浏览器可直连的引擎 baseUrl（nonce / createSession 为公开 + EIP-712 验签端点，
+// 私钥不经 Gateway）。未启用时 enabled=false，前端隐藏授权入口。
+router.get('/session-key/info', async (req: Request, res: Response) => {
+  try {
+    const enabled = isUserSessionPayerEnabled()
+    res.json({
+      enabled,
+      chain: config.sessionKeyChain,
+      chainId: config.sessionKeyChainId,
+      baseUrl: config.sessionKeyPublicUrl || config.sessionKeyServerUrl,
+    })
+  } catch (err: any) {
+    console.error('[a2a] session-key/info error:', err.message)
+    res.status(500).json({ error: 'Failed to get session-key info' })
+  }
+})
+
 // ── SSE: task status event stream ──────────────────────────────────────────
 // GET /api/v1/a2a/tasks/:id/events — replays the current DB status (if any)
 // then streams live status transitions (awaiting_payment / completed / failed
@@ -122,12 +197,19 @@ router.get('/tasks/:id/events', async (req: Request, res: Response) => {
       const { rows } = await pool.query(
         `SELECT task_id, status, output_data, error_message,
                 payment_payer, payment_amount_wei, payment_pay_to,
-                payment_target_agent_id, payment_ref
+                payment_target_agent_id, payment_ref, payment_pay_options
          FROM a2a_task_results WHERE task_id = $1`,
         [taskId]
       )
       if (rows.length > 0) {
         const r = rows[0]
+        let payOptions: { prepay: boolean; sessionKey: boolean } | undefined
+        if (typeof r.payment_pay_options === 'object' && r.payment_pay_options !== null) {
+          payOptions = {
+            prepay: Boolean(r.payment_pay_options.prepay),
+            sessionKey: Boolean(r.payment_pay_options.sessionKey),
+          }
+        }
         const ev = {
           type: 'status' as const,
           taskId,
@@ -138,6 +220,7 @@ router.get('/tasks/:id/events', async (req: Request, res: Response) => {
             payer: String(r.payment_payer ?? ''), payTo: String(r.payment_pay_to ?? ''),
             priceWei: String(r.payment_amount_wei ?? ''), targetAgentId: Number(r.payment_target_agent_id ?? 0),
             ref: String(r.payment_ref ?? ''),
+            ...(payOptions ? { payOptions } : {}),
           } : undefined,
           ts: Date.now(),
         }

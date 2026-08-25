@@ -102,6 +102,19 @@ export const config = {
   mpcServerUrl: process.env.MPC_SERVER_URL || '',
   mpcApiKey: process.env.MPC_API_KEY || '',
 
+  // ── User Session Key auto-pay（AItrader REQ-1）────────────────────────────
+  // 端用户授权 x402-pay Session Key 后，A2A 委派余额不足时经 infraX session-key 引擎
+  // 自动代签转账 payTo 补足 ledger。依赖引擎（projects/session-key）部署并配置
+  // SESSION_KEY_SERVER_URL；未配置时能力禁用，A2A 委派余额不足走现状人工付款。
+  // 仅 EOA payTo 路径可用（未配置 escrow，见 user-session-payer.ts）。
+  sessionKeyServerUrl: process.env.SESSION_KEY_SERVER_URL || '',
+  sessionKeyApiToken: process.env.SESSION_KEY_API_TOKEN || '',
+  sessionKeyChain: process.env.SESSION_KEY_CHAIN || 'oxachain',
+  /** 浏览器可直连的引擎 baseUrl（创建会话等公开端点用）；缺省回退 SESSION_KEY_SERVER_URL。 */
+  sessionKeyPublicUrl: process.env.SESSION_KEY_PUBLIC_URL || '',
+  /** oxachain 链 ID（EIP-712 签名域 chainId）。 */
+  sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 19505),
+
   // ── Stablecoin accept/verify (P3, x402 rail) ─────────────────────────────
   // When configured, the x402 v2 challenge also advertises an `exact` accept
   // paid in the token; verification scans the token's Transfer event.

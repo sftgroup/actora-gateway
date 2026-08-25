@@ -16,6 +16,8 @@ export interface A2ATaskPaymentInfo {
   priceWei: string
   targetAgentId: number
   ref: string
+  /** AItrader REQ-2：任务挂起时可用的付款选项，供前端渲染支付引导。 */
+  payOptions?: { prepay: boolean; sessionKey: boolean }
 }
 
 export interface A2ATaskEvent {

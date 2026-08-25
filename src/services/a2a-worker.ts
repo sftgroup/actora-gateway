@@ -36,6 +36,7 @@ import { decryptApiKey } from '../lib/crypto'
 import { canAccessAgent, filterAccessibleAgents } from './agent-access'
 import { canAccessAgentOrPay } from './agent-access-pay'
 import { tryAutoPayForDelegation } from './agent-payer'
+import { trySessionKeyPayForDelegation, isUserSessionPayerEnabled } from './user-session-payer'
 import { emitA2ATaskEvent } from './a2a-events'
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -66,8 +67,10 @@ export class AwaitingPaymentError extends Error {
   payTo: string
   priceWei: string
   refId: string
+  /** AItrader REQ-2：挂起时可用的付款选项（预存 + Session Key 自动扣费）。 */
+  payOptions: { prepay: boolean; sessionKey: boolean }
 
-  constructor(opts: { rootTaskId: number; payer: string; targetAgentId: number; payTo: string; priceWei: string; refId: string }) {
+  constructor(opts: { rootTaskId: number; payer: string; targetAgentId: number; payTo: string; priceWei: string; refId: string; payOptions?: { prepay: boolean; sessionKey: boolean } }) {
     super(`A2A delegation to Agent #${opts.targetAgentId} requires payment (${opts.priceWei} wei to ${opts.payTo})`)
     this.name = 'AwaitingPaymentError'
     this.rootTaskId = opts.rootTaskId
@@ -76,6 +79,7 @@ export class AwaitingPaymentError extends Error {
     this.payTo = opts.payTo
     this.priceWei = opts.priceWei
     this.refId = opts.refId
+    this.payOptions = opts.payOptions ?? { prepay: true, sessionKey: isUserSessionPayerEnabled() }
   }
 }
 
@@ -364,6 +368,21 @@ async function processTask(
                   access = await canAccessAgentOrPay(payer, targetId, { refId })
                 }
               }
+              // REQ-1（AItrader）：agent MPC 未生效 → 尝试用户已授权 x402-pay Session Key
+              // 自动代付（端用户路径）。成功则 engine 代签 sessionAddress 转账 payTo 入账
+              // ledger，以其为 payer 重试扣费放行；失败回退 awaiting_payment。
+              if (!access.allowed && access.insufficient && access.payment) {
+                const sessionAddress = await trySessionKeyPayForDelegation({
+                  userAddress: task.clientAddress,
+                  payTo: access.payment.payTo,
+                  priceWei: access.payment.priceWei,
+                })
+                if (sessionAddress) {
+                  payer = sessionAddress
+                  console.log(`${indent}[A2A] User session-key auto-paid ${access.payment.priceWei} wei → retry access (${refId})`)
+                  access = await canAccessAgentOrPay(payer, targetId, { refId })
+                }
+              }
             }
             if (!access.allowed) {
               // 自动代付未生效/不足 → 任务挂起为 awaiting_payment（不失败），等待充值后 resume。
@@ -472,9 +491,9 @@ async function processTask(
         `UPDATE a2a_task_results SET status = 4, error_message = $2,
            payment_payer = $3, payment_amount_wei = $4, payment_pay_to = $5,
            payment_target_agent_id = $6, payment_ref = $7, payment_pending_since = NOW(),
-           processed_at = NULL
+           payment_pay_options = $8, processed_at = NULL
          WHERE task_id = $1`,
-        [err.rootTaskId, `Awaiting payment: ${err.priceWei} wei to ${err.payTo} for Agent #${err.targetAgentId}`, err.payer, err.priceWei, err.payTo, err.targetAgentId, err.refId]
+        [err.rootTaskId, `Awaiting payment: ${err.priceWei} wei to ${err.payTo} for Agent #${err.targetAgentId}`, err.payer, err.priceWei, err.payTo, err.targetAgentId, err.refId, JSON.stringify(err.payOptions)]
       )
       if (taskId < 0) {
         await pool.query(
@@ -485,7 +504,7 @@ async function processTask(
       emitA2ATaskEvent({
         type: 'status', taskId: err.rootTaskId, status: 4,
         errorMessage: `Awaiting payment: ${err.priceWei} wei to ${err.payTo} for Agent #${err.targetAgentId}`,
-        payment: { payer: err.payer, payTo: err.payTo, priceWei: err.priceWei, targetAgentId: err.targetAgentId, ref: err.refId },
+        payment: { payer: err.payer, payTo: err.payTo, priceWei: err.priceWei, targetAgentId: err.targetAgentId, ref: err.refId, payOptions: err.payOptions },
         ts: Date.now(),
       })
       console.log(`${'  '.repeat(depth)}[A2A] Task #${err.rootTaskId} awaiting payment (${err.priceWei} wei to ${err.payTo})`)

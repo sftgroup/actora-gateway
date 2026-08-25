@@ -13,6 +13,7 @@ import { config } from '../config'
 import { paymentsService } from '../services/payments'
 import { x402Available } from '../services/x402'
 import { resolveAccessSubject } from '../services/agent-access'
+import { isUserSessionPayerEnabled, resolveUserX402PaySession } from '../services/user-session-payer'
 import { log } from '../services/chain-data-reader'
 
 const router = Router()
@@ -60,6 +61,27 @@ router.get('/balance', async (req: Request, res: Response) => {
     if (x402Available()) {
       body.payTo = config.x402PayTo
       body.priceWei = (paymentsService.x402?.priceWei() ?? 0n).toString()
+    }
+    // AItrader REQ-3：Session Key 授权状态（端用户自动扣费路径）。未启用（未配置引擎/
+    // 配置了 escrow）时返回 enabled=false；启用后返回该 subject 当前 active 的 x402-pay
+    // 会话（限额/已花/有效期），供前端渲染「已授权/未授权」与引导重新授权。
+    if (isUserSessionPayerEnabled()) {
+      const session = await resolveUserX402PaySession(subject)
+      body.sessionKey = {
+        enabled: true,
+        authorized: Boolean(session),
+        ...(session
+          ? {
+              sessionAddress: session.sessionAddress,
+              maxPerTx: session.maxPerTx,
+              maxTotal: session.maxTotal,
+              totalSpent: session.totalSpent,
+              validUntil: session.validUntil,
+            }
+          : {}),
+      }
+    } else {
+      body.sessionKey = { enabled: false, authorized: false }
     }
     res.json(body)
   } catch (err) {
