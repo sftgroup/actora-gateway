@@ -35,8 +35,8 @@ import { config } from '../config'
 import { decryptApiKey } from '../lib/crypto'
 import { canAccessAgent, filterAccessibleAgents } from './agent-access'
 import { canAccessAgentOrPay } from './agent-access-pay'
-import { tryAutoPayForDelegation } from './agent-payer'
-import { trySessionKeyPayForDelegation, isUserSessionPayerEnabled } from './user-session-payer'
+import { resolveDelegationPayer } from './delegation-payment'
+import { isUserSessionPayerEnabled } from './user-session-payer'
 import { emitA2ATaskEvent } from './a2a-events'
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -349,44 +349,11 @@ async function processTask(
             // they own or have an active subscription to; otherwise a
             // pay-per-call via the x402 ledger balance (service-side deduct)
             // grants access for this single delegation. No subscription AND no
-            // balance → agent self-pay (t8, MPC wallet) is attempted first, then
-            // the delegation is suspended as awaiting_payment for manual top-up.
-            let payer = task.clientAddress
-            let access = await canAccessAgentOrPay(payer, targetId, { refId })
-            if (!access.allowed) {
-              // 余额不足 → 若当前处理任务的 agent 配置了自主钱包（MPC），
-              // 自动代付入账其钱包 ledger 后，用钱包地址重试扣费放行。
-              if (access.insufficient && access.payment) {
-                const agentWallet = await tryAutoPayForDelegation({
-                  agentId: agent.id,
-                  payTo: access.payment.payTo,
-                  priceWei: access.payment.priceWei,
-                })
-                if (agentWallet) {
-                  payer = agentWallet
-                  console.log(`${indent}[A2A] Agent #${agent.id} wallet auto-paid ${access.payment.priceWei} wei → retry access (${refId})`)
-                  access = await canAccessAgentOrPay(payer, targetId, { refId })
-                }
-              }
-              // REQ-1（AItrader）：agent MPC 未生效 → 尝试用户已授权 x402-pay Session Key
-              // 自动代付（端用户路径）。成功则 engine 代签 sessionAddress 转账 payTo 入账
-              // ledger，以其为 payer 重试扣费放行；失败回退 awaiting_payment。
-              // 共存修法：Session Key 转账目标固定为 EOA config.x402PayTo（x402-pay 模板禁止
-              // calldata，无法触发 escrow deposit()），而非 access.payment.payTo（配置 escrow
-              // 时该值可能指向金库地址）。verify native 路径①入账，escrow 路径②留给预存/MPC。
-              if (!access.allowed && access.insufficient && access.payment) {
-                const sessionAddress = await trySessionKeyPayForDelegation({
-                  userAddress: task.clientAddress,
-                  payTo: config.x402PayTo,
-                  priceWei: access.payment.priceWei,
-                })
-                if (sessionAddress) {
-                  payer = sessionAddress
-                  console.log(`${indent}[A2A] User session-key auto-paid ${access.payment.priceWei} wei → retry access (${refId})`)
-                  access = await canAccessAgentOrPay(payer, targetId, { refId })
-                }
-              }
-            }
+            // balance → resolveDelegationPayer tries agent self-pay (t8, MPC
+            // wallet) then user Session Key auto-pay first, and only if both
+            // fail is the delegation suspended as awaiting_payment (manual
+            // top-up).
+            const { access } = await resolveDelegationPayer(task.clientAddress, targetId, refId)
             if (!access.allowed) {
               // 自动代付未生效/不足 → 任务挂起为 awaiting_payment（不失败），等待充值后 resume。
               if (access.insufficient && access.payment) {
