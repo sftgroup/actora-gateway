@@ -40,7 +40,7 @@ export function isUserSessionPayerEnabled(): boolean {
 }
 
 /** 引擎统一请求：成功返回 body.data（缺省时返回 body），非 2xx 抛出。 */
-async function engineRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function engineRequest<T>(method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
   const res = await fetch(`${config.sessionKeyServerUrl}${path}`, {
     method,
     headers: {
@@ -48,7 +48,7 @@ async function engineRequest<T>(method: string, path: string, body?: unknown): P
       ...(config.sessionKeyApiToken ? { Authorization: `Bearer ${config.sessionKeyApiToken}` } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(15_000),
+    signal: AbortSignal.timeout(timeoutMs),
   })
   const json = await res.json().catch(() => ({}))
   if (!res.ok) {
@@ -107,7 +107,7 @@ export async function trySessionKeyPayForDelegation(params: {
       to: params.payTo,
       data: '0x',
       value: params.priceWei,
-    })
+    }, 90_000)
     if (!result?.txHash) throw new Error('session-key execute returned no txHash')
     if (result.status && result.status !== 'success') {
       throw new Error(`session-key execute failed: ${result.status}`)
