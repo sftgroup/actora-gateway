@@ -30,6 +30,7 @@ vi.mock('../src/services/agent-payer', () => ({
 
 vi.mock('../src/services/user-session-payer', () => ({
   trySessionKeyPayForDelegation: trySessionKeyPayForDelegationMock,
+  isUserSessionPayerEnabled: vi.fn(() => true),
 }))
 
 vi.mock('../src/services/chain-data-reader', () => ({
@@ -37,7 +38,7 @@ vi.mock('../src/services/chain-data-reader', () => ({
 }))
 
 import { config } from '../src/config'
-import { resolveDelegationPayer } from '../src/services/delegation-payment'
+import { resolveDelegationPayer, assertTopLevelTaskAccess } from '../src/services/delegation-payment'
 
 const USER = '0xuser'
 const AGENT = 7
@@ -128,5 +129,54 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
     expect(access.allowed).toBe(false)
     expect(access.insufficient).toBe(true)
     expect(access.payment?.payTo).toBe('0xEscrowVault') // 保留付款引导（前端预存到金库）
+  })
+})
+
+describe('assertTopLevelTaskAccess — 顶层 on-chain 任务门禁', () => {
+  it('拥有/订阅 → 放行，不触发代付', async () => {
+    canAccessAgentOrPayMock.mockResolvedValueOnce({ allowed: true, mode: 'subscription', amountWei: '0' })
+
+    await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).resolves.toBeUndefined()
+    expect(tryAutoPayForDelegationMock).not.toHaveBeenCalled()
+    expect(trySessionKeyPayForDelegationMock).not.toHaveBeenCalled()
+  })
+
+  it('余额不足但 Session Key 自动代付成功 → 放行（转账目标固定 EOA x402PayTo）', async () => {
+    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient('0xEscrowVault'))
+    tryAutoPayForDelegationMock.mockResolvedValueOnce(null)
+    trySessionKeyPayForDelegationMock.mockResolvedValueOnce(SESSION_ADDR)
+    canAccessAgentOrPayMock.mockResolvedValueOnce({ allowed: true, mode: 'pay-per-call', amountWei: PRICE_WEI })
+
+    await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).resolves.toBeUndefined()
+    expect(trySessionKeyPayForDelegationMock).toHaveBeenCalledWith({
+      userAddress: USER,
+      payTo: config.x402PayTo,
+      priceWei: PRICE_WEI,
+    })
+  })
+
+  it('MPC、Session Key 均失败 → 抛 AwaitingPaymentError（挂起 awaiting_payment，refId=task:{taskId}）', async () => {
+    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient())
+    tryAutoPayForDelegationMock.mockResolvedValueOnce(null)
+    trySessionKeyPayForDelegationMock.mockResolvedValueOnce(null)
+
+    await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).rejects.toMatchObject({
+      name: 'AwaitingPaymentError',
+      rootTaskId: 42,
+      payer: USER,
+      targetAgentId: AGENT,
+      payTo: '0xEscrowVault',
+      priceWei: PRICE_WEI,
+      refId: 'task:42',
+      payOptions: { prepay: true, sessionKey: true },
+    })
+  })
+
+  it('无付款 rail（unknown subscriber）→ 直接抛错失败（不挂起 awaiting_payment）', async () => {
+    canAccessAgentOrPayMock.mockResolvedValueOnce({
+      allowed: false, mode: 'denied', amountWei: '0', reason: 'unknown subscriber',
+    })
+
+    await expect(assertTopLevelTaskAccess('unknown', AGENT, 42)).rejects.toThrow('No access to Agent #7')
   })
 })

@@ -34,9 +34,7 @@ import { getPool } from '../lib/db'
 import { config } from '../config'
 import { decryptApiKey } from '../lib/crypto'
 import { canAccessAgent, filterAccessibleAgents } from './agent-access'
-import { canAccessAgentOrPay } from './agent-access-pay'
-import { resolveDelegationPayer } from './delegation-payment'
-import { isUserSessionPayerEnabled } from './user-session-payer'
+import { resolveDelegationPayer, AwaitingPaymentError, assertTopLevelTaskAccess } from './delegation-payment'
 import { emitA2ATaskEvent } from './a2a-events'
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -57,30 +55,6 @@ interface AgentInfo {
   name: string
   owner: string
   description: string
-}
-
-/** 委派需要付款且余额不足：任务挂起为 awaiting_payment，等待充值后 resume。 */
-export class AwaitingPaymentError extends Error {
-  rootTaskId: number
-  payer: string
-  targetAgentId: number
-  payTo: string
-  priceWei: string
-  refId: string
-  /** AItrader REQ-2：挂起时可用的付款选项（预存 + Session Key 自动扣费）。 */
-  payOptions: { prepay: boolean; sessionKey: boolean }
-
-  constructor(opts: { rootTaskId: number; payer: string; targetAgentId: number; payTo: string; priceWei: string; refId: string; payOptions?: { prepay: boolean; sessionKey: boolean } }) {
-    super(`A2A delegation to Agent #${opts.targetAgentId} requires payment (${opts.priceWei} wei to ${opts.payTo})`)
-    this.name = 'AwaitingPaymentError'
-    this.rootTaskId = opts.rootTaskId
-    this.payer = opts.payer
-    this.targetAgentId = opts.targetAgentId
-    this.payTo = opts.payTo
-    this.priceWei = opts.priceWei
-    this.refId = opts.refId
-    this.payOptions = opts.payOptions ?? { prepay: true, sessionKey: isUserSessionPayerEnabled() }
-  }
 }
 
 // ── Worker State ───────────────────────────────────────────────────────────
@@ -271,6 +245,15 @@ async function processTask(
   )
 
   try {
+    // ── 顶层 on-chain 任务门禁（2026-08-26）────────────────────────────────
+    // 与子委派同源（delegation-payment 编排）：拥有/订阅 → 放行；未订阅 →
+    // x402 按次扣费 / MPC / Session Key 自动代付；全部失败 → AwaitingPaymentError
+    // 挂起 awaiting_payment。此前顶层任务无门禁，任何钱包可 createTask 免费调用
+    // 任意 agent。子任务已在其入口（agentx_a2a_create_task）门禁，此处仅 depth=0。
+    if (depth === 0) {
+      await assertTopLevelTaskAccess(task.clientAddress, task.agentId, taskId)
+    }
+
     const llmConfig = await resolveLLMConfig(pool, tenantId)
     if (!llmConfig) throw new Error('No LLM API key available')
 

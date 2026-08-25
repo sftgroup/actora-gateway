@@ -15,13 +15,37 @@
 import { config } from '../config'
 import { canAccessAgentOrPay, type A2AAccessResult } from './agent-access-pay'
 import { tryAutoPayForDelegation } from './agent-payer'
-import { trySessionKeyPayForDelegation } from './user-session-payer'
+import { trySessionKeyPayForDelegation, isUserSessionPayerEnabled } from './user-session-payer'
 
 export interface ResolvedDelegationPayer {
   /** 最终作为扣费 payer 的地址（用户自身，或代付成功的 MPC 钱包 / Session 地址）。 */
   payer: string
   /** 最后一次 canAccessAgentOrPay 的访问判定（allowed 时已扣费放行）。 */
   access: A2AAccessResult
+}
+
+/** 委派需付款且余额不足：任务挂起为 awaiting_payment，等待充值后 resume。 */
+export class AwaitingPaymentError extends Error {
+  rootTaskId: number
+  payer: string
+  targetAgentId: number
+  payTo: string
+  priceWei: string
+  refId: string
+  /** AItrader REQ-2：挂起时可用的付款选项（预存 + Session Key 自动扣费）。 */
+  payOptions: { prepay: boolean; sessionKey: boolean }
+
+  constructor(opts: { rootTaskId: number; payer: string; targetAgentId: number; payTo: string; priceWei: string; refId: string; payOptions?: { prepay: boolean; sessionKey: boolean } }) {
+    super(`A2A delegation to Agent #${opts.targetAgentId} requires payment (${opts.priceWei} wei to ${opts.payTo})`)
+    this.name = 'AwaitingPaymentError'
+    this.rootTaskId = opts.rootTaskId
+    this.payer = opts.payer
+    this.targetAgentId = opts.targetAgentId
+    this.payTo = opts.payTo
+    this.priceWei = opts.priceWei
+    this.refId = opts.refId
+    this.payOptions = opts.payOptions ?? { prepay: true, sessionKey: isUserSessionPayerEnabled() }
+  }
 }
 
 /**
@@ -66,4 +90,32 @@ export async function resolveDelegationPayer(
   }
 
   return { payer, access }
+}
+
+/**
+ * 顶层 on-chain 任务门禁（2026-08-26）：与子委派共用同一代付编排。
+ * - 拥有/订阅/余额足够（或自动代付成功）→ 返回放行；
+ * - 余额不足且 MPC/Session Key 均失败 → 抛 AwaitingPaymentError（挂起 awaiting_payment）；
+ * - 无付款 rail（unknown 等）→ 直接抛错失败（不挂起）。
+ * 此前顶层任务无门禁，任何钱包可 createTask 免费调用任意 agent。
+ */
+export async function assertTopLevelTaskAccess(
+  clientAddress: string,
+  agentId: number,
+  taskId: number,
+): Promise<void> {
+  const refId = `task:${taskId}`
+  const { access } = await resolveDelegationPayer(clientAddress, agentId, refId)
+  if (access.allowed) return
+  if (access.insufficient && access.payment) {
+    throw new AwaitingPaymentError({
+      rootTaskId: taskId,
+      payer: clientAddress,
+      targetAgentId: agentId,
+      payTo: access.payment.payTo,
+      priceWei: access.payment.priceWei,
+      refId,
+    })
+  }
+  throw new Error(`No access to Agent #${agentId}: ${access.reason ?? 'not owned/subscribed, no payment rail'}`)
 }
