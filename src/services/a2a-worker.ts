@@ -371,10 +371,13 @@ async function processTask(
               // REQ-1（AItrader）：agent MPC 未生效 → 尝试用户已授权 x402-pay Session Key
               // 自动代付（端用户路径）。成功则 engine 代签 sessionAddress 转账 payTo 入账
               // ledger，以其为 payer 重试扣费放行；失败回退 awaiting_payment。
+              // 共存修法：Session Key 转账目标固定为 EOA config.x402PayTo（x402-pay 模板禁止
+              // calldata，无法触发 escrow deposit()），而非 access.payment.payTo（配置 escrow
+              // 时该值可能指向金库地址）。verify native 路径①入账，escrow 路径②留给预存/MPC。
               if (!access.allowed && access.insufficient && access.payment) {
                 const sessionAddress = await trySessionKeyPayForDelegation({
                   userAddress: task.clientAddress,
-                  payTo: access.payment.payTo,
+                  payTo: config.x402PayTo,
                   priceWei: access.payment.priceWei,
                 })
                 if (sessionAddress) {

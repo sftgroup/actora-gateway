@@ -77,7 +77,7 @@ function activeSession(overrides: Record<string, unknown> = {}) {
 }
 
 describe('isUserSessionPayerEnabled', () => {
-  it('启用：serverUrl + payTo 配置且未配置 escrow', () => {
+  it('启用：serverUrl + payTo 配置（未配置 escrow）', () => {
     expect(isUserSessionPayerEnabled()).toBe(true)
   })
 
@@ -91,9 +91,9 @@ describe('isUserSessionPayerEnabled', () => {
     expect(isUserSessionPayerEnabled()).toBe(false)
   })
 
-  it('禁用：配置了 escrow（x402-pay 模板禁止 calldata，escrow 需 deposit calldata）', () => {
+  it('共存：配置了 escrow 仍启用（Session Key 只直转 EOA payTo，escrow 路径留给预存/MPC）', () => {
     config.x402EscrowAddress = '0xEscrow'
-    expect(isUserSessionPayerEnabled()).toBe(false)
+    expect(isUserSessionPayerEnabled()).toBe(true)
   })
 })
 

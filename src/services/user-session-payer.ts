@@ -10,8 +10,9 @@
 // 依赖 infraX session-key 引擎（projects/session-key，:3500 / rpc-gw.0xainet.top）：
 //   - 未配置 SESSION_KEY_SERVER_URL → isUserSessionPayerEnabled()=false，a2a-worker 走
 //     现有人工付款（awaiting_payment），行为与现状一致（优雅降级）。
-//   - 仅 EOA payTo 路径可用（未配置 escrow）：escrow 需 calldata（deposit()），x402-pay
-//     模板禁止 calldata（纯 value 转账），故配置 escrow 时本能力禁用。
+//   - 转账目标固定为 EOA payTo（config.x402PayTo）：x402-pay 模板禁止 calldata（纯 value
+//     转账），无法触发 escrow 的 deposit()。因此 Session Key 只直转 EOA payTo，经 verify
+//     路径①（native transfer）入账；他人力预存/MPC 走 escrow deposit 路径②，二者并存。
 // ---------------------------------------------------------------------------
 
 import { config } from '../config'
@@ -33,7 +34,9 @@ export interface UserX402PaySession {
 }
 
 export function isUserSessionPayerEnabled(): boolean {
-  return Boolean(config.sessionKeyServerUrl && config.x402PayTo && !config.x402EscrowAddress)
+  // 兼容 escrow 金库（X402_ESCROW_ADDRESS 可配置）：Session Key 只直转 EOA payTo，
+  // 经 verify native 路径入账；escrow deposit 路径支持人力预存/MPC，二者并存。
+  return Boolean(config.sessionKeyServerUrl && config.x402PayTo)
 }
 
 /** 引擎统一请求：成功返回 body.data（缺省时返回 body），非 2xx 抛出。 */
