@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // AgentX Gateway — MCP Tool Definitions (split from mcp.ts, R7)
 // ---------------------------------------------------------------------------
-// Declarative list of all 32 AgentX MCP tools with input schemas. Consumed by
+// Declarative list of all 38 AgentX MCP tools with input schemas. Consumed by
 // the MCP router (tools/list) and by the tool executor (name validation).
 // ---------------------------------------------------------------------------
 
