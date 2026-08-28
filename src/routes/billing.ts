@@ -14,7 +14,7 @@ import { paymentsService } from '../services/payments'
 import { x402Available } from '../services/x402'
 import { resolveAccessSubject } from '../services/agent-access'
 import { isUserSessionPayerEnabled, resolveUserX402PaySession } from '../services/user-session-payer'
-import { getActiveTokenPackBalance, listTokenPacks, TOKEN_PACK_SPECS } from '../services/token-packs'
+import { getActiveTokenPackBalance, listTokenPacks, TOKEN_PACK_SPECS, resolveTokenPackAmountWei } from '../services/token-packs'
 import { log } from '../services/chain-data-reader'
 
 const router = Router()
