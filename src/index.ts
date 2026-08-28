@@ -27,6 +27,7 @@ import internalTaskBillingRouter from './routes/internal-task-billing'
 import paymentsRouter from './routes/payments'
 import a2aRouter from './routes/a2a'
 import adminRouter from './routes/admin'
+import agentPayersRouter from './routes/agent-payers'
 import agentRunsRouter from './routes/agent-runs'
 import chatTasksRouter from './routes/chat-tasks'
 import tracesRouter from './routes/traces'
@@ -108,6 +109,11 @@ app.use('/mcp', mcpRouter)
 // ── Admin API (protected by admin key, not wallet auth) ──────────────────
 
 app.use('/api/v1/admin', adminRouter)
+
+// ── Agent Payer（组合鉴权：平台 ADMIN_KEY 或租户 API Key + agent 归属）──
+// 挂载在 admin 前缀下但独立鉴权（adminRouter 已移除该前缀路由，无冲突）。
+
+app.use('/api/v1/admin/agent-payers', agentPayersRouter)
 
 // ── Auth routes (public) ──────────────────────────────────────────────────
 
