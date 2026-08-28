@@ -20,6 +20,7 @@ import { canAccessAgent } from './agent-access'
 import { config } from '../config'
 import { paymentsService } from './payments'
 import { log } from './chain-data-reader'
+import type { PaymentRail } from './a2a-pay-log'
 
 export interface A2AAccessResult {
   allowed: boolean
@@ -50,7 +51,7 @@ function x402Enabled(): boolean {
 export async function canAccessAgentOrPay(
   subscriber: string,
   agentId: number,
-  opts?: { refId?: string; rail?: string },
+  opts?: { refId?: string; rail?: PaymentRail },
 ): Promise<A2AAccessResult> {
   const sub = (subscriber || '').toLowerCase()
   if (!sub || sub === 'unknown') {

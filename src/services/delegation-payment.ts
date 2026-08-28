@@ -16,6 +16,7 @@ import { config } from '../config'
 import { canAccessAgentOrPay, type A2AAccessResult } from './agent-access-pay'
 import { tryAutoPayForDelegation } from './agent-payer'
 import { trySessionKeyPayForDelegation, isUserSessionPayerEnabled } from './user-session-payer'
+import { a2aTaskRef } from './a2a-pay-log'
 
 export interface ResolvedDelegationPayer {
   /** 最终作为扣费 payer 的地址（用户自身，或代付成功的 MPC 钱包 / Session 地址）。 */
@@ -104,7 +105,7 @@ export async function assertTopLevelTaskAccess(
   agentId: number,
   taskId: number,
 ): Promise<void> {
-  const refId = `task:${taskId}`
+  const refId = a2aTaskRef(taskId)
   const { access } = await resolveDelegationPayer(clientAddress, agentId, refId)
   if (access.allowed) return
   if (access.insufficient && access.payment) {

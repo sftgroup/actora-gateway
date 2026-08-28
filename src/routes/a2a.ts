@@ -14,28 +14,7 @@ import { paymentsService } from '../services/payments'
 import { getWorkerStatus } from '../services/a2a-worker'
 import { emitA2ATaskEvent, subscribeA2ATaskEvents, getA2ATaskEvent } from '../services/a2a-events'
 import { isUserSessionPayerEnabled } from '../services/user-session-payer'
-
-/**
- * AItrader REQ-4：按任务 ref 从 a2a_pay_log 审计表加载实际扣费明细。
- * 顶层与子委派统一用 `task:<taskId>` 作为 ref_id，故可一次查回该任务全部扣费。
- */
-async function loadTaskPayments(taskId: number): Promise<
-  Array<{ payer: string; agentId: number; amountWei: string; refId: string; rail: string | null; createdAt: string }>
-> {
-  const { rows } = await getPool().query(
-    `SELECT payer, agent_id, amount_wei, ref_id, rail, created_at
-     FROM a2a_pay_log WHERE ref_id = $1 ORDER BY created_at ASC`,
-    [`task:${taskId}`]
-  ).catch(() => ({ rows: [] }))
-  return (rows as any[]).map((r) => ({
-    payer: r.payer,
-    agentId: r.agent_id,
-    amountWei: r.amount_wei,
-    refId: r.ref_id,
-    rail: r.rail,
-    createdAt: (r.created_at as Date).toISOString(),
-  }))
-}
+import { loadTaskPayments } from '../services/a2a-pay-log'
 
 const router = Router()
 

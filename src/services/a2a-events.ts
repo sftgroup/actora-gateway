@@ -9,6 +9,7 @@
 // ---------------------------------------------------------------------------
 
 import { EventEmitter } from 'events'
+import type { PaymentRail } from './a2a-pay-log'
 
 export interface A2ATaskPaymentInfo {
   payer: string
@@ -27,7 +28,7 @@ export interface A2APaymentLogInfo {
   amountWei: string
   refId: string
   /** 实际支付方式：'x402'（预存 ledger）| 'mpc' | 'sessionKey'；历史记录为 null。 */
-  rail?: string | null
+  rail?: PaymentRail | null
   createdAt: string
 }
 

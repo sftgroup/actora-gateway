@@ -37,6 +37,7 @@ import { canAccessAgent, filterAccessibleAgents } from './agent-access'
 import { resolveDelegationPayer, AwaitingPaymentError, assertTopLevelTaskAccess } from './delegation-payment'
 import { emitA2ATaskEvent } from './a2a-events'
 import type { A2APaymentLogInfo } from './a2a-events'
+import { a2aTaskRef, loadTaskPayments } from './a2a-pay-log'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -327,7 +328,7 @@ async function processTask(
 
             const targetAgent = allAgents.find(a => a.id === targetId)
             const targetName = targetAgent?.name || `Agent #${targetId}`
-            const refId = `task:${rootTaskId ?? task.taskId}`
+            const refId = a2aTaskRef(rootTaskId ?? task.taskId)
 
             // Access boundary (R19.7): the task client may delegate to agents
             // they own or have an active subscription to; otherwise a
@@ -430,22 +431,7 @@ async function processTask(
     )
 
     // AItrader REQ-4：completed 事件附带实际扣费明细（按 ref 从审计表查询）。
-    const payRef = `task:${rootTaskId ?? taskId}`
-    const payRows = await pool.query<{
-      payer: string; agent_id: number; amount_wei: string; ref_id: string; rail: string | null; created_at: Date
-    }>(
-      `SELECT payer, agent_id, amount_wei, ref_id, rail, created_at
-       FROM a2a_pay_log WHERE ref_id = $1 ORDER BY created_at ASC`,
-      [payRef]
-    ).catch(() => ({ rows: [] }))
-    const payments: A2APaymentLogInfo[] = payRows.rows.map(r => ({
-      payer: r.payer,
-      agentId: r.agent_id,
-      amountWei: r.amount_wei,
-      refId: r.ref_id,
-      rail: r.rail,
-      createdAt: r.created_at.toISOString(),
-    }))
+    const payments = await loadTaskPayments(rootTaskId ?? taskId)
 
     emitA2ATaskEvent({ type: 'status', taskId, status: 2, outputData: finalContent, payments, ts: Date.now() })
 
