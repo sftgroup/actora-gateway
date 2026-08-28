@@ -92,9 +92,13 @@ export async function canAccessAgentOrPay(
     return { allowed: false, mode: 'denied', amountWei: '0', reason: 'x402 price misconfigured' }
   }
 
-  // 充值目标：配置 escrow 金库时优先指向金库（资金托管、verify 走 Deposited 判定）；
-  // 未配置时保持直转 X402_PAY_TO（EOA）兼容。旧路径直转 EOA 依旧可 verify 入账。
-  const payTo = paymentsService.x402?.escrowAddress() ?? config.x402PayTo
+  // 充值引导目标：统一指向当前生效 EOA config.x402PayTo（P1 修复，单一事实源）。
+  // 与 billing/balance.payTo、Session Key 白名单（resolveUserX402PaySession）及前端
+  // 引导同源，避免「引导 A、执行 B」——挂起任务 payment_pay_to / error_message 也随
+  // 此写入当前 payTo，而非写入时的 escrow 金库地址。
+  // escrow 金库托管不在此暴露：前端经 /api/v1/x402/info 的 escrowAddress 走 deposit()，
+  // agent MPC 自动代付独立读取 config.x402EscrowAddress，二者互不影响。
+  const payTo = config.x402PayTo
 
   try {
     const balance = await paymentsService.balanceOf(sub)

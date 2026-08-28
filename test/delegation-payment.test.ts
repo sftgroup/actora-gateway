@@ -3,9 +3,12 @@
 //   - 拥有/订阅 → 直接放行，不触发代付；
 //   - 未订阅且余额不足 → 依次尝试 agent MPC 钱包、端用户 Session Key 自动代付，
 //     成功则以代付地址为 payer 重试 canAccessAgentOrPay；
-//   - 共存修法：配置 escrow 金库时，Session Key 转账目标仍固定为 EOA config.x402PayTo，
-//     而非 access.payment.payTo（该值指向金库地址）——x402-pay 模板禁止 calldata，
-//     Session Key 无法走 escrow deposit，只能 verify native 路径入账；
+//   - P1 修复（2026-08-29）：payment.payTo 与 Session Key 转账目标同源，均为
+//     当前生效 EOA config.x402PayTo——不再指向 escrow 金库地址，挂起任务写入的
+//     payment_pay_to / error_message 与 billing/balance.payTo 一致（单一事实源）；
+//   - 共存：即便配置了 escrow 金库，Session Key 仍只直转 EOA（x402-pay 模板禁止
+//     calldata，无法走 escrow deposit，只能 verify native 路径入账），前端/MPC
+//     预存走 escrow.deposit() 的托管路径独立存在；
 //   - MPC/Session 全失败 → access.insufficient 保持，交由调用方挂起 awaiting_payment。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
@@ -47,8 +50,8 @@ const SESSION_ADDR = '0xsessionaddr000000000000000000000000'
 const MPC_WALLET = '0xmpcwallet0000000000000000000000000'
 const PRICE_WEI = '1000000000000000'
 
-/** 余额不足的访问判定（payment.payTo 指向 escrow 金库地址）。 */
-function insufficient(payTo = '0xEscrowVault') {
+/** 余额不足的访问判定（P1 修复后 payment.payTo = 当前生效 EOA config.x402PayTo）。 */
+function insufficient(payTo = '0xEOA_PAY_TO') {
   return {
     allowed: false,
     mode: 'denied',
@@ -82,8 +85,8 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
   })
 
   it('共存：escrow 已配置仍走 Session Key 自动代付，且转账目标固定为 EOA x402PayTo', async () => {
-    // 首次判定：未订阅且余额不足，payment.payTo 指向 escrow 金库
-    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient('0xEscrowVault'))
+    // 首次判定：未订阅且余额不足（P1 修复后 payment.payTo 即 EOA payTo）
+    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient('0xEOA_PAY_TO'))
     // MPC 钱包未配置/失败 → null
     tryAutoPayForDelegationMock.mockResolvedValueOnce(null)
     // Session Key 代付成功（引擎返回代签的 sessionAddress）
@@ -95,7 +98,8 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
 
     expect(access.allowed).toBe(true)
     expect(payer).toBe(SESSION_ADDR)
-    // 关键共存断言：Session Key 转账目标 = 配置的 EOA payTo，而非 access.payment 的 escrow 金库
+    // 关键共存断言：Session Key 转账目标 = 配置的 EOA payTo（与 payment.payTo 同源，
+    // P1 修复后二者一致，均为 config.x402PayTo，而非 escrow 金库）
     expect(trySessionKeyPayForDelegationMock).toHaveBeenCalledWith({
       userAddress: USER,
       payTo: config.x402PayTo,
@@ -132,7 +136,7 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
     expect(payer).toBe(USER)
     expect(access.allowed).toBe(false)
     expect(access.insufficient).toBe(true)
-    expect(access.payment?.payTo).toBe('0xEscrowVault') // 保留付款引导（前端预存到金库）
+    expect(access.payment?.payTo).toBe('0xEOA_PAY_TO') // 付款引导 = 当前生效 EOA payTo（P1 同源）
   })
 })
 
@@ -146,7 +150,7 @@ describe('assertTopLevelTaskAccess — 顶层 on-chain 任务门禁', () => {
   })
 
   it('余额不足但 Session Key 自动代付成功 → 放行（转账目标固定 EOA x402PayTo）', async () => {
-    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient('0xEscrowVault'))
+    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient('0xEOA_PAY_TO'))
     tryAutoPayForDelegationMock.mockResolvedValueOnce(null)
     trySessionKeyPayForDelegationMock.mockResolvedValueOnce(SESSION_ADDR)
     canAccessAgentOrPayMock.mockResolvedValueOnce({ allowed: true, mode: 'pay-per-call', amountWei: PRICE_WEI })
@@ -169,7 +173,7 @@ describe('assertTopLevelTaskAccess — 顶层 on-chain 任务门禁', () => {
       rootTaskId: 42,
       payer: USER,
       targetAgentId: AGENT,
-      payTo: '0xEscrowVault',
+      payTo: '0xEOA_PAY_TO',
       priceWei: PRICE_WEI,
       refId: 'task:42',
       payOptions: { prepay: true, sessionKey: true },

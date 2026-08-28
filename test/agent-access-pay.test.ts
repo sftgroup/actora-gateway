@@ -23,7 +23,7 @@ vi.mock('../src/services/payments', () => ({
     x402: {
       priceWei: () => PRICE,
       available: () => true,
-      escrowAddress: () => null,
+      escrowAddress: (): string | null => null,
     },
     balanceOf: vi.fn(),
     deduct: vi.fn(),
@@ -88,6 +88,24 @@ describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
     expect(res.mode).toBe('denied')
     expect(res.reason).toContain('Insufficient x402 balance')
     expect(paymentsService.deduct).not.toHaveBeenCalled()
+  })
+
+  it('P1 同源：即便配置 escrow 金库，payment.payTo 仍为当前生效 EOA config.x402PayTo', async () => {
+    // 模拟生产：X402_ESCROW_ADDRESS 已配置（escrowAddress() 返回金库地址）
+    const orig = paymentsService.x402!.escrowAddress
+    paymentsService.x402!.escrowAddress = () => '0xEscrowVault'
+    try {
+      vi.mocked(paymentsService.balanceOf).mockResolvedValue(PRICE - 1n)
+
+      const res = await canAccessAgentOrPay(SUB, AGENT)
+
+      expect(res.insufficient).toBe(true)
+      // 引导地址 = EOA payTo（与 billing/balance、Session Key 白名单同源），而非金库
+      expect(res.payment?.payTo).toBe('0xpayto')
+      expect(res.payment?.payTo).not.toBe('0xEscrowVault')
+    } finally {
+      paymentsService.x402!.escrowAddress = orig
+    }
   })
 
   it('放行：余额足够 → deduct 成功 → pay-per-call + 审计写入（默认 rail=x402）', async () => {
