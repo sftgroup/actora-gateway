@@ -33,6 +33,7 @@ vi.mock('../src/services/agent-payer', () => ({
 }))
 
 import { agentPayerAuth } from '../src/middleware/agentPayerAuth'
+import { adminAuth as adminAuthMw } from '../src/middleware/adminAuth'
 import agentPayersRouter from '../src/routes/agent-payers'
 
 const hash = (k: string) => crypto.createHash('sha256').update(k).digest('hex')
@@ -224,5 +225,38 @@ describe('agent-payers routes (tenant scope)', () => {
   it('无凭证 → 401', async () => {
     const res = await request(app).get('/api/v1/admin/agent-payers')
     expect(res.status).toBe(401)
+  })
+})
+
+// ── 挂载顺序回归（index.ts 同款布局）─────────────────────────────────────
+// agent-payers 必须挂载在 adminRouter（根级 router.use(adminAuth)）之前，
+// 否则会被 adminAuth 抢先 401，租户 API Key 永远进不来。
+
+describe('agent-payers mount order vs adminRouter', () => {
+  const app2 = express()
+  const adminStub = express.Router()
+  adminStub.use(adminAuthMw)
+  adminStub.get('/system', (_req, res) => res.json({ ok: true }))
+  app2.use(express.json())
+  app2.use('/api/v1/admin/agent-payers', agentPayersRouter)
+  app2.use('/api/v1/admin', adminStub)
+
+  it('agent-payers 无凭证 → agentPayerAuth 的 401 文案（未被 adminAuth 拦截）', async () => {
+    process.env.ADMIN_KEY = 'sk-admin'
+    const res = await request(app2).get('/api/v1/admin/agent-payers')
+    expect(res.status).toBe(401)
+    expect(res.body.error).toBe('Unauthorized: admin key or tenant API key required')
+  })
+
+  it('agent-payers 合法租户 Key → 200（透传成功）', async () => {
+    const res = await request(app2).get('/api/v1/admin/agent-payers').set('X-Api-Key', TENANT_A)
+    expect(res.status).toBe(200)
+    expect(res.body.wallets).toHaveLength(1)
+  })
+
+  it('其他 admin 路径仍由 adminAuth 保护', async () => {
+    const res = await request(app2).get('/api/v1/admin/system')
+    expect(res.status).toBe(401)
+    expect(res.body.error).toBe('Unauthorized: invalid admin key')
   })
 })

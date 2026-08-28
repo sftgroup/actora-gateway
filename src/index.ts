@@ -108,12 +108,12 @@ app.use('/mcp', mcpRouter)
 
 // ── Admin API (protected by admin key, not wallet auth) ──────────────────
 
-app.use('/api/v1/admin', adminRouter)
-
-// ── Agent Payer（组合鉴权：平台 ADMIN_KEY 或租户 API Key + agent 归属）──
-// 挂载在 admin 前缀下但独立鉴权（adminRouter 已移除该前缀路由，无冲突）。
+// Agent Payer（组合鉴权：平台 ADMIN_KEY 或租户 API Key + agent 归属）须先于
+// adminRouter 挂载——adminRouter 根级 router.use(adminAuth) 会拦截并 401 掉
+// 所有 /api/v1/admin/* 请求，路径不匹配也无法透传到后续挂载。
 
 app.use('/api/v1/admin/agent-payers', agentPayersRouter)
+app.use('/api/v1/admin', adminRouter)
 
 // ── Auth routes (public) ──────────────────────────────────────────────────
 
