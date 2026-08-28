@@ -91,7 +91,7 @@ beforeEach(() => {
   currentRow = null
   queryMock.mockImplementation((sql: string, params?: unknown[]) => {
     if (sql.startsWith('SELECT t.id')) return Promise.resolve({ rows: currentRow ? [currentRow] : [] })
-    if (sql.startsWith('SELECT id, features FROM plans')) return Promise.resolve({ rows: [{ id: 'free-1', features: {} }] })
+    if (sql.startsWith('SELECT id, features')) return Promise.resolve({ rows: [{ id: 'free-1', features: {}, quota_daily: 5000 }] })
     if (sql.startsWith('SELECT api_key FROM tenants')) return Promise.resolve({ rows: [{ api_key: null }] })
     if (sql.startsWith('INSERT INTO tenants')) return Promise.resolve({ rows: [{ id: 't-1' }] })
     if (sql.startsWith('UPDATE tenants SET api_key_hash')) return Promise.resolve({ rows: [] })
@@ -164,10 +164,12 @@ describe('C-end (user) sign-in keeps working', () => {
     expect(body.is_new).toBe(true)
     expect(body.tenant.kind).toBe('user')
     expect(body.tenant.planSlug).toBe('free')
+    // C 端 Free 限量（032）：新注册 user 继承 free plan 的 quota_daily（5000）
+    expect(body.tenant.quotaDaily).toBe(5000)
     const insertCall = queryMock.mock.calls.find((c: unknown[]) => (c[0] as string).startsWith('INSERT INTO tenants'))
     const [sql, params] = insertCall as [string, unknown[]]
     expect(sql).toContain("'user'")
-    expect(params).toEqual([WALLET, 'free-1', hash(body.api_key as string)])
+    expect(params).toEqual([WALLET, 'free-1', hash(body.api_key as string), 5000])
   })
 })
 

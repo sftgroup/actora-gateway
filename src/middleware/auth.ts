@@ -242,22 +242,25 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     ;(tenant as any).apiKey = apiKey
     isNew = true
   } else {
-    const freePlan = await pool.query(`SELECT id, features FROM plans WHERE slug = 'free' LIMIT 1`)
+    const freePlan = await pool.query(
+      `SELECT id, features, quota_daily FROM plans WHERE slug = 'free' LIMIT 1`
+    )
     const planId = freePlan.rows[0]?.id || null
+    const freeQuotaDaily = freePlan.rows[0]?.quota_daily ?? 0
     apiKey = generateApiKey()
 
     const inserted = await pool.query(
       `INSERT INTO tenants (wallet_address, kind, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key_hash)
-       VALUES ($1, 'user', $2, 0, 5, 1, $3)
+       VALUES ($1, 'user', $2, $4, 5, 1, $3)
        RETURNING id`,
-      [address, planId, hashApiKey(apiKey)]
+      [address, planId, hashApiKey(apiKey), freeQuotaDaily]
     )
     tenant = {
       id: inserted.rows[0].id,
       walletAddress: address,
       planId: planId || '',
       planSlug: 'free',
-      quotaDaily: 0,
+      quotaDaily: freeQuotaDaily,
       quotaUsed: 0,
       rateLimitRpm: 5,
       maxConcurrent: 1,
