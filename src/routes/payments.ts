@@ -25,6 +25,7 @@ import type { X402PaymentRequired } from '@0xinfrax/payments'
 import { paymentsService } from '../services/payments'
 import { a2aPeriodService } from '../services/payments-a2a-period'
 import { paymentsBridge } from '../services/payments-bridge'
+import { buyTokenPack } from '../services/token-packs'
 import { verifyAndCredit, x402Available } from '../services/x402'
 import { log } from '../services/chain-data-reader'
 import type { ChainKey } from '../services/chain-data-reader'
@@ -132,6 +133,50 @@ router.post('/', async (req: Request, res: Response, next) => {
         planId: tenantPlanId,
         planSlug: bound.planSlug,
         quotaDaily: bound.quotaDaily,
+      })
+      return
+    }
+
+    // ── Token pack purchases (AGENTX_CHARGING_PLAN §7.1) ────────────────────
+    // 超额 token 包 addon：套餐配额耗尽后的弹性用量。链路与 tenant-plan 一致
+    // （零经手）：用户向 payTo 转账 → 引擎验证 → buyTokenPack 激活 30 天滚动包。
+    //   chain / x402 → verify the on-chain payment then activate the pack
+    //   fiat         → 待 R4（Stripe 凭据到位后复用 checkout，扣费逻辑不变）
+    if (purpose === 'token-pack') {
+      const packId = body.packId !== undefined ? String(body.packId)
+        : metadata.packId !== undefined ? String(metadata.packId)
+        : ''
+      if (!subscriber || !packId) {
+        res.status(400).json({ error: 'token-pack: subscriber and packId are required' })
+        return
+      }
+      if (method !== 'chain' && method !== 'x402') {
+        res.status(400).json({ error: 'token-pack: unsupported method (use chain | x402)' })
+        return
+      }
+      const txHash = body.txHash ?? metadata.txHash
+      if (!txHash) {
+        res.status(400).json({ error: 'token-pack: txHash is required (chain | x402)' })
+        return
+      }
+      const pack = await buyTokenPack({
+        subscriber,
+        packId,
+        txHash: String(txHash),
+        chain,
+        verify: verifyAndCredit,
+      })
+      if (!pack) {
+        res.status(422).json({ error: 'Transaction is not a valid payment covering this token pack price' })
+        return
+      }
+      res.json({
+        method,
+        purpose,
+        paymentId: String(txHash),
+        packId,
+        tokens: pack.tokens,
+        expiresAt: pack.expiresAt,
       })
       return
     }

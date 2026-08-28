@@ -14,6 +14,7 @@ import { paymentsService } from '../services/payments'
 import { x402Available } from '../services/x402'
 import { resolveAccessSubject } from '../services/agent-access'
 import { isUserSessionPayerEnabled, resolveUserX402PaySession } from '../services/user-session-payer'
+import { getActiveTokenPackBalance, listTokenPacks, TOKEN_PACK_SPECS } from '../services/token-packs'
 import { log } from '../services/chain-data-reader'
 
 const router = Router()
@@ -86,6 +87,33 @@ router.get('/balance', async (req: Request, res: Response) => {
     res.json(body)
   } catch (err) {
     log.error(`billing/balance failed: ${(err as Error).message}`)
+    res.status(500).json({ error: (err as Error).message })
+  }
+})
+
+// GET /api/v1/billing/token-packs
+// 超额 token 包（AGENTX_CHARGING_PLAN §7.1）：返回规格目录 + 租户已购列表 +
+// 活跃包剩余总量（前端 Billing 页购买与余额展示）。
+router.get('/token-packs', async (req: Request, res: Response) => {
+  try {
+    if (!req.tenant) {
+      res.status(401).json({ error: 'Authentication required' })
+      return
+    }
+    const [balance, packs] = await Promise.all([
+      getActiveTokenPackBalance(req.tenant.id),
+      listTokenPacks(req.tenant.id),
+    ])
+    // 规格带 priceWei（前端转账精确金额）
+    const catalog = await Promise.all(
+      TOKEN_PACK_SPECS.map(async (s) => ({
+        ...s,
+        priceWei: (await resolveTokenPackAmountWei(s.id))?.toString() ?? '0',
+      }))
+    )
+    res.json({ catalog, balance, packs })
+  } catch (err) {
+    log.error(`billing/token-packs failed: ${(err as Error).message}`)
     res.status(500).json({ error: (err as Error).message })
   }
 })
