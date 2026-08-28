@@ -20,6 +20,17 @@ export interface A2ATaskPaymentInfo {
   payOptions?: { prepay: boolean; sessionKey: boolean }
 }
 
+/** AItrader REQ-4：单笔实际扣费明细（源自 a2a_pay_log 审计表）。 */
+export interface A2APaymentLogInfo {
+  payer: string
+  agentId: number
+  amountWei: string
+  refId: string
+  /** 实际支付方式：'x402'（预存 ledger）| 'mpc' | 'sessionKey'；历史记录为 null。 */
+  rail?: string | null
+  createdAt: string
+}
+
 export interface A2ATaskEvent {
   type: 'status'
   taskId: number
@@ -27,6 +38,8 @@ export interface A2ATaskEvent {
   outputData?: string
   errorMessage?: string
   payment?: A2ATaskPaymentInfo
+  /** AItrader REQ-4：任务实际扣费明细（completed 时附带，按 ref 从 a2a_pay_log 查询）。 */
+  payments?: A2APaymentLogInfo[]
   ts: number
 }
 

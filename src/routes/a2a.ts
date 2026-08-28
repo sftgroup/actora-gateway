@@ -15,6 +15,28 @@ import { getWorkerStatus } from '../services/a2a-worker'
 import { emitA2ATaskEvent, subscribeA2ATaskEvents, getA2ATaskEvent } from '../services/a2a-events'
 import { isUserSessionPayerEnabled } from '../services/user-session-payer'
 
+/**
+ * AItrader REQ-4：按任务 ref 从 a2a_pay_log 审计表加载实际扣费明细。
+ * 顶层与子委派统一用 `task:<taskId>` 作为 ref_id，故可一次查回该任务全部扣费。
+ */
+async function loadTaskPayments(taskId: number): Promise<
+  Array<{ payer: string; agentId: number; amountWei: string; refId: string; rail: string | null; createdAt: string }>
+> {
+  const { rows } = await getPool().query(
+    `SELECT payer, agent_id, amount_wei, ref_id, rail, created_at
+     FROM a2a_pay_log WHERE ref_id = $1 ORDER BY created_at ASC`,
+    [`task:${taskId}`]
+  ).catch(() => ({ rows: [] }))
+  return (rows as any[]).map((r) => ({
+    payer: r.payer,
+    agentId: r.agent_id,
+    amountWei: r.amount_wei,
+    refId: r.ref_id,
+    rail: r.rail,
+    createdAt: (r.created_at as Date).toISOString(),
+  }))
+}
+
 const router = Router()
 
 // ── Resume an awaiting_payment task after top-up ───────────────────────────
@@ -257,6 +279,8 @@ router.get('/tasks/:id/events', async (req: Request, res: Response) => {
             ref: String(r.payment_ref ?? ''),
             ...(payOptions ? { payOptions } : {}),
           } : undefined,
+          // AItrader REQ-4：completed 时附带实际扣费明细（按 ref 查审计表）。
+          ...(Number(r.status) === 2 ? { payments: await loadTaskPayments(taskId) } : {}),
           ts: Date.now(),
         }
         res.write(`data: ${JSON.stringify(ev)}\n\n`)
@@ -332,7 +356,8 @@ router.get('/task-result/:taskId', async (req: Request, res: Response) => {
       return
     }
 
-    res.json(rows[0])
+    // AItrader REQ-4：附带实际扣费明细（按 ref 从审计表查询，供上层平台展示支付方式）。
+    res.json({ ...rows[0], payments: await loadTaskPayments(taskId) })
   } catch (err: any) {
     console.error('[a2a] task-result error:', err.message)
     res.status(500).json({ error: 'Failed to fetch task result' })

@@ -77,6 +77,8 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
     expect(access.allowed).toBe(true)
     expect(tryAutoPayForDelegationMock).not.toHaveBeenCalled()
     expect(trySessionKeyPayForDelegationMock).not.toHaveBeenCalled()
+    // REQ-4：初始判定带 rail='x402'（用户 ledger 扣费）
+    expect(canAccessAgentOrPayMock).toHaveBeenCalledWith(USER, AGENT, { refId: REF, rail: 'x402' })
   })
 
   it('共存：escrow 已配置仍走 Session Key 自动代付，且转账目标固定为 EOA x402PayTo', async () => {
@@ -101,8 +103,8 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
     })
     expect(config.x402EscrowAddress).toBe('0xEscrowVault') // escrow 金库仍配置存续
     expect(trySessionKeyPayForDelegationMock.mock.calls[0][0].payTo).not.toBe('0xEscrowVault')
-    // 以 session 地址重试扣费
-    expect(canAccessAgentOrPayMock).toHaveBeenLastCalledWith(SESSION_ADDR, AGENT, { refId: REF })
+    // 以 session 地址重试扣费（REQ-4：rail='sessionKey' 标注支付方式）
+    expect(canAccessAgentOrPayMock).toHaveBeenLastCalledWith(SESSION_ADDR, AGENT, { refId: REF, rail: 'sessionKey' })
   })
 
   it('降级链：MPC 成功优先，Session Key 不触发', async () => {
@@ -116,6 +118,8 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
     expect(payer).toBe(MPC_WALLET)
     expect(tryAutoPayForDelegationMock.mock.calls[0][0]).toMatchObject({ agentId: AGENT, priceWei: PRICE_WEI })
     expect(trySessionKeyPayForDelegationMock).not.toHaveBeenCalled()
+    // REQ-4：MPC 代付成功重试扣费时 rail='mpc'
+    expect(canAccessAgentOrPayMock).toHaveBeenLastCalledWith(MPC_WALLET, AGENT, { refId: REF, rail: 'mpc' })
   })
 
   it('MPC、Session Key 均失败 → access.insufficient 保持（挂起 awaiting_payment）', async () => {

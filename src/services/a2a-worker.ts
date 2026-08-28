@@ -36,6 +36,7 @@ import { decryptApiKey } from '../lib/crypto'
 import { canAccessAgent, filterAccessibleAgents } from './agent-access'
 import { resolveDelegationPayer, AwaitingPaymentError, assertTopLevelTaskAccess } from './delegation-payment'
 import { emitA2ATaskEvent } from './a2a-events'
+import type { A2APaymentLogInfo } from './a2a-events'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -428,7 +429,25 @@ async function processTask(
       [taskId, finalContent, llmConfig.model, totalTokens]
     )
 
-    emitA2ATaskEvent({ type: 'status', taskId, status: 2, outputData: finalContent, ts: Date.now() })
+    // AItrader REQ-4：completed 事件附带实际扣费明细（按 ref 从审计表查询）。
+    const payRef = `task:${rootTaskId ?? taskId}`
+    const payRows = await pool.query<{
+      payer: string; agent_id: number; amount_wei: string; ref_id: string; rail: string | null; created_at: Date
+    }>(
+      `SELECT payer, agent_id, amount_wei, ref_id, rail, created_at
+       FROM a2a_pay_log WHERE ref_id = $1 ORDER BY created_at ASC`,
+      [payRef]
+    ).catch(() => ({ rows: [] }))
+    const payments: A2APaymentLogInfo[] = payRows.rows.map(r => ({
+      payer: r.payer,
+      agentId: r.agent_id,
+      amountWei: r.amount_wei,
+      refId: r.ref_id,
+      rail: r.rail,
+      createdAt: r.created_at.toISOString(),
+    }))
+
+    emitA2ATaskEvent({ type: 'status', taskId, status: 2, outputData: finalContent, payments, ts: Date.now() })
 
     const orchestrationNote = subTaskResults.length > 0
       ? ` (orchestrated ${subTaskResults.length} sub-task(s): ${subTaskResults.map(s => `#${s.taskId}→${s.agentName}`).join(', ')})`

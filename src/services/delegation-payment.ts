@@ -60,7 +60,7 @@ export async function resolveDelegationPayer(
   refId: string,
 ): Promise<ResolvedDelegationPayer> {
   let payer = taskClientAddress
-  let access = await canAccessAgentOrPay(payer, targetAgentId, { refId })
+  let access = await canAccessAgentOrPay(payer, targetAgentId, { refId, rail: 'x402' })
   if (access.allowed) return { payer, access }
 
   // 1. agent 自主钱包（MPC）自动代付入账其钱包 ledger → 以其为 payer 重试。
@@ -72,7 +72,7 @@ export async function resolveDelegationPayer(
     })
     if (agentWallet) {
       payer = agentWallet
-      access = await canAccessAgentOrPay(payer, targetAgentId, { refId })
+      access = await canAccessAgentOrPay(payer, targetAgentId, { refId, rail: 'mpc' })
     }
   }
 
@@ -85,7 +85,7 @@ export async function resolveDelegationPayer(
     })
     if (sessionAddress) {
       payer = sessionAddress
-      access = await canAccessAgentOrPay(payer, targetAgentId, { refId })
+      access = await canAccessAgentOrPay(payer, targetAgentId, { refId, rail: 'sessionKey' })
     }
   }
 

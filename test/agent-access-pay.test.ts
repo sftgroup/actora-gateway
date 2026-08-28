@@ -90,7 +90,7 @@ describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
     expect(paymentsService.deduct).not.toHaveBeenCalled()
   })
 
-  it('放行：余额足够 → deduct 成功 → pay-per-call + 审计写入', async () => {
+  it('放行：余额足够 → deduct 成功 → pay-per-call + 审计写入（默认 rail=x402）', async () => {
     const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42' })
 
     expect(res.allowed).toBe(true)
@@ -98,10 +98,19 @@ describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
     expect(res.amountWei).toBe('1000')
     expect(paymentsService.balanceOf).toHaveBeenCalledWith(SUB.toLowerCase())
     expect(paymentsService.deduct).toHaveBeenCalledWith(SUB.toLowerCase(), PRICE)
-    // 审计写入 a2a_pay_log
+    // 审计写入 a2a_pay_log（REQ-4：默认 rail='x402'）
     const insertCall = queryMock.mock.calls.find((c) => String(c[0]).startsWith('INSERT INTO a2a_pay_log'))
     expect(insertCall).toBeDefined()
-    expect(insertCall![1]).toEqual([SUB.toLowerCase(), AGENT, '1000', 'task:42'])
+    expect(insertCall![1]).toEqual([SUB.toLowerCase(), AGENT, '1000', 'task:42', 'x402'])
+  })
+
+  it('放行：显式传 rail（如 sessionKey/mpc）→ 审计带 rail', async () => {
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42', rail: 'sessionKey' })
+
+    expect(res.allowed).toBe(true)
+    const insertCall = queryMock.mock.calls.find((c) => String(c[0]).startsWith('INSERT INTO a2a_pay_log'))
+    expect(insertCall).toBeDefined()
+    expect(insertCall![1]).toEqual([SUB.toLowerCase(), AGENT, '1000', 'task:42', 'sessionKey'])
   })
 
   it('拒绝：deduct 返回 false（并发余额不足）→ denied', async () => {

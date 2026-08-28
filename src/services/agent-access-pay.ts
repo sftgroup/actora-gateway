@@ -50,7 +50,7 @@ function x402Enabled(): boolean {
 export async function canAccessAgentOrPay(
   subscriber: string,
   agentId: number,
-  opts?: { refId?: string },
+  opts?: { refId?: string; rail?: string },
 ): Promise<A2AAccessResult> {
   const sub = (subscriber || '').toLowerCase()
   if (!sub || sub === 'unknown') {
@@ -112,12 +112,12 @@ export async function canAccessAgentOrPay(
       return { allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment: { payTo, priceWei: price.toString() }, reason: 'Insufficient x402 balance' }
     }
 
-    // 审计（幂等）：同一 ref（taskId）重复调用不重复记账
+    // 审计（幂等）：同一 ref（taskId）重复调用不重复记账；rail 记录实际支付方式
     await getPool().query(
-      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id, rail)
+       VALUES ($1, $2, $3, $4, $5)
        ON CONFLICT (payer, agent_id, ref_id) DO NOTHING`,
-      [sub, agentId, price.toString(), refId]
+      [sub, agentId, price.toString(), refId, opts?.rail ?? 'x402']
     ).catch((err) => log.warn(`canAccessAgentOrPay: audit write failed: ${(err as Error).message}`))
 
     log.info(`A2A pay-per-call: subscriber=${sub} agentId=${agentId} deducted=${price.toString()} wei (ref=${refId})`)
