@@ -37,7 +37,7 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
   let keySource: string
   let platformKeyId: string | null = null
   let tenantKeyId: string | null = null
-  let resolvedModel = model || 'gpt-4o'
+  let resolvedModel = model || config.defaultModel
 
   const pool = getPool()
 

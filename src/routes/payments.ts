@@ -24,9 +24,8 @@ import { decodeHeader, isPaymentError } from '@0xinfrax/payments'
 import type { X402PaymentRequired } from '@0xinfrax/payments'
 import { paymentsService } from '../services/payments'
 import { a2aPeriodService } from '../services/payments-a2a-period'
-import { paymentsBridge } from '../services/payments-bridge'
-import { buyTokenPack } from '../services/token-packs'
-import { verifyAndCredit, x402Available } from '../services/x402'
+import { x402Available } from '../services/x402'
+import { createPaymentIntent, PaymentIntentError } from '../services/payment-intents'
 import { log } from '../services/chain-data-reader'
 import type { ChainKey } from '../services/chain-data-reader'
 
@@ -57,7 +56,9 @@ function sendPaymentError(res: Response, err: unknown): boolean {
 // POST /api/v1/payments — unified create (dispatch by rail)
 // body: { method, subscriber, agentId, planId?, period?, amountCents?, currency?,
 //         chain?, txHash?, valueWei?, successUrl?, cancelUrl?,
-//         purpose?: 'agent-subscription' | 'tenant-plan', tenantPlanId? }
+//         purpose?: 'agent-subscription' | 'tenant-plan' | 'token-pack', tenantPlanId?, packId? }
+// 业务分支（purpose / method 分发）已下沉到 services/payment-intents.ts：
+// 路由层只负责参数解析与 HTTP 响应映射。
 router.post('/', async (req: Request, res: Response, next) => {
   try {
     const body = req.body ?? {}
@@ -71,6 +72,9 @@ router.post('/', async (req: Request, res: Response, next) => {
     const tenantPlanId = body.tenantPlanId !== undefined ? String(body.tenantPlanId)
       : metadata.tenantPlanId !== undefined ? String(metadata.tenantPlanId)
       : ''
+    const packId = body.packId !== undefined ? String(body.packId)
+      : metadata.packId !== undefined ? String(metadata.packId)
+      : ''
     const agentId = Number(body.agentId ?? metadata.agentId ?? 0)
     const planId =
       body.planId !== undefined ? Number(body.planId)
@@ -79,231 +83,82 @@ router.post('/', async (req: Request, res: Response, next) => {
       : undefined
     const chain = resolveChain(body.chain)
 
-    // ── R19.3 / D11: tenant-plan purchases (platform subscription tiers) ────
-    // Same unified entry; the business binding is the only AgentX addition:
-    //   fiat  → Stripe checkout (client_reference carries purpose) → webhook binds
-    //   chain / x402 → verify the on-chain payment then bind (buyTenantPlan)
-    if (purpose === 'tenant-plan') {
-      if (!subscriber || !tenantPlanId) {
-        res.status(400).json({ error: 'tenant-plan: subscriber and tenantPlanId are required' })
-        return
-      }
-      if (method === 'fiat') {
-        const result = await paymentsService.createPayment({
-          method: 'fiat',
-          subscriber,
-          period: body.period ?? 'month',
-          currency: body.currency ?? 'usd',
-          chain,
-          amountCents: body.amountCents ? Number(body.amountCents) : undefined,
-          metadata: { purpose, tenantPlanId, resourceLabel: `tenant plan ${tenantPlanId}` },
-          clientReference: `${subscriber}|0|${tenantPlanId}|tenant-plan`,
-          successUrl: body.successUrl,
-          cancelUrl: body.cancelUrl,
-        })
-        if (result.method !== 'fiat') throw new Error('Unexpected fiat payment result')
-        res.json({ method: 'fiat', purpose, paymentId: result.paymentId, url: result.sessionUrl, sessionUrl: result.sessionUrl, sessionId: result.sessionId, redirect: true })
-        return
-      }
-      if (method !== 'chain' && method !== 'x402') {
-        res.status(400).json({ error: 'tenant-plan: unsupported method (use fiat | chain | x402)' })
-        return
-      }
-      const txHash = body.txHash ?? metadata.txHash
-      if (!txHash) {
-        res.status(400).json({ error: 'tenant-plan: txHash is required (chain | x402)' })
-        return
-      }
-      const bound = await paymentsBridge.buyTenantPlan({
-        subscriber,
-        planId: tenantPlanId,
-        txHash: String(txHash),
-        chain,
-        verify: verifyAndCredit,
-      })
-      if (!bound) {
-        res.status(422).json({ error: 'Transaction is not a valid payment covering this plan price' })
-        return
-      }
-      res.json({
-        method,
-        purpose,
-        paymentId: String(txHash),
-        tenantId: bound.tenantId,
-        planId: tenantPlanId,
-        planSlug: bound.planSlug,
-        quotaDaily: bound.quotaDaily,
-      })
-      return
-    }
+    const result = await createPaymentIntent({
+      method,
+      subscriber,
+      purpose,
+      agentId,
+      planId,
+      tenantPlanId,
+      packId,
+      period: body.period,
+      currency: body.currency,
+      chain,
+      amountCents: body.amountCents !== undefined ? Number(body.amountCents) : undefined,
+      valueWei: body.valueWei,
+      amountWei: body.amountWei,
+      salt: body.salt,
+      txHash: body.txHash ?? metadata.txHash,
+      payee: body.payee !== undefined ? String(body.payee) : undefined,
+      asset: body.asset !== undefined ? String(body.asset) : undefined,
+      metadata,
+      successUrl: body.successUrl,
+      cancelUrl: body.cancelUrl,
+    })
 
-    // ── Token pack purchases (AGENTX_CHARGING_PLAN §7.1) ────────────────────
-    // 超额 token 包 addon：套餐配额耗尽后的弹性用量。链路与 tenant-plan 一致
-    // （零经手）：用户向 payTo 转账 → 引擎验证 → buyTokenPack 激活 30 天滚动包。
-    //   chain / x402 → verify the on-chain payment then activate the pack
-    //   fiat         → 待 R4（Stripe 凭据到位后复用 checkout，扣费逻辑不变）
-    if (purpose === 'token-pack') {
-      const packId = body.packId !== undefined ? String(body.packId)
-        : metadata.packId !== undefined ? String(metadata.packId)
-        : ''
-      if (!subscriber || !packId) {
-        res.status(400).json({ error: 'token-pack: subscriber and packId are required' })
-        return
-      }
-      if (method !== 'chain' && method !== 'x402') {
-        res.status(400).json({ error: 'token-pack: unsupported method (use chain | x402)' })
-        return
-      }
-      const txHash = body.txHash ?? metadata.txHash
-      if (!txHash) {
-        res.status(400).json({ error: 'token-pack: txHash is required (chain | x402)' })
-        return
-      }
-      const pack = await buyTokenPack({
-        subscriber,
-        packId,
-        txHash: String(txHash),
-        chain,
-        verify: verifyAndCredit,
-      })
-      if (!pack) {
-        res.status(422).json({ error: 'Transaction is not a valid payment covering this token pack price' })
-        return
-      }
-      res.json({
-        method,
-        purpose,
-        paymentId: String(txHash),
-        packId,
-        tokens: pack.tokens,
-        expiresAt: pack.expiresAt,
-      })
-      return
-    }
-
-    switch (method) {
-      case 'fiat': {
-        if (!subscriber || !agentId || (!body.amountCents && planId === undefined)) {
-          res.status(400).json({ error: 'fiat: subscriber, agentId and amountCents (or planId for auto-pricing) are required' })
-          return
-        }
-        const result = await paymentsService.createPayment({
-          method: 'fiat',
-          subscriber,
-          period: body.period ?? 'month',
-          currency: body.currency ?? 'usd',
-          chain,
-          amountCents: body.amountCents ? Number(body.amountCents) : undefined,
-          pricing: planId !== undefined ? { planId } : undefined,
-          metadata: { agentId, planId, resourceLabel: `agent #${agentId}` },
-          clientReference: `${subscriber}|${agentId}|${planId ?? ''}`,
-          successUrl: body.successUrl,
-          cancelUrl: body.cancelUrl,
-        })
-        if (result.method !== 'fiat') throw new Error('Unexpected fiat payment result')
+    switch (result.kind) {
+      case 'fiat':
         // `url` is the host-native shape (kept for backward compat); `sessionUrl`
         // aligns with the generic client's CreatePaymentResult type.
-        res.json({ method: 'fiat', paymentId: result.paymentId, url: result.sessionUrl, sessionUrl: result.sessionUrl, sessionId: result.sessionId, redirect: true })
+        res.json({ method: 'fiat', purpose: result.purpose, paymentId: result.paymentId, url: result.sessionUrl, sessionUrl: result.sessionUrl, sessionId: result.sessionId, redirect: true })
         return
-      }
-      case 'chain': {
-        if (!subscriber || planId === undefined) {
-          res.status(400).json({ error: 'chain: subscriber and planId are required' })
-          return
-        }
-        const result = await paymentsService.createPayment({
-          method: 'chain',
-          subscriber,
-          chain,
-          valueWei: body.valueWei,
-          pricing: { planId },
-          metadata: { agentId, planId },
-        })
-        if (result.method !== 'chain') throw new Error('Unexpected chain payment result')
+      case 'chain':
         res.json({ method: 'chain', paymentId: result.paymentId })
         return
-      }
-      case 'x402': {
-        if (!x402Available()) {
-          res.status(503).json({ error: 'x402 is not configured (X402_ENABLED / X402_PAY_TO missing)' })
-          return
-        }
-        const txHash = body.txHash ?? metadata.txHash
-        if (!subscriber || !agentId || planId === undefined || !txHash) {
-          res.status(400).json({ error: 'x402: subscriber, agentId, planId and txHash are required' })
-          return
-        }
-        const registered = await paymentsBridge.subscribeX402({
-          subscriber,
-          agentId,
-          planId,
-          period: body.period ?? 'month',
-          txHash: String(txHash),
-          chain,
-          verify: verifyAndCredit,
-        })
-        if (!registered) {
-          res.status(422).json({ error: 'Transaction is not a valid x402 payment to the platform wallet' })
-          return
-        }
+      case 'x402':
         res.json({
           method: 'x402',
-          subscriptionId: registered.subscriptionId,
-          subscriber: subscriber.toLowerCase(),
-          agentId,
-          period: body.period ?? 'month',
-          expiresAt: registered.expiresAt,
-          creditedWei: registered.creditedWei,
+          subscriptionId: result.subscriptionId,
+          subscriber: result.subscriber,
+          agentId: result.agentId,
+          period: result.period,
+          expiresAt: result.expiresAt,
+          creditedWei: result.creditedWei,
         })
         return
-      }
-      case 'mpp': {
-        // Open a payment channel: verify the deposit tx and freeze the deposit.
-        const txHash = body.txHash ?? metadata.txHash
-        const valueWei = body.valueWei ?? metadata.valueWei
-        const salt = body.salt ?? metadata.salt
-        if (!subscriber || !valueWei || !salt || !txHash) {
-          res.status(400).json({ error: 'mpp: subscriber, valueWei (deposit), salt and txHash are required' })
-          return
-        }
-        const result = await paymentsService.createPayment({
-          method: 'mpp',
-          subscriber,
-          valueWei: String(valueWei),
-          salt: String(salt),
-          txHash: String(txHash),
-          chain,
-          metadata,
-        })
-        if (result.method !== 'mpp') throw new Error('Unexpected mpp payment result')
+      case 'mpp':
         res.json({ method: 'mpp', channelId: result.channelId, depositWei: result.depositWei, payee: result.payee })
         return
-      }
-      case 'a2a': {
-        // Phase 1 of a2a-pay: create a payment intent (paymentId, amount, payee).
-        // Self-hosted rail (R17.5): @0xinfrax/payments removed a2a from the
-        // generic engine, so this goes through A2APeriodService on the
-        // AgentX-owned payment_intents table.
-        const amountWei = body.valueWei ?? metadata.valueWei ?? body.amountWei
-        if (!subscriber || !amountWei) {
-          res.status(400).json({ error: 'a2a: subscriber and valueWei are required' })
-          return
-        }
-        const result = await a2aPeriodService.createA2AIntent({
-          payer: subscriber,
-          amountWei: String(amountWei),
-          payee: body.payee,
-          asset: body.asset,
-          chain,
-          metadata,
-        })
+      case 'a2a':
         res.json({ method: 'a2a', paymentId: result.paymentId, amountWei: result.amountWei, payee: result.payee })
         return
-      }
-      default:
-        res.status(400).json({ error: `Unsupported payment method "${method}" (use fiat | chain | x402 | mpp | a2a)` })
+      case 'tenant-plan':
+        res.json({
+          method: result.method,
+          purpose: result.purpose,
+          paymentId: result.paymentId,
+          tenantId: result.tenantId,
+          planId: result.planId,
+          planSlug: result.planSlug,
+          quotaDaily: result.quotaDaily,
+        })
+        return
+      case 'token-pack':
+        res.json({
+          method: result.method,
+          purpose: result.purpose,
+          paymentId: result.paymentId,
+          packId: result.packId,
+          tokens: result.tokens,
+          expiresAt: result.expiresAt,
+        })
+        return
     }
   } catch (err) {
+    if (err instanceof PaymentIntentError) {
+      res.status(err.status).json({ error: err.message })
+      return
+    }
     if (sendPaymentError(res, err)) return
     log.error(`payments create failed: ${(err as Error).message}`)
     next(err)

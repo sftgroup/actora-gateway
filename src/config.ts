@@ -17,6 +17,10 @@ export const config = {
 
   sessionTtlSec: parseInt(process.env.SESSION_TTL_SEC || '86400', 10),
 
+  // 平台 LLM 默认模型——BYOK / 平台 key 未显式指定 model 时的统一兜底
+  // （chat.ts / a2a-worker.ts / admin 平台 key 默认列表共用，避免分散硬编码）。
+  defaultModel: process.env.DEFAULT_MODEL || 'deepseek-chat',
+
   // MCP / On-chain read — Dual-chain
   // Sepolia
   rpcUrl: process.env.RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com',

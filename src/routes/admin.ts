@@ -72,7 +72,7 @@ router.post('/platform-keys', async (req: Request, res: Response) => {
     const planIds = planResult.rows.map((r: any) => r.id)
 
     const encrypted = encryptApiKey(api_key, config.masterEncryptionKey)
-    const modelList: string[] = models || [provider === 'deepseek' ? 'deepseek-chat' : 'gpt-4o']
+    const modelList: string[] = models || [provider === 'deepseek' ? 'deepseek-chat' : config.defaultModel]
 
     await pool.query(
       `INSERT INTO platform_api_keys (provider, endpoint, api_key, plan_ids, models, weight, is_active)
