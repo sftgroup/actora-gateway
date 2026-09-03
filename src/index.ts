@@ -35,6 +35,7 @@ import skillsRouter from './routes/skills'
 import agentMcpRouter from './routes/agent-mcp'
 import schedulesRouter from './routes/schedules'
 import billingRouter from './routes/billing'
+import agentWalletsRouter from './routes/agent-wallets'
 import autoRenewRouter from './routes/auto-renew'
 
 const app = express()
@@ -206,6 +207,8 @@ api.use('/traces', tracesRouter)
 api.use('/', chatTasksRouter)
 // User scheduled tasks (R10) — triggers chat tasks automatically.
 api.use('/schedules', schedulesRouter)
+// C-4 用户侧 Agent MPC 钱包管理（access_token，绑定/解锁/解绑自有 agent 的支付钱包）
+api.use('/billing/agent-wallets', agentWalletsRouter)
 // B-end billing (R19.7 companion): balance query for tenant / end-user wallets.
 api.use('/billing', billingRouter)
 // ERC-4337 auto-renew (t9): enable/confirm/disable/status for on-chain subscriptions.
