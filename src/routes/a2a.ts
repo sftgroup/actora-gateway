@@ -167,6 +167,8 @@ router.get('/session-key/info', async (req: Request, res: Response) => {
       chain: config.sessionKeyChain,
       chainId: config.sessionKeyChainId,
       baseUrl: config.sessionKeyPublicUrl || config.sessionKeyServerUrl,
+      // x402-pay 白名单收款地址：通用授权（不绑定任务）时前端用它构造 contracts 白名单。
+      payTo: config.x402PayTo ?? '',
     })
   } catch (err: any) {
     console.error('[a2a] session-key/info error:', err.message)
