@@ -16,19 +16,11 @@ import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { agentPayerAuth } from '../middleware/agentPayerAuth'
 import { bindAgentPayerWallet, resolveAgentPayer, unlockAgentPayerSession, agentPayerChainBalance } from '../services/agent-payer'
+import { agentOwnedBy } from '../services/agent-ownership'
 
 const router = Router()
 
 router.use(agentPayerAuth)
-
-/** agent 是否属于某租户（agents.owner = 租户钱包地址）。 */
-async function agentOwnedByTenant(agentId: number, walletAddress: string): Promise<boolean> {
-  const { rows } = await getPool().query(
-    `SELECT 1 FROM agents WHERE id = $1 AND LOWER(owner) = LOWER($2)`,
-    [agentId, walletAddress]
-  )
-  return rows.length > 0
-}
 
 /**
  * tenant scope 下的归属门卫：非自有 agent → 403。
@@ -46,7 +38,7 @@ async function ensureTenantAgentAccess(req: Request, res: Response, agentId: num
     res.status(401).json({ error: 'Tenant not resolved' })
     return false
   }
-  const owned = await agentOwnedByTenant(agentId, tenant.walletAddress)
+  const owned = await agentOwnedBy(agentId, tenant.walletAddress)
   if (!owned) {
     res.status(403).json({ error: 'Tenant does not own this agent' })
     return false

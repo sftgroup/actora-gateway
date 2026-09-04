@@ -86,12 +86,15 @@ export async function resolveAgentPayerByAddress(walletAddress: string): Promise
 
 /** 绑定 agent 与 MPC 钱包（运维/管理操作）。 */
 export async function bindAgentPayerWallet(params: { agentId: number; email: string; walletAddress: string; chain?: string }): Promise<void> {
+  const chain = (params.chain || 'oxachain').toLowerCase()
+  // 白名单兜底：非法 chain 一律拒绝，避免任意值落库影响后续代付链路（tryAutoPayForDelegation）。
+  if (chain !== 'oxachain') throw new Error(`Unsupported chain: ${chain}`)
   await getPool().query(
     `INSERT INTO agent_payer_wallets (agent_id, email, wallet_address, chain)
      VALUES ($1, $2, $3, $4)
      ON CONFLICT (agent_id) DO UPDATE SET email = EXCLUDED.email, wallet_address = EXCLUDED.wallet_address,
        chain = EXCLUDED.chain, updated_at = NOW()`,
-    [params.agentId, params.email, params.walletAddress.toLowerCase(), params.chain || 'oxachain']
+    [params.agentId, params.email, params.walletAddress.toLowerCase(), chain]
   )
 }
 

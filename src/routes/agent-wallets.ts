@@ -17,17 +17,12 @@
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { bindAgentPayerWallet, unlockAgentPayerSession } from '../services/agent-payer'
+import { agentOwnedBy } from '../services/agent-ownership'
 
 const router = Router()
 
-/** agent 是否属于当前租户（agents.owner = 租户钱包地址）。 */
-async function agentOwnedByUser(agentId: number, walletAddress: string): Promise<boolean> {
-  const { rows } = await getPool().query(
-    `SELECT 1 FROM agents WHERE id = $1 AND LOWER(owner) = LOWER($2)`,
-    [agentId, walletAddress]
-  )
-  return rows.length > 0
-}
+/** 受支持的链（仅 OxaChain）。非法值直接拒绝，避免任意 chain 落库影响代付链路。 */
+const SUPPORTED_CHAINS = ['oxachain']
 
 /**
  * 用户归属门卫：未认证 → 401；非自有 agent → 403。
@@ -39,7 +34,7 @@ async function ensureUserAgentAccess(req: Request, res: Response, agentId: numbe
     res.status(401).json({ error: 'Authentication required' })
     return false
   }
-  const owned = await agentOwnedByUser(agentId, tenant.walletAddress)
+  const owned = await agentOwnedBy(agentId, tenant.walletAddress)
   if (!owned) {
     res.status(403).json({ error: 'You do not own this agent' })
     return false
@@ -79,6 +74,10 @@ router.post('/', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'agentId, email, and walletAddress are required' })
       return
     }
+    if (chain !== undefined && chain !== null && !SUPPORTED_CHAINS.includes(String(chain))) {
+      res.status(400).json({ error: `Unsupported chain: ${chain}` })
+      return
+    }
     if (!(await ensureUserAgentAccess(req, res, Number(agentId)))) return
     await bindAgentPayerWallet({ agentId: Number(agentId), email, walletAddress, chain })
     res.status(201).json({ success: true })
@@ -100,7 +99,10 @@ router.post('/:agentId/unlock', async (req: Request, res: Response) => {
     const result = await unlockAgentPayerSession(agentId, String(code))
     res.json({ success: true, address: result.address, expiresAt: result.expiresAt })
   } catch (err: any) {
-    res.status(400).json({ error: err.message })
+    // 系统/上游状态错误（未配置、SDK 缺失、会话令牌为空）→ 500；验证码等业务错误 → 400
+    const msg = err?.message ?? ''
+    const isSystemError = msg.includes('not configured') || msg.includes('not installed') || msg.includes('empty session token')
+    res.status(isSystemError ? 500 : 400).json({ error: msg })
   }
 })
 
