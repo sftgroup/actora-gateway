@@ -35,6 +35,7 @@ router.get('/', async (req: Request, res: Response) => {
       ? req.query.capabilities.split(',').map((s) => s.trim()).filter(Boolean)
       : []
     const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : ''
+    const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : ''
     const fromId = parseIntOptional(req.query.fromId)
     const toId = parseIntOptional(req.query.toId)
     const page = Math.max(1, parseIntOptional(req.query.page) ?? 1)
@@ -55,6 +56,10 @@ router.get('/', async (req: Request, res: Response) => {
       params.push(capabilities)
       where.push(`capabilities && $${params.length}`)
     }
+    if (source === 'chain' || source === 'central') {
+      params.push(source)
+      where.push(`source = $${params.length}`)
+    }
     if (fromId !== null) {
       params.push(fromId)
       where.push(`id >= $${params.length}`)
@@ -68,7 +73,7 @@ router.get('/', async (req: Request, res: Response) => {
     const [{ rows }] = await Promise.all([
       pool.query(
         `SELECT id, owner, name, description, tags, capabilities, skills, category, is_active,
-                agent_created_at, synced_at, created_at
+                source, agent_created_at, synced_at, created_at
          FROM agents
          ${whereSql}
          ORDER BY id DESC
@@ -171,7 +176,7 @@ router.get('/:id', async (req: Request, res: Response) => {
     }
     const { rows } = await pool.query(
       `SELECT id, owner, name, description, tags, capabilities, skills, is_active,
-              agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
+              source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
        FROM agents WHERE id = $1`,
       [id]
     )
@@ -180,22 +185,43 @@ router.get('/:id', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Agent not found' })
     }
 
-    // On-chain subscription plans maintained by the event-driven plans indexer.
-    const { rows: planRows } = await pool.query(
-      `SELECT plan_id, agent_id, creator, price, period, pay_token, trial_days, active
-       FROM subscription_plans WHERE agent_id = $1 AND active = true
-       ORDER BY plan_id ASC`,
-      [id]
-    )
-    const subscriptionPlans = planRows.map((p) => ({
-      planId: Number(p.plan_id),
-      price: p.price,                    // wei, decimal string (avoids JS precision loss)
-      period: p.period,
-      payToken: p.pay_token,
-      isActive: p.active,
-      trialDays: Number(p.trial_days),
-      creator: p.creator,
-    }))
+    // 中心化 Agent：订阅计划来自 central_plans（同一响应结构，前端订阅流程无感）；
+    // 链上 Agent：计划来自事件索引的 subscription_plans 表。
+    let subscriptionPlans: Array<Record<string, unknown>> = []
+    if (rows[0].source === 'central') {
+      const { rows: centralRows } = await pool.query(
+        `SELECT id, price_wei, period, active
+         FROM central_plans WHERE agent_id = $1 AND active = true
+         ORDER BY id ASC`,
+        [id]
+      )
+      subscriptionPlans = centralRows.map((p) => ({
+        planId: Number(p.id),
+        price: String(p.price_wei),          // wei, decimal string (avoids JS precision loss)
+        period: p.period,
+        payToken: 'native',
+        isActive: p.active,
+        trialDays: 0,
+        creator: rows[0].owner,
+      }))
+    } else {
+      // On-chain subscription plans maintained by the event-driven plans indexer.
+      const { rows: planRows } = await pool.query(
+        `SELECT plan_id, agent_id, creator, price, period, pay_token, trial_days, active
+         FROM subscription_plans WHERE agent_id = $1 AND active = true
+         ORDER BY plan_id ASC`,
+        [id]
+      )
+      subscriptionPlans = planRows.map((p) => ({
+        planId: Number(p.plan_id),
+        price: p.price,                    // wei, decimal string (avoids JS precision loss)
+        period: p.period,
+        payToken: p.pay_token,
+        isActive: p.active,
+        trialDays: Number(p.trial_days),
+        creator: p.creator,
+      }))
+    }
 
     res.json({ ...rows[0], subscriptionPlans })
   } catch (err: any) {

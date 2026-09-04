@@ -284,8 +284,17 @@ export class PaymentsBridge {
     const from = (payRows[0]?.from_address ?? '').toLowerCase()
     if (!from || from !== input.subscriber.toLowerCase()) return null
     try {
-      const plan = await chainDataReader.getPlan(input.chain, input.planId)
-      if (credited < plan.price) return null
+      if (input.agentId < 0) {
+        // Centralized agent — plan price lives in central_plans (no on-chain plan).
+        const { rows } = await getPool().query(
+          `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
+          [input.planId, input.agentId]
+        )
+        if (rows.length && credited < BigInt(String(rows[0].price_wei))) return null
+      } else {
+        const plan = await chainDataReader.getPlan(input.chain, input.planId)
+        if (credited < plan.price) return null
+      }
     } catch { /* plan lookup is best-effort */ }
     const sub = await this.registerX402Subscription({
       subscriber: from,

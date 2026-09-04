@@ -106,6 +106,31 @@ router.post('/webhook', async (req: Request, res: Response, next) => {
   }
 })
 
+// GET /api/v1/fiat/subscriptions?subscriber= — 钱包的全部链下订阅（fiat/x402）
+// 中心化 Agent（负 ID）的订阅记录在此表，供用户订阅列表无感展示与续订。
+router.get('/subscriptions', async (req: Request, res: Response, next) => {
+  try {
+    const subscriber = String(req.query.subscriber ?? '').toLowerCase()
+    if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
+      res.status(400).json({ error: 'subscriber (0x wallet address) is required' })
+      return
+    }
+    const { rows } = await getPool().query(
+      `SELECT id, agent_id, plan_id, provider, provider_sub_id, status, currency,
+              amount_cents, period, starts_at, expires_at, created_at, updated_at
+       FROM fiat_subscriptions
+       WHERE subscriber = $1
+       ORDER BY created_at DESC`,
+      [subscriber]
+    )
+    log.info(`fiat/subscriptions(subscriber=${subscriber}) → ${rows.length} records`)
+    res.json({ subscriptions: rows })
+  } catch (err) {
+    log.error(`fiat/subscriptions failed: ${(err as Error).message}`)
+    next(err)
+  }
+})
+
 // GET /api/v1/fiat/status?subscriber=&agentId= — active fiat subscription check
 router.get('/status', async (req: Request, res: Response, next) => {
   try {

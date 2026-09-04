@@ -12,6 +12,7 @@
 import type { ChainKey } from '@0xinfrax/payments'
 import { hasSubscriptionAccess } from './subscription-access'
 import { chainDataReader, log } from './chain-data-reader'
+import { getPool } from '../lib/db'
 
 // ── Short-TTL cache (avoid per-message on-chain round-trips) ───────────────
 const ACCESS_TTL_MS = 30_000
@@ -44,8 +45,16 @@ export async function canAccessAgent(
     if (owned.includes(agentId)) {
       ok = true
     } else {
-      // 2. Subscribed (chain OR fiat/x402)
-      ok = await hasSubscriptionAccess(sub, agentId, chain)
+      // 1b. Centralized agent — ownership lives in the agents table (no chain token).
+      if (agentId < 0) {
+        const { rows } = await getPool().query(
+          `SELECT 1 FROM agents WHERE id = $1 AND LOWER(owner) = $2 AND is_active`,
+          [agentId, sub]
+        )
+        ok = rows.length > 0
+      }
+      // 2. Subscribed (chain OR fiat/x402 — fiat_subscriptions covers central plans)
+      if (!ok) ok = await hasSubscriptionAccess(sub, agentId, chain)
     }
   } catch (err) {
     log.warn(`canAccessAgent failed: ${(err as Error).message}`)

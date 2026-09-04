@@ -36,6 +36,7 @@ import agentMcpRouter from './routes/agent-mcp'
 import schedulesRouter from './routes/schedules'
 import billingRouter from './routes/billing'
 import agentWalletsRouter from './routes/agent-wallets'
+import agentsCentralRouter from './routes/agents-central'
 import autoRenewRouter from './routes/auto-renew'
 
 const app = express()
@@ -122,6 +123,9 @@ app.get('/api/v1/auth/challenge', getChallenge)
 app.post('/api/v1/auth/verify', verifyChallenge)
 
 // ── Agents API (public, no auth needed) ────────────────────────────────────
+// 中心化 Agent 管理（JWT）必须先于公共 agentsRouter 挂载，避免 /:id 吞掉 /central。
+
+app.use('/api/v1/agents/central', apiKeyAuth, authMiddleware, agentsCentralRouter)
 
 app.use('/api/v1/agents', agentsRouter)
 
@@ -179,7 +183,7 @@ app.post('/api/v1/agents-sync', async (_req, res, next) => {
 // ── Protected routes (auth + rate-limit only on known paths) ─────────────
 
 // Known protected API path prefixes (anything else under /api/v1 returns 404)
-const PROTECTED_PREFIXES = ['/chat/completions', '/tenant/', '/agent/', '/traces/', '/auth/api-key', '/sessions', '/tasks', '/schedules', '/billing/']
+const PROTECTED_PREFIXES = ['/chat/completions', '/tenant/', '/agent/', '/traces/', '/auth/api-key', '/sessions', '/tasks', '/schedules', '/billing/', '/agents/central']
 
 app.use('/api/v1', (req, _res, next) => {
   if (PROTECTED_PREFIXES.some(p => req.path.startsWith(p))) {
