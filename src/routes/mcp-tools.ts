@@ -139,6 +139,34 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
 
+  // ── Centralized agents (C-6, off-chain gateway DB) ─────────────────────
+  {
+    name: 'agentx_central_agent_list',
+    description: 'List centralized agents (source="central", off-chain, negative IDs — NOT on-chain NFTs). Returns subscription plans from central_plans with the same structure as on-chain plans. Public read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        activeOnly: { type: 'boolean', description: 'Only return is_active=true agents' },
+        category: { type: 'string', description: 'Category filter, e.g. "finance"' },
+        capabilities: { type: 'string', description: 'Comma-separated capability filter, e.g. "chat,trading"' },
+        page: { type: 'integer', description: 'Page number (default 1)' },
+        pageSize: { type: 'integer', description: 'Page size (default 50, max 100)' },
+      },
+    },
+  },
+  {
+    name: 'agentx_central_subscription_check',
+    description: 'Check whether a wallet has an active subscription for a centralized agent (negative agentId). Resolves off-chain fiat/x402 records first (resolveAccess), same rail as the in-app subscription flow. Public read.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        subscriber: { type: 'string', description: 'Wallet address (0x...)' },
+        agentId: { type: 'integer', description: 'Centralized agent ID (negative)' },
+      },
+      required: ['subscriber', 'agentId'],
+    },
+  },
+
   // ── A2AProtocol ─────────────────────────────────────────────────────────
   {
     name: 'agentx_a2a_create_task',

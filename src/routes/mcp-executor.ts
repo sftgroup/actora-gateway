@@ -14,6 +14,7 @@ import type { ChainKey, ChainInfo } from '../services/chain-config'
 import { hasSubscriptionAccess } from '../services/subscription-access'
 import { MCP_TOOLS } from './mcp-tools'
 import { ZERO_ADDRESS } from '../lib/constants'
+import { getPool } from '../lib/db'
 
 function resolveChain(args: Record<string, unknown>): ChainInfo {
   const key = (args.chain as string)?.toLowerCase() === 'oxachain' ? 'oxachain' : 'sepolia'
@@ -268,6 +269,91 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
           chain: chainLabel,
           chainId,
         }
+
+      // ── Centralized agents (C-6, off-chain gateway DB) ──────────────
+      case 'agentx_central_agent_list': {
+        const pool = getPool()
+        const activeOnly = args.activeOnly === true || args.activeOnly === 'true'
+        const category = String(args.category ?? '').trim().toLowerCase()
+        const capabilities = String(args.capabilities ?? '')
+          .split(',').map(s => s.trim()).filter(Boolean)
+        const page = Math.max(1, Number(args.page ?? 1) || 1)
+        const pageSize = Math.min(100, Math.max(1, Number(args.pageSize ?? 50) || 50))
+
+        const where: string[] = ["source = 'central'"]
+        const params: unknown[] = []
+        if (activeOnly) {
+          params.push(true)
+          where.push(`is_active = $${params.length}`)
+        }
+        if (category) {
+          params.push(category)
+          where.push(`category = $${params.length}`)
+        }
+        if (capabilities.length > 0) {
+          params.push(capabilities)
+          where.push(`capabilities && $${params.length}`)
+        }
+        const whereSql = `WHERE ${where.join(' AND ')}`
+
+        const { rows } = await pool.query(
+          `SELECT id, owner, name, description, tags, capabilities, skills, category, is_active, source, created_at
+           FROM agents ${whereSql}
+           ORDER BY id DESC
+           LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+          [...params, pageSize, (page - 1) * pageSize]
+        )
+        const total = Number((await pool.query(`SELECT COUNT(*) AS total FROM agents ${whereSql}`, params)).rows[0]?.total ?? 0)
+
+        // 附带订阅计划（central_plans，同一响应结构）——批量一次查询避免 N+1。
+        let plansByAgent: Map<number, Record<string, unknown>[]> = new Map()
+        if (rows.length > 0) {
+          const { rows: planRows } = await pool.query(
+            `SELECT id, agent_id, price_wei, period, active
+             FROM central_plans
+             WHERE agent_id = ANY($1::int[]) AND active = true
+             ORDER BY id ASC`,
+            [rows.map((r: { id: number }) => r.id)]
+          )
+          plansByAgent = new Map()
+          for (const p of planRows) {
+            if (!plansByAgent.has(p.agent_id)) plansByAgent.set(p.agent_id, [])
+            plansByAgent.get(p.agent_id)!.push({
+              planId: Number(p.id),
+              price: String(p.price_wei),
+              period: p.period,
+              payToken: 'native',
+              isActive: p.active,
+              trialDays: 0,
+              creator: (rows.find((r: { id: number }) => r.id === p.agent_id) as { owner: string } | undefined)?.owner ?? null,
+            })
+          }
+        }
+        const agents = rows.map((a: Record<string, unknown>) => ({
+          id: a.id,
+          owner: a.owner,
+          name: a.name,
+          description: a.description,
+          tags: a.tags,
+          capabilities: a.capabilities,
+          skills: a.skills,
+          category: a.category,
+          isActive: a.is_active,
+          source: a.source,
+          createdAt: a.created_at,
+          subscriptionPlans: plansByAgent.get(a.id as number) ?? [],
+        }))
+        return { agents, total, page, pageSize }
+      }
+      case 'agentx_central_subscription_check': {
+        const subscriber = String(args.subscriber ?? '')
+        if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
+          return { error: 'subscriber must be a valid 0x wallet address' }
+        }
+        const agentId = Number(args.agentId)
+        const active = await hasSubscriptionAccess(subscriber, agentId, 'oxachain')
+        return { active, subscriber, agentId }
+      }
 
       // ── A2A ───────────────────────────────────────
       case 'agentx_a2a_get_task': {
