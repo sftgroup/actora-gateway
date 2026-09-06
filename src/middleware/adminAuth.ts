@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Admin Auth Middleware
+// Actora Gateway — Admin Auth Middleware
 // ---------------------------------------------------------------------------
 // Simple shared-secret auth for admin routes.
 // Pass via Authorization: Bearer <ADMIN_KEY> or X-Admin-Key header.

@@ -1,4 +1,4 @@
-// AgentX Gateway — /agent/runs x402 gating scope unit tests.
+// Actora Gateway — /agent/runs x402 gating scope unit tests.
 // Regression for the AITRADER_AGENT_RUNS_402_REQ issue: the x402 pay-per-request
 // gate must apply ONLY to conversations targeting an UNSUBSCRIBED agent
 // (hasAgentId && !hasInline && no subscription). Pure-inline requests and

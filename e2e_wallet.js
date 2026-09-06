@@ -53,7 +53,7 @@ async function mcp(name, args) {
 }
 
 async function main() {
-  console.log('=== AgentX E2E Wallet Injection Test ===\n');
+  console.log('=== Actora E2E Wallet Injection Test ===\n');
   const provider = new ethers.JsonRpcProvider(RPC_URL);
   const wallet = new ethers.Wallet(PK, provider);
   const bal = await provider.getBalance(wallet.address);
@@ -120,14 +120,14 @@ async function main() {
   // TEST 6: MCP Integration
   console.log('\n--- [6] MCP Integration ---');
   try {
-    const r = await mcp('agentx_identity_list', { ownerAddress: wallet.address });
+    const r = await mcp('actora_identity_list', { ownerAddress: wallet.address });
     const t = JSON.parse(r?.result?.content?.[0]?.text || '{}');
     log('MCP identity_list', 'PASS', 'found ' + (t.agentIds?.length || 0) + ' agents');
   } catch (e) { log('MCP identity_list', 'FAIL', e.message?.substring(0, 80)); }
 
   for (const aid of agentIds) {
     try {
-      const r = await mcp('agentx_identity_exists', { agentId: aid });
+      const r = await mcp('actora_identity_exists', { agentId: aid });
       const t = JSON.parse(r?.result?.content?.[0]?.text || '{}');
       log('MCP exists(' + aid + ')', t.exists ? 'PASS' : 'FAIL', 'exists=' + t.exists);
     } catch (e) { log('MCP exists(' + aid + ')', 'FAIL', e.message?.substring(0, 80)); }
@@ -135,7 +135,7 @@ async function main() {
 
   for (const aid of agentIds) {
     try {
-      const r = await mcp('agentx_reputation_get', { agentId: aid });
+      const r = await mcp('actora_reputation_get', { agentId: aid });
       const t = JSON.parse(r?.result?.content?.[0]?.text || '{}');
       log('MCP reputation(' + aid + ')', 'PASS', 'avg=' + t.averageScore + ' count=' + t.reviewCount);
     } catch (e) { log('MCP reputation(' + aid + ')', 'FAIL', e.message?.substring(0, 80)); }
@@ -144,13 +144,13 @@ async function main() {
   // TEST 7: Subscription
   console.log('\n--- [7] Subscription ---');
   try {
-    const r = await mcp('agentx_subscription_check', { subscriberAddress: wallet.address, agentId: agentIds[0] });
+    const r = await mcp('actora_subscription_check', { subscriberAddress: wallet.address, agentId: agentIds[0] });
     const t = JSON.parse(r?.result?.content?.[0]?.text || '{}');
     log('MCP sub_check', 'PASS', 'active=' + t.active);
   } catch (e) { log('MCP sub_check', 'FAIL', e.message?.substring(0, 80)); }
 
   try {
-    const r = await mcp('agentx_subscription_plans', { planId: 1 });
+    const r = await mcp('actora_subscription_plans', { planId: 1 });
     const t = JSON.parse(r?.result?.content?.[0]?.text || '{}');
     log('MCP plans', t.note ? 'SKIP' : 'PASS', t.note || JSON.stringify(t).substring(0, 60));
   } catch (e) { log('MCP plans', 'FAIL', e.message?.substring(0, 80)); }

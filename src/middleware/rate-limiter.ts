@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Rate Limiter Middleware
+// Actora Gateway — Rate Limiter Middleware
 // ---------------------------------------------------------------------------
 // Three-layer rate limiting:
 //   1. Global IP-level (express-rate-limit)

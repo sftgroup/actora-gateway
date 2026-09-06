@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Configuration
+// Actora Gateway — Configuration
 // ---------------------------------------------------------------------------
 
 import dotenv from 'dotenv'
@@ -9,7 +9,7 @@ export const config = {
   port: parseInt(process.env.PORT || '3090', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
 
-  databaseUrl: process.env.DATABASE_URL || 'postgresql://localhost:5432/agentx_gateway',
+  databaseUrl: process.env.DATABASE_URL || 'postgresql://localhost:5432/actora_gateway',
   redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
 
   jwtSecret: process.env.JWT_SECRET || 'dev-secret-change-me',
@@ -63,7 +63,7 @@ export const config = {
   orchestrateMaxDepth: parseInt(process.env.ORCHESTRATE_MAX_DEPTH || '4', 10),
 
   // Public-facing Gateway URL — recorded on auto-approved developer integrations
-  // so callers know which AGENTX_GATEWAY_URL to configure.
+  // so callers know which ACTORA_GATEWAY_URL to configure.
   publicGatewayUrl: process.env.PUBLIC_GATEWAY_URL || `http://127.0.0.1:${process.env.PORT || '3090'}`,
 
   a2aProtocol: process.env.A2A_PROTOCOL || '0x309C7447d89f3087A9924BB686d88df020F7e9cB',

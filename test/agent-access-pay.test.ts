@@ -1,4 +1,4 @@
-// AgentX Gateway — R19.7 A2A 委派按次付费（x402 余额模式）单元测试。
+// Actora Gateway — R19.7 A2A 委派按次付费（x402 余额模式）单元测试。
 // 覆盖：已订阅/拥有放行（不扣费）、x402 未启用拒绝、余额不足拒绝、
 // 余额足够 deduct 成功放行（pay-per-call + 审计写入）、未知订阅者拒绝。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'

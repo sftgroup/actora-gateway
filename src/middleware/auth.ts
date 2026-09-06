@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Auth Middleware
+// Actora Gateway — Auth Middleware
 // ---------------------------------------------------------------------------
 // EIP-191 wallet signature auth + JWT + auto tenant creation.
 // ---------------------------------------------------------------------------
@@ -56,7 +56,7 @@ export function hashApiKey(apiKey: string): string {
 }
 
 export function generateApiKey(): string {
-  return 'agentx_' + crypto.randomBytes(16).toString('hex')
+  return 'actora_' + crypto.randomBytes(16).toString('hex')
 }
 
 // ── Shared tenant loading (single source of truth for SQL + row mapping) ──
@@ -143,7 +143,7 @@ export async function getChallenge(req: Request, res: Response): Promise<void> {
 
   const timestamp = Math.floor(Date.now() / 1000)
   const nonce = crypto.randomBytes(16).toString('hex')
-  const message = `agentx:auth:${timestamp}:${nonce}`
+  const message = `actora:auth:${timestamp}:${nonce}`
 
   await saveChallenge(address, { address, timestamp, nonce })
 
@@ -173,7 +173,7 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
   // 使用服务端保存的 challenge timestamp（权威值）重建 message —— 不信任客户端
   // 传入的 timestamp（前端若用自身 Date.now()/1000，跨秒时会重建出 +1 的 message，
   // 导致签名校验失败 401 "Signature does not match wallet address"）。
-  const expectedMessage = `agentx:auth:${challenge.timestamp}:${challenge.nonce}`
+  const expectedMessage = `actora:auth:${challenge.timestamp}:${challenge.nonce}`
   let recovered: string
   try {
     recovered = ethers.verifyMessage(expectedMessage, signature).toLowerCase()

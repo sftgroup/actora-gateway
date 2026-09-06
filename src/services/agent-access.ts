@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Agent access control (chat & orchestration boundary)
+// Actora Gateway — Agent access control (chat & orchestration boundary)
 // ---------------------------------------------------------------------------
 // Unified "who may interact with an agent" check:
 //   - the caller owns the agent (on-chain IdentityRegistry owner), OR
@@ -86,7 +86,7 @@ export function resolveAccessSubject(
 
 /**
  * Filter candidate agents down to those the caller may interact with
- * (owned or subscribed). Used by the orchestrator's `agentx_list_agents`
+ * (owned or subscribed). Used by the orchestrator's `actora_list_agents`
  * tool and the A2A page agent selector.
  */
 export async function filterAccessibleAgents<T extends { id: number; owner?: string | null }>(

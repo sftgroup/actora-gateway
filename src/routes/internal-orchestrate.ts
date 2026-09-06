@@ -1,4 +1,4 @@
-// AgentX Gateway — Internal Orchestration Endpoints
+// Actora Gateway — Internal Orchestration Endpoints
 // Off-chain multi-agent orchestration: the Conversation Service calls these
 // endpoints (protected by ORCHESTRATE_TOKEN) to enumerate the agents a caller
 // may delegate to and to authorize a delegation. Execution stays in the

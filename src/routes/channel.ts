@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Channel Attribution & Revenue Share
+// Actora Gateway — Channel Attribution & Revenue Share
 // ---------------------------------------------------------------------------
 // Off-chain attribution of on-chain subscriptions to recommending platforms
 // (see docs/payment-architecture.md §6). Each attribution binds a chain event

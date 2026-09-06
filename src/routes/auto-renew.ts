@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Auto-Renew Routes (t9, ERC-4337)
+// Actora Gateway — Auto-Renew Routes (t9, ERC-4337)
 // ---------------------------------------------------------------------------
 // 链上订阅自动续订（ERC-4337 session key 授权 + 服务端定时续订）。挂载于
 // /billing 受保护路由，subscriber = 已认证钱包（req.tenant.walletAddress）。

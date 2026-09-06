@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — A2A Task Event Hub
+// Actora Gateway — A2A Task Event Hub
 // ---------------------------------------------------------------------------
 // In-process pub/sub for A2A task status transitions (awaiting_payment /
 // completed / failed / resumed). The a2a-worker emits events; the SSE route

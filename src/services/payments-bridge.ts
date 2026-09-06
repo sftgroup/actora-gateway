@@ -1,10 +1,10 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Payments bridge (AgentX side of the generic payments engine)
+// Actora Gateway — Payments bridge (Actora side of the generic payments engine)
 // ---------------------------------------------------------------------------
-// Implements the PaymentStore over AgentX's own tables (x402_*, fiat_*) and
+// Implements the PaymentStore over Actora's own tables (x402_*, fiat_*) and
 // handles the business callbacks (webhook → fiat_subscriptions, x402 subscribe
 // registration) that the generic @0xinfrax/payments module intentionally
-// does NOT know about. All AgentX-specific persistence lives here.
+// does NOT know about. All Actora-specific persistence lives here.
 // ---------------------------------------------------------------------------
 
 import type {
@@ -40,9 +40,9 @@ async function resolvePlatformFeeBps(): Promise<number> {
   }
 }
 
-// ── AgentX PaymentStore (over AgentX tables) ───────────────────────────────
+// ── Actora PaymentStore (over Actora tables) ───────────────────────────────
 
-export class AgentxPaymentStore implements PaymentStore {
+export class ActoraPaymentStore implements PaymentStore {
   async balanceOf(address: string, _asset?: string): Promise<bigint> {
     const { rows } = await getPool().query('SELECT balance_wei FROM x402_balances WHERE address = $1', [address.toLowerCase()])
     return rows.length ? BigInt(rows[0].balance_wei) : 0n
@@ -110,7 +110,7 @@ export class AgentxPaymentStore implements PaymentStore {
   /**
    * Record a payment intent (audit trail). Since 0.1.3 the generic engine
    * calls this for every rail (chain / a2a / batch / x402 verify path); the
-   * AgentX-owned `payment_intents` table (migration 021) is the shared sink.
+   * Actora-owned `payment_intents` table (migration 021) is the shared sink.
    */
   async recordIntent(intent: PaymentIntentInput): Promise<void> {
     const { paymentId, method, subscriber, asset, amountWei, currency, chain, status, metadata } = intent
@@ -142,7 +142,7 @@ export class AgentxPaymentStore implements PaymentStore {
   }
 }
 
-export const agentxPaymentStore = new AgentxPaymentStore()
+export const actoraPaymentStore = new ActoraPaymentStore()
 
 // ── Payments bridge: business callbacks from the generic engine ────────────
 
@@ -154,7 +154,7 @@ const PERIOD_SECONDS: Record<string, number> = {
 }
 
 export class PaymentsBridge {
-  /** Normalized provider webhook event → AgentX fiat_subscriptions state. */
+  /** Normalized provider webhook event → Actora fiat_subscriptions state. */
   async handleWebhookEvent(event: WebhookEvent): Promise<void> {
     const pool = getPool()
     const obj = event.object
@@ -311,7 +311,7 @@ export class PaymentsBridge {
   // Platform subscription tiers live in the `plans` table (UUID, USD pricing);
   // buying one binds it onto the tenant (plan_id + quota_daily) — the quota
   // billing then flows through the R18 updateQuota pipeline. Only the engine
-  // verifies payments; AgentX only binds.
+  // verifies payments; Actora only binds.
 
   /** USD price of a platform plan → wei (uses FIAT_TOKEN_USD_PRICE). */
   async resolveTenantPlanAmountWei(planId: string): Promise<{ priceWei: bigint; slug: string } | null> {

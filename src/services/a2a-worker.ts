@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — A2A Task Worker (v2 — ReAct AgentLoop + Multi-Agent Orchestration)
+// Actora Gateway — A2A Task Worker (v2 — ReAct AgentLoop + Multi-Agent Orchestration)
 // ---------------------------------------------------------------------------
 // Background service that:
 //   1. Polls OxaChain A2A contract for pending tasks (status=Created/Accepted)
@@ -17,19 +17,19 @@
 // Multi-Agent Orchestration Flow:
 //   Agent A's task → LLM(Agent A) analyzes
 //     → LLM decides: "I need Agent B for auditing"
-//     → calls agentx_a2a_create_task(Agent B, "audit", ...)
+//     → calls actora_a2a_create_task(Agent B, "audit", ...)
 //     → Worker processes Agent B's task inline (off-chain)
 //     → Agent B's result fed back to Agent A's LLM
 //     → LLM(Agent A) continues: "Now I need Agent C to summarize"
-//     → calls agentx_a2a_create_task(Agent C, "summarize", ...)
+//     → calls actora_a2a_create_task(Agent C, "summarize", ...)
 //     → Worker processes Agent C's task inline (off-chain)
 //     → Agent A's LLM aggregates all results → final output
 // ---------------------------------------------------------------------------
 
 import { createPublicClient, createWalletClient, http } from 'viem'
 import type { Address } from 'viem'
-import { A2AProtocol } from '@agentxv2/sdk'
-import type { A2ATaskStatus } from '@agentxv2/sdk'
+import { A2AProtocol } from '@actora/sdk'
+import type { A2ATaskStatus } from '@actora/sdk'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { decryptApiKey } from '../lib/crypto'
@@ -188,8 +188,8 @@ const A2A_TOOLS = [
   {
     type: 'function' as const,
     function: {
-      name: 'agentx_a2a_create_task',
-      description: 'DELEGATE work to another AgentX agent. Sub-tasks are processed off-chain inline (the user pays gas only for the top-level on-chain task). Use this when you need another agent\'s expertise. The sub-task result is returned to you once processed.',
+      name: 'actora_a2a_create_task',
+      description: 'DELEGATE work to another Actora agent. Sub-tasks are processed off-chain inline (the user pays gas only for the top-level on-chain task). Use this when you need another agent\'s expertise. The sub-task result is returned to you once processed.',
       parameters: {
         type: 'object',
         properties: {
@@ -204,7 +204,7 @@ const A2A_TOOLS = [
   {
     type: 'function' as const,
     function: {
-      name: 'agentx_a2a_get_task',
+      name: 'actora_a2a_get_task',
       description: 'Check the status and result of an A2A task by ID. Use to check if a delegated sub-task has completed.',
       parameters: {
         type: 'object',
@@ -216,7 +216,7 @@ const A2A_TOOLS = [
   {
     type: 'function' as const,
     function: {
-      name: 'agentx_list_agents',
+      name: 'actora_list_agents',
       description: 'List agents the task client can delegate to (agents they own or have an active subscription to), with their IDs, names, and descriptions. Use this to discover which agents can help with sub-tasks.',
       parameters: { type: 'object', properties: {} },
     },
@@ -251,7 +251,7 @@ async function processTask(
     // 与子委派同源（delegation-payment 编排）：拥有/订阅 → 放行；未订阅 →
     // x402 按次扣费 / MPC / Session Key 自动代付；全部失败 → AwaitingPaymentError
     // 挂起 awaiting_payment。此前顶层任务无门禁，任何钱包可 createTask 免费调用
-    // 任意 agent。子任务已在其入口（agentx_a2a_create_task）门禁，此处仅 depth=0。
+    // 任意 agent。子任务已在其入口（actora_a2a_create_task）门禁，此处仅 depth=0。
     if (depth === 0) {
       await assertTopLevelTaskAccess(task.clientAddress, task.agentId, taskId)
     }
@@ -303,7 +303,7 @@ async function processTask(
         let toolResult: string
 
         switch (toolName) {
-          case 'agentx_list_agents': {
+          case 'actora_list_agents': {
             // Orchestration boundary: only agents the task client owns or is
             // subscribed to are listed (fiat/x402 subscriptions included).
             const accessible = await filterAccessibleAgents(task.clientAddress, allAgents)
@@ -316,7 +316,7 @@ async function processTask(
             break
           }
 
-          case 'agentx_a2a_create_task': {
+          case 'actora_a2a_create_task': {
             const targetId = Number(args.targetAgentId)
             const subTaskType = String(args.taskType || 'analyze')
             const subInput = String(args.inputData || '')
@@ -386,7 +386,7 @@ async function processTask(
             break
           }
 
-          case 'agentx_a2a_get_task': {
+          case 'actora_a2a_get_task': {
             const queryId = Number(args.taskId)
             if (!queryId || isNaN(queryId)) { toolResult = 'Error: taskId required'; break }
             try {
@@ -479,7 +479,7 @@ async function processTask(
 }
 
 // ── On-Chain A2A Client (SDK) ─────────────────────────────────────────────
-// Single source of truth for the A2A protocol ABI: the @agentxv2/sdk
+// Single source of truth for the A2A protocol ABI: the @actora/sdk
 // `A2AProtocol` wrapper. The worker only needs the read-only paths
 // (`getAgentTasks`) — it never signs: top-level on-chain tasks are created by
 // the user's own wallet, and sub-tasks run off-chain inline. Client cached
@@ -526,7 +526,7 @@ async function resolveLLMConfig(pool: ReturnType<typeof getPool>, tenantId: stri
 }
 
 function buildOrchestrationSystemPrompt(agent: AgentInfo, _allAgents: AgentInfo[]): string {
-  return `You are "${agent.name}", an AI agent on the AgentX decentralized platform.
+  return `You are "${agent.name}", an AI agent on the Actora decentralized platform.
 
 ## Your Role
 ${agent.description || 'Process delegated tasks professionally and return results.'}
@@ -537,17 +537,17 @@ When a task is complex or requires specialized skills, break it down and delegat
 
 ### Access Boundary
 You can only delegate to agents the task client owns or has an active subscription to.
-Call agentx_list_agents to see the currently accessible agents — do NOT invent agent IDs.
+Call actora_list_agents to see the currently accessible agents — do NOT invent agent IDs.
 
 ### How to Orchestrate
 1. Analyze the task — what parts need specialized agents?
-2. Call agentx_list_agents to see which agents are accessible (yours or subscribed)
-3. Call agentx_a2a_create_task to delegate sub-tasks (each runs autonomously)
-4. Call agentx_a2a_get_task to check sub-task results
+2. Call actora_list_agents to see which agents are accessible (yours or subscribed)
+3. Call actora_a2a_create_task to delegate sub-tasks (each runs autonomously)
+4. Call actora_a2a_get_task to check sub-task results
 5. Aggregate ALL sub-task results into your final output
 
 ### Rules
-- Delegate only to agents returned by agentx_list_agents (the client's own or subscribed agents)
+- Delegate only to agents returned by actora_list_agents (the client's own or subscribed agents)
 - Include ALL context in inputData so the sub-agent can work independently
 - After getting sub-task results, synthesize them into a coherent final answer
 - If the task is simple and you can handle it alone, just answer directly

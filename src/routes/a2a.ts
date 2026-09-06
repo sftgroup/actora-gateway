@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — A2A Task Results API
+// Actora Gateway — A2A Task Results API
 // ---------------------------------------------------------------------------
 // GET   /api/v1/a2a/pending-tasks?agentId=X     → tasks ready for agent to complete
 // GET   /api/v1/a2a/task-result/:taskId          → single task LLM result

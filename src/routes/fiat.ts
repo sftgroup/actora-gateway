@@ -1,10 +1,10 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Fiat Subscriptions (A1, SaaS-style card billing)
+// Actora Gateway — Fiat Subscriptions (A1, SaaS-style card billing)
 // ---------------------------------------------------------------------------
 // Thin transport layer over the generic @0xinfrax/payments engine:
 //   - checkout  → paymentsService.createPayment({ method: 'fiat', ... })
 //   - webhook   → paymentsService.handleWebhook (signature verified in-engine;
-//                 business events handled by the AgentX payments bridge)
+//                 business events handled by the Actora payments bridge)
 // The on-chain SubscriptionManager stays the primary rail; fiat never touches
 // it. Feature is inert without STRIPE_SECRET_KEY / STRIPE_WEBHOOK_SECRET (503).
 // ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ router.post('/checkout', async (req: Request, res: Response, next) => {
       chain: chainSlot,
       amountCents: amountCents ? Number(amountCents) : undefined,
       pricing: planId ? { planId: Number(planId) } : undefined,
-      // Business encoding lives here (AgentX side); the module only echoes it.
+      // Business encoding lives here (Actora side); the module only echoes it.
       metadata: { agentId: Number(agentId), planId: planId ? Number(planId) : undefined, resourceLabel: `agent #${agentId}` },
       clientReference: `${subscriber}|${Number(agentId)}|${planId ? Number(planId) : ''}`,
       successUrl,
@@ -79,7 +79,7 @@ router.post('/checkout', async (req: Request, res: Response, next) => {
 })
 
 // POST /api/v1/fiat/webhook — Stripe event webhook (signature verified in-engine)
-// Normalized events are forwarded to the AgentX payments bridge, which owns
+// Normalized events are forwarded to the Actora payments bridge, which owns
 // the fiat_subscriptions / fiat_payouts business state.
 router.post('/webhook', async (req: Request, res: Response, next) => {
   try {

@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — PaymentsService assembly (generic engine + AgentX store)
+// Actora Gateway — PaymentsService assembly (generic engine + Actora store)
 // ---------------------------------------------------------------------------
-// Maps AgentX environment config onto the generic @0xinfrax/payments module.
-// The engine itself has zero AgentX knowledge; everything AgentX-specific
+// Maps Actora environment config onto the generic @0xinfrax/payments module.
+// The engine itself has zero Actora knowledge; everything Actora-specific
 // (tables, subscription business) lives in payments-bridge.ts.
 // ---------------------------------------------------------------------------
 
@@ -10,14 +10,14 @@ import { PaymentsService, PgAuthorizationStore, PgMPPSessionStore } from '@0xinf
 import type { ChainKey } from '@0xinfrax/payments'
 import { config } from '../config'
 import { getPool } from '../lib/db'
-import { agentxPaymentStore, paymentsBridge } from './payments-bridge'
+import { actoraPaymentStore, paymentsBridge } from './payments-bridge'
 
 function resolveX402Chain(): ChainKey {
   return config.x402Chain === 'sepolia' ? 'sepolia' : 'oxachain'
 }
 
 export const paymentsService = new PaymentsService({
-  store: agentxPaymentStore,
+  store: actoraPaymentStore,
   chains: {
     sepolia: {
       rpcUrl: config.rpcUrl,

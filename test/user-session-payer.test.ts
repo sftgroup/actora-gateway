@@ -1,4 +1,4 @@
-// AgentX Gateway — User Session Key Auto-Pay（AItrader REQ-1）单元测试。
+// Actora Gateway — User Session Key Auto-Pay（AItrader REQ-1）单元测试。
 // 覆盖：isUserSessionPayerEnabled 开关判定、resolveUserX402PaySession 会话筛选
 // （x402-pay 模板 / 白名单 / calldata / 有效期）、trySessionKeyPayForDelegation
 // 成功放行与各类失败降级（无会话/引擎错误/交易失败/verify 未入账）。

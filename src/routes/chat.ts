@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Chat Completions Proxy
+// Actora Gateway — Chat Completions Proxy
 // ---------------------------------------------------------------------------
 // POST /api/v1/chat/completions
 // Resolves tenant API key, proxies to LLM, streams back, records usage.

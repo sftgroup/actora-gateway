@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — x402 pay-per-request (thin layer over the payments engine)
+// Actora Gateway — x402 pay-per-request (thin layer over the payments engine)
 // ---------------------------------------------------------------------------
 // All verification / balance / deduct logic now lives in the generic
-// @0xinfrax/payments engine (X402Adapter + injected AgentX store). This file
+// @0xinfrax/payments engine (X402Adapter + injected Actora store). This file
 // only keeps the express middleware and the legacy export surface used by
 // routes, so callers (`x402Guard`, `routes/x402.ts`) are unchanged.
 // ---------------------------------------------------------------------------

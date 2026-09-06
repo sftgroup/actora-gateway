@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Admin Finance Routes (split from admin.ts, R7)
+// Actora Gateway — Admin Finance Routes (split from admin.ts, R7)
 // ---------------------------------------------------------------------------
 // GET    /api/v1/admin/revenue               — On-chain fees + fiat + channel + x402
 // GET    /api/v1/admin/payments              — Stripe / x402 / channel config & state

@@ -1,4 +1,4 @@
-// AgentX Gateway — Agent MCP Route
+// Actora Gateway — Agent MCP Route
 // Exposes individual Agent skills as MCP tools at /mcp/agent/:id
 // Existing /mcp endpoint (29 platform tools) is unchanged.
 //
@@ -202,7 +202,7 @@ router.post('/:agentId', async (req: Request, res: Response) => {
           result: {
             protocolVersion: '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: `agentx-agent-${agentId}`, version: '0.1.0' },
+            serverInfo: { name: `actora-agent-${agentId}`, version: '0.1.0' },
           },
         })
         return

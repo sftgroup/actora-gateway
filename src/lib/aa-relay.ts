@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — infraX aa-relay 客户端 + AA SDK 基础设施
+// Actora Gateway — infraX aa-relay 客户端 + AA SDK 基础设施
 // ---------------------------------------------------------------------------
 // 自动续订（ERC-4337）所有模块共用的低层能力：
 //   - @0xinfrax/aa-sdk 动态加载（ESM-only，gateway 为 CJS）
@@ -15,7 +15,7 @@ import { createPublicClient, http, toFunctionSelector, type Address, type Hex } 
 import { config } from '../config'
 
 /** aa-relay 服务维度标识（session store / 计费按 product 隔离） */
-export const AA_RELAY_PRODUCT = 'agentx-auto-renew'
+export const AA_RELAY_PRODUCT = 'actora-auto-renew'
 
 /** SubscriptionManager.subscribe(uint256) selector（会话策略 target 与续订 UserOp 共用） */
 export const SUBSCRIBE_SELECTOR: Hex = toFunctionSelector('subscribe(uint256)')

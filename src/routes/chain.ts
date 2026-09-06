@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Real-time Chain Data API
+// Actora Gateway — Real-time Chain Data API
 // ---------------------------------------------------------------------------
 // Public read-only endpoints backed by the SDK-based ChainDataReader service.
 // These query the chain directly (no DB cache) — complementary to the indexed

@@ -1,4 +1,4 @@
-// AgentX Gateway — Skill Service
+// Actora Gateway — Skill Service
 // Business logic for skill template CRUD and review workflow
 
 import { Pool } from 'pg'

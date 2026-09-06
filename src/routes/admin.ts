@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Admin Routes (mod, split in R7)
+// Actora Gateway — Admin Routes (mod, split in R7)
 // ---------------------------------------------------------------------------
 // POST   /api/v1/admin/platform-keys          — Add platform API key
 // GET    /api/v1/admin/platform-keys          — List platform API keys

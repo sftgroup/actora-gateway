@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Agent Payer Orchestration (t8, P2)
+// Actora Gateway — Agent Payer Orchestration (t8, P2)
 // ---------------------------------------------------------------------------
 // 配置了自主钱包的 Agent（InfraX MPC 钱包，Email 2-of-2 TSS，@0xinfrax/mpc-sdk）
 // 在 A2A 委派需要按次付费时，可用自己的钱包自动付款，无需用户钱包弹窗/预充值。

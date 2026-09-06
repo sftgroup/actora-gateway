@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — InfraXEscrow 计费事件同步 + 自动续订服务费对账（e5）
+// Actora Gateway — InfraXEscrow 计费事件同步 + 自动续订服务费对账（e5）
 // ---------------------------------------------------------------------------
 // 背景：relay A-10 计费（escrow 模式）每次 UserOp 向智能账户预扣 固定费+预估 gas，
 // 收据后 settleUserOp 退差（Charged/Refunded 事件）。ref 为 relay 侧随机 uuid

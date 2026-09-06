@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — User Scheduled Tasks (R10)
+// Actora Gateway — User Scheduled Tasks (R10)
 // ---------------------------------------------------------------------------
 //   POST   /api/v1/schedules               — create a one_time / interval schedule
 //   GET    /api/v1/schedules               — list own schedules (excl. soft-deleted)

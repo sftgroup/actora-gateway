@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Billing Routes
+// Actora Gateway — Billing Routes
 // ---------------------------------------------------------------------------
 // Balance query API for B-end (partner) callers and their end users:
 //   GET /api/v1/billing/balance
@@ -92,7 +92,7 @@ router.get('/balance', async (req: Request, res: Response) => {
 })
 
 // GET /api/v1/billing/token-packs
-// 超额 token 包（AGENTX_CHARGING_PLAN §7.1）：返回规格目录 + 租户已购列表 +
+// 超额 token 包（ACTORA_CHARGING_PLAN §7.1）：返回规格目录 + 租户已购列表 +
 // 活跃包剩余总量（前端 Billing 页购买与余额展示）。
 router.get('/token-packs', async (req: Request, res: Response) => {
   try {

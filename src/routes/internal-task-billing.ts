@@ -1,4 +1,4 @@
-// AgentX Gateway — Internal Task Billing Callback
+// Actora Gateway — Internal Task Billing Callback
 // The Conversation Service reports a completed background task's platform-mode
 // usage here (POST /api/v1/internal/task-billing), covering tasks that complete
 // without any SSE subscriber. Together with the SSE metering path in

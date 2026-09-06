@@ -1,4 +1,4 @@
-// AgentX Gateway — Traces Route
+// Actora Gateway — Traces Route
 // Query trace events for observability (publisher/admin views)
 
 import { Router, Request, Response } from 'express'

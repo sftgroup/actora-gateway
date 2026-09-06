@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Schedule Daemon (R10)
+// Actora Gateway — Schedule Daemon (R10)
 // ---------------------------------------------------------------------------
 // Polls due `schedules` every 30s and creates a chat task on behalf of the
 // owning tenant. Single-flight: each due row is claimed with an optimistic

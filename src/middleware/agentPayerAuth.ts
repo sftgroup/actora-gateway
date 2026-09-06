@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Agent Payer Auth Middleware
+// Actora Gateway — Agent Payer Auth Middleware
 // ---------------------------------------------------------------------------
 // Combined auth for /api/v1/admin/agent-payers:
 //   - Platform master ADMIN_KEY (Authorization: Bearer <ADMIN_KEY> / X-Admin-Key)

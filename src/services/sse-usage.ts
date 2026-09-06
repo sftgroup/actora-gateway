@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — SSE Pipe with Usage Observation
+// Actora Gateway — SSE Pipe with Usage Observation
 // ---------------------------------------------------------------------------
 // Transparently pipes an SSE upstream stream to the client while observing the
 // `done` events for LLM token usage + billing source, so the caller can

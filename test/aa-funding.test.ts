@@ -1,4 +1,4 @@
-// AgentX Gateway — 智能账户资金充足性判定单测（lib/aa-funding）
+// Actora Gateway — 智能账户资金充足性判定单测（lib/aa-funding）
 // 纯函数，覆盖 e4 提前告警（escrow 2× 余量 + requirePrice）与续订硬门槛（1× + 非零）两套口径。
 import { describe, it, expect } from 'vitest'
 import { checkFundingSufficiency, type AccountFunding } from '../src/lib/aa-funding'

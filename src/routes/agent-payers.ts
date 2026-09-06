@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Agent Payer Routes（agent MPC 钱包管理）
+// Actora Gateway — Agent Payer Routes（agent MPC 钱包管理）
 // ---------------------------------------------------------------------------
 // GET    /agent-payers                — 列表（admin 全量；tenant 仅自有 agent）
 // GET    /agent-payers/:agentId       — 详情 + 链上余额

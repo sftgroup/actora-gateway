@@ -1,4 +1,4 @@
-// AgentX Gateway — Chat Sessions & Tasks Route
+// Actora Gateway — Chat Sessions & Tasks Route
 // Parallel task management inside a dialog (proxied to Conversation Service):
 //   POST   /api/v1/sessions                    — create a session
 //   POST   /api/v1/sessions/:sessionId/tasks   — create a task (returns taskId immediately)

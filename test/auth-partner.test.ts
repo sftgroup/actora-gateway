@@ -1,4 +1,4 @@
-// AgentX Gateway — R19.1 B-end wallet self-service auth unit tests.
+// Actora Gateway — R19.1 B-end wallet self-service auth unit tests.
 // Covers the intent='partner' sign-in path: auto tenant creation (kind=partner),
 // NO free plan (D10/T3 — plan_id NULL, quota 0), hashed API keys (D8/T2 —
 // sha256 stored, plaintext never persisted, legacy plaintext still verified),
@@ -115,7 +115,7 @@ describe('R19.1 B-end partner sign-in (intent=partner)', () => {
 
   it('stores the new API key as a SHA-256 hash and never persists plaintext', async () => {
     const { body } = await signIn('partner')
-    expect(body.api_key).toMatch(/^agentx_[0-9a-f]{32}$/)
+    expect(body.api_key).toMatch(/^actora_[0-9a-f]{32}$/)
     const insertCall = queryMock.mock.calls.find((c: unknown[]) => (c[0] as string).startsWith('INSERT INTO tenants'))
     expect(insertCall).toBeDefined()
     const [sql, params] = insertCall as [string, unknown[]]
@@ -139,18 +139,18 @@ describe('R19.1 B-end partner sign-in (intent=partner)', () => {
   })
 
   it('returns the legacy plaintext key (is_new=false) for a pre-migration tenant', async () => {
-    currentRow = tenantRow({ api_key: 'agentx_legacy', kind: 'user', plan_slug: 'free' })
+    currentRow = tenantRow({ api_key: 'actora_legacy', kind: 'user', plan_slug: 'free' })
     const { res, body } = await signIn('partner')
     expect(res.status).not.toHaveBeenCalled()
     expect(body.is_new).toBe(false)
-    expect(body.api_key).toBe('agentx_legacy')
+    expect(body.api_key).toBe('actora_legacy')
   })
 
   it('backfills a hashed key exactly once for legacy tenants without any key', async () => {
     currentRow = tenantRow({ api_key: null, api_key_hash: null })
     const { body } = await signIn('partner')
     expect(body.is_new).toBe(true)
-    expect(body.api_key).toMatch(/^agentx_/)
+    expect(body.api_key).toMatch(/^actora_/)
     const updateCall = queryMock.mock.calls.find((c: unknown[]) => (c[0] as string).startsWith('UPDATE'))
     expect(updateCall).toBeDefined()
     expect((updateCall as unknown[])[1]).toEqual([hash(body.api_key as string), 't-1'])
@@ -175,7 +175,7 @@ describe('C-end (user) sign-in keeps working', () => {
 
 // ── regression: cross-second 401 (2026-08-20, browser J1 流程实测发现) ──
 // 前端误用自身 Date.now()/1000 作为 verify 的 timestamp；服务端若用它重建
-// `agentx:auth:<ts>:<nonce>` 验签，跨秒即 401 Signature does not match.
+// `actora:auth:<ts>:<nonce>` 验签，跨秒即 401 Signature does not match.
 // 修复：服务端改用自己保存的 challenge.timestamp（权威值）重建 message。
 describe('verifyChallenge — server-timestamp authority (cross-second regression)', () => {
   it('rebuilds the signed message from the stored challenge timestamp, ignoring a stale client timestamp', async () => {
@@ -188,9 +188,9 @@ describe('verifyChallenge — server-timestamp authority (cross-second regressio
     await verifyChallenge(req, res)
     expect(res.status).not.toHaveBeenCalled()
     // 必须用服务端权威 timestamp（challenge.timestamp）重建 message
-    expect(verifyMessageMock).toHaveBeenCalledWith(`agentx:auth:${ch.timestamp}:${ch.nonce}`, '0xsig')
+    expect(verifyMessageMock).toHaveBeenCalledWith(`actora:auth:${ch.timestamp}:${ch.nonce}`, '0xsig')
     // 绝不能使用客户端传入的 stale timestamp
-    expect(verifyMessageMock).not.toHaveBeenCalledWith(`agentx:auth:${staleTs}:${ch.nonce}`, '0xsig')
+    expect(verifyMessageMock).not.toHaveBeenCalledWith(`actora:auth:${staleTs}:${ch.nonce}`, '0xsig')
   })
 })
 
@@ -199,7 +199,7 @@ describe('verifyChallenge — server-timestamp authority (cross-second regressio
 describe('apiKeyAuth — R19.1 hashed-key verification', () => {
   it('looks up the SHA-256 digest and authenticates a new-style key', async () => {
     currentRow = tenantRow({ api_key_hash: 'a'.repeat(64), kind: 'partner' })
-    const plain = 'agentx_0123456789abcdef0123456789abcdef'
+    const plain = 'actora_0123456789abcdef0123456789abcdef'
     const req = makeReq({ headers: { 'x-api-key': plain } })
     const res = makeRes()
     const next = vi.fn()
@@ -213,7 +213,7 @@ describe('apiKeyAuth — R19.1 hashed-key verification', () => {
   })
 
   it('rejects an unknown key with 401', async () => {
-    const req = makeReq({ headers: { 'x-api-key': 'agentx_nope' } })
+    const req = makeReq({ headers: { 'x-api-key': 'actora_nope' } })
     const res = makeRes()
     const next = vi.fn()
     apiKeyAuth(req, res, next)
@@ -236,12 +236,12 @@ describe('getApiKey — hashed-key tenants cannot re-fetch plaintext', () => {
   it('still returns the plaintext key for legacy tenants', async () => {
     queryMock.mockImplementationOnce((sql: string) =>
       sql.startsWith('SELECT api_key')
-        ? Promise.resolve({ rows: [{ api_key: 'agentx_legacy' }] })
+        ? Promise.resolve({ rows: [{ api_key: 'actora_legacy' }] })
         : Promise.resolve({ rows: [] })
     )
     const req = makeReq({ tenant: { id: 't-1' } })
     const res = makeRes()
     await getApiKey(req, res)
-    expect(res.json).toHaveBeenCalledWith({ api_key: 'agentx_legacy' })
+    expect(res.json).toHaveBeenCalledWith({ api_key: 'actora_legacy' })
   })
 })

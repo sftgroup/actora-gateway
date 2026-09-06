@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Usage Logging Service
+// Actora Gateway — Usage Logging Service
 // ---------------------------------------------------------------------------
 // Single source of truth for usage_logs inserts. Previously the same
 // fire-and-forget INSERT was copy-pasted in chat.ts / chat-tasks.ts /

@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — 用户侧 Agent MPC 钱包管理（C-4）
+// Actora Gateway — 用户侧 Agent MPC 钱包管理（C-4）
 // ---------------------------------------------------------------------------
 // 挂载于 /api/v1/billing/agent-wallets（走 api 路由：apiKeyAuth + authMiddleware，
 // 接受注册用户 access_token JWT 或租户 X-Api-Key）。所有操作收窄到「该租户自有

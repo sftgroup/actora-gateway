@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — ERC-4337 Auto-Renew（t9）聚合入口
+// Actora Gateway — ERC-4337 Auto-Renew（t9）聚合入口
 // ---------------------------------------------------------------------------
 // 此文件为兼容桶（backward-compatible barrel），仅 re-export 拆分后的模块，
 // 不承载任何实现逻辑，供路由（routes/auto-renew）与 daemon 引导（index.ts）沿用

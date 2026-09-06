@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Agent Indexer (reads chain → stores in PostgreSQL)
+// Actora Gateway — Agent Indexer (reads chain → stores in PostgreSQL)
 // ---------------------------------------------------------------------------
 // Syncs agent metadata from IdentityRegistry (ERC-721) into the agents table.
 // Handles: IPFS CIDs, base64 data URIs, and malformed tokenURIs.
@@ -7,7 +7,7 @@
 // ---------------------------------------------------------------------------
 
 import { ethers } from 'ethers'
-import { parseTokenURIJSON } from '@agentxv2/sdk'
+import { parseTokenURIJSON } from '@actora/sdk'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'

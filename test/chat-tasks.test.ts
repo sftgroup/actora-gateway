@@ -1,4 +1,4 @@
-// AgentX Gateway — chat sessions & tasks route unit tests.
+// Actora Gateway — chat sessions & tasks route unit tests.
 // Covers the P8/P9 parallel-task surface exposed to integrators:
 //   P9 capability gate (effective = tenant.allow_parallel_tasks ?? plan.features.parallel_tasks ?? true)
 //   input validation, proxy passthrough (createSession/createTask/listTasks/getTask/cancelTask), SSE piping.

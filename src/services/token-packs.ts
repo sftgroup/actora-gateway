@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Token Packs service
+// Actora Gateway — Token Packs service
 // ---------------------------------------------------------------------------
-// 超额 token 包 addon（AGENTX_CHARGING_PLAN §7.1）：
+// 超额 token 包 addon（ACTORA_CHARGING_PLAN §7.1）：
 // 套餐每日配额（quota_daily）耗尽后，已购 token 包继续放行平台 LLM 对话。
 // 扣费顺序：套餐配额 → token 包（先到期先用）→ 429 daily_quota。
 // 购买链路与 tenant-plan 订阅一致（零经手）：用户向 payTo 转账 → 引擎验证 →
@@ -20,7 +20,7 @@ export interface TokenPackSpec {
   priceUsd: number
 }
 
-/** 平台 token 包规格（与 AGENTX_CHARGING_PLAN §7.1 定价一致） */
+/** 平台 token 包规格（与 ACTORA_CHARGING_PLAN §7.1 定价一致） */
 export const TOKEN_PACK_SPECS: TokenPackSpec[] = [
   { id: '5m', label: '5M', tokens: 5_000_000, priceUsd: 9.9 },
   { id: '20m', label: '20M', tokens: 20_000_000, priceUsd: 29.9 },

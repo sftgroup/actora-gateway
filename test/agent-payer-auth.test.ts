@@ -1,4 +1,4 @@
-// AgentX Gateway — Agent Payer 组合鉴权（agentPayerAuth）与租户归属门卫单测。
+// Actora Gateway — Agent Payer 组合鉴权（agentPayerAuth）与租户归属门卫单测。
 // 覆盖：
 //   1) 中间件：无凭证 401 / 平台 ADMIN_KEY → scope 'admin' / 租户 API Key → scope 'tenant'
 //   2) 路由：tenant 只能操作自有 agent（403 越权），admin 全量
@@ -40,7 +40,7 @@ const hash = (k: string) => crypto.createHash('sha256').update(k).digest('hex')
 
 // agents 归属：agentId 1 → 0xOwnerA；agentId 2 → 0xOwnerB
 const OWNERSHIP: Record<number, string> = { 1: '0xOwnerA', 2: '0xOwnerB' }
-const TENANT_A = 'agentx_tenantA'
+const TENANT_A = 'actora_tenantA'
 
 function tenantRow(id: string, wallet: string) {
   return {
@@ -143,7 +143,7 @@ describe('agentPayerAuth middleware', () => {
   })
 
   it('非法 API Key → 401', async () => {
-    const req = mockReq({ 'x-api-key': 'agentx_bogus' })
+    const req = mockReq({ 'x-api-key': 'actora_bogus' })
     const res = mockRes()
     await runMiddleware(req, res)
     expect(res.statusCode).toBe(401)

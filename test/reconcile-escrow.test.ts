@@ -1,4 +1,4 @@
-// AgentX Gateway — escrow 计费事件同步 + 自动续订服务费对账单测（e5）
+// Actora Gateway — escrow 计费事件同步 + 自动续订服务费对账单测（e5）
 // 覆盖：未启用直接返回 / 正常对账无告警 / 漏计费告警 / 重复扣费告警。
 // mock getPool + viem（getBlockNumber/getLogs），不触碰真实链上与 relay。
 import { describe, it, expect, vi, beforeEach } from 'vitest'

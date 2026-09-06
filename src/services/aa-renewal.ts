@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — 自动续订 cron + 失败护栏 + daemon（ERC-4337）
+// Actora Gateway — 自动续订 cron + 失败护栏 + daemon（ERC-4337）
 // ---------------------------------------------------------------------------
 // 服务端定时续订引擎：扫描 enabled 登记，在订阅到期窗口内用 session key 签发
 // UserOp 调用 SubscriptionManager.subscribe(planId) 自动续订（智能账户自付 gas）。

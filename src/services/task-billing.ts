@@ -1,4 +1,4 @@
-// AgentX Gateway — Task Billing Idempotency
+// Actora Gateway — Task Billing Idempotency
 // A task may be metered through two independent channels:
 //   1. SSE — a client subscribed to /tasks/:taskId/events and the done event
 //      carried platform-mode usage (see pipeSSEWithUsage).

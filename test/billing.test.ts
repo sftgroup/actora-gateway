@@ -1,4 +1,4 @@
-// AgentX Gateway — Billing balance API unit tests.
+// Actora Gateway — Billing balance API unit tests.
 // Covers: auth guard (401 without tenant), tenant balance, end-user wallet
 // proxying (X-End-User-Id), zero/never-funded balance, and the optional
 // pay-to / priceWei enhancement fields when x402 is enabled.
@@ -69,7 +69,7 @@ describe('GET /api/v1/billing/balance', () => {
     state.balanceWei = '1500000000000000000' // 1.5 OXA
     const res = await request(app)
       .get('/api/v1/billing/balance')
-      .set('X-Api-Key', 'agentx_test')
+      .set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.balance).toBe('1.500000000000000000')
     expect(res.body.balanceWei).toBe('1500000000000000000')
@@ -80,7 +80,7 @@ describe('GET /api/v1/billing/balance', () => {
   it('zero / never-funded → balance "0", no error', async () => {
     const res = await request(app)
       .get('/api/v1/billing/balance')
-      .set('X-Api-Key', 'agentx_test')
+      .set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.balance).toBe('0')
     expect(res.body.balanceWei).toBe('0')
@@ -92,7 +92,7 @@ describe('GET /api/v1/billing/balance', () => {
     const endUser = '0x2222222222222222222222222222222222222222'
     const res = await request(app)
       .get('/api/v1/billing/balance')
-      .set('X-Api-Key', 'agentx_test')
+      .set('X-Api-Key', 'actora_test')
       .set('X-End-User-Id', endUser)
     expect(res.status).toBe(200)
     expect(res.body.subject).toBe(endUser)
@@ -102,7 +102,7 @@ describe('GET /api/v1/billing/balance', () => {
   it('includes payTo + priceWei enhancement when x402 enabled', async () => {
     const res = await request(app)
       .get('/api/v1/billing/balance')
-      .set('X-Api-Key', 'agentx_test')
+      .set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.payTo).toBe('0x70997970C51812dc3A010C7d01b50e0d17dc79C8')
     expect(res.body.priceWei).toBe('1000000000000000')

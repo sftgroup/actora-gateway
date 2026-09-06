@@ -1,4 +1,4 @@
-// AgentX Gateway — 用户侧 Agent MPC 钱包管理（C-4 /api/v1/billing/agent-wallets）单测。
+// Actora Gateway — 用户侧 Agent MPC 钱包管理（C-4 /api/v1/billing/agent-wallets）单测。
 // 覆盖：
 //   1) 未认证 → 401
 //   2) 用户只能绑定/解锁/解绑「自有 agent」（agents.owner = tenant.wallet_address），越权 403

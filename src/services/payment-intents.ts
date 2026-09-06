@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Payment intent orchestration (P3-6)
+// Actora Gateway — Payment intent orchestration (P3-6)
 // ---------------------------------------------------------------------------
 // `POST /api/v1/payments` 的业务分支（purpose 分发：tenant-plan / token-pack /
 // agent-subscription；method 分发：fiat / chain / x402 / mpp / a2a）从路由层
@@ -164,7 +164,7 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
     }
   }
 
-  // ── Token pack purchases（AGENTX_CHARGING_PLAN §7.1）──────────────────────
+  // ── Token pack purchases（ACTORA_CHARGING_PLAN §7.1）──────────────────────
   if (purpose === 'token-pack') {
     if (!subscriber || !packId) {
       throw new PaymentIntentError(400, 'token-pack: subscriber and packId are required')

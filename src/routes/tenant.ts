@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Tenant Management Routes
+// Actora Gateway — Tenant Management Routes
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'

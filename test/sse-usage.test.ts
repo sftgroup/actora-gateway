@@ -1,4 +1,4 @@
-// AgentX Gateway — SSE usage-observation pipe unit tests.
+// Actora Gateway — SSE usage-observation pipe unit tests.
 // Verifies done-event usage extraction (incl. chunk-split events), llmSource
 // routing, and that the client stream is forwarded byte-for-byte unchanged.
 import { describe, it, expect, vi } from 'vitest'

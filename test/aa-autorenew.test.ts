@@ -1,4 +1,4 @@
-// AgentX Gateway — ERC-4337 auto-renew 核心逻辑单测（t9）
+// Actora Gateway — ERC-4337 auto-renew 核心逻辑单测（t9）
 // 覆盖续订 cron 的双归属解析 / 指针前移 / 失败护栏暂停 / resume 恢复。
 // 纯 DB 查询逻辑，mock getPool；不触碰链上 / aa-relay（链上路径见
 // docs/test-cases-aa-auto-renew.md 的生产实证）。

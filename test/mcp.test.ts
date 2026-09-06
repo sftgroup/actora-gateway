@@ -1,6 +1,6 @@
-// AgentX Gateway — MCP conversation & task tools unit tests.
+// Actora Gateway — MCP conversation & task tools unit tests.
 // Covers the R-extension of the MCP surface (P8/P9):
-//   agentx_gateway_chat / create_session / create_task / get_task / list_tasks / cancel_task
+//   actora_gateway_chat / create_session / create_task / get_task / list_tasks / cancel_task
 // Each tool requires `api_key` (X-Api-Key) or `access_token` (JWT) and proxies to
 // the local gateway REST endpoints. Outbound fetch is mocked.
 import { describe, it, expect, vi } from 'vitest'
@@ -8,7 +8,7 @@ import express from 'express'
 import request from 'supertest'
 import mcpRouter from '../src/routes/mcp'
 
-// R14 isolation-scope contract: only the 6 agentx_gateway_* conversation/task
+// R14 isolation-scope contract: only the 6 actora_gateway_* conversation/task
 // tools require a registered-user JWT. Non-conversation tools (on-chain reads,
 // identity, subscription, …) must stay usable without one (B-end path). Mock
 // only the on-chain read used below; keep the rest of the module real.
@@ -46,33 +46,33 @@ describe('MCP tools/list — conversation & task tools', () => {
     const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     const names: string[] = res.body.result.tools.map((t: any) => t.name)
     for (const n of [
-      'agentx_gateway_chat',
-      'agentx_gateway_create_session',
-      'agentx_gateway_create_task',
-      'agentx_gateway_get_task',
-      'agentx_gateway_list_tasks',
-      'agentx_gateway_cancel_task',
+      'actora_gateway_chat',
+      'actora_gateway_create_session',
+      'actora_gateway_create_task',
+      'actora_gateway_get_task',
+      'actora_gateway_list_tasks',
+      'actora_gateway_cancel_task',
     ]) {
       expect(names).toContain(n)
     }
   })
 })
 
-// ── agentx_gateway_chat ───────────────────────────────────────────────────
+// ── actora_gateway_chat ───────────────────────────────────────────────────
 
-describe('agentx_gateway_chat', () => {
+describe('actora_gateway_chat', () => {
   it('rejects missing message', async () => {
-    const body = await callTool('agentx_gateway_chat', { message: undefined as any })
+    const body = await callTool('actora_gateway_chat', { message: undefined as any })
     expect(JSON.parse(textOf(body)).error).toBe('message is required')
   })
 
   it('rejects missing auth (no access_token)', async () => {
-    const body = await callTool('agentx_gateway_chat', { message: 'hi' })
+    const body = await callTool('actora_gateway_chat', { message: 'hi' })
     expect(JSON.parse(textOf(body)).error).toContain('access_token (registered-user JWT) is required')
   })
 
   it('rejects B-end api_key auth — MCP is registered-user only', async () => {
-    const body = await callTool('agentx_gateway_chat', { message: 'hi', api_key: 'agentx_abcd1234' })
+    const body = await callTool('actora_gateway_chat', { message: 'hi', api_key: 'actora_abcd1234' })
     expect(JSON.parse(textOf(body)).error).toContain('access_token (registered-user JWT) is required')
   })
 
@@ -94,7 +94,7 @@ describe('agentx_gateway_chat', () => {
       return new Response(sse, { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_chat', { message: 'hi', agent_id: 1, access_token: 'jwt' })
+    const body = await callTool('actora_gateway_chat', { message: 'hi', agent_id: 1, access_token: 'jwt' })
     const result = JSON.parse(textOf(body))
     expect(result.reply).toBe('Hello')
     expect(result.tool_calls).toEqual([{ name: 't', arguments: { a: 1 } }])
@@ -106,16 +106,16 @@ describe('agentx_gateway_chat', () => {
       return new Response(sse, { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_chat', { message: 'hi', access_token: 'jwt' })
+    const body = await callTool('actora_gateway_chat', { message: 'hi', access_token: 'jwt' })
     expect(JSON.parse(textOf(body)).error).toBe('boom')
   })
 })
 
-// ── agentx_gateway_create_task ────────────────────────────────────────────
+// ── actora_gateway_create_task ────────────────────────────────────────────
 
-describe('agentx_gateway_create_task', () => {
+describe('actora_gateway_create_task', () => {
   it('rejects missing session_id or message', async () => {
-    const body = await callTool('agentx_gateway_create_task', { api_key: 'agentx_test', session_id: 's1' })
+    const body = await callTool('actora_gateway_create_task', { api_key: 'actora_test', session_id: 's1' })
     expect(JSON.parse(textOf(body)).error).toContain('session_id and message are required')
   })
 
@@ -129,7 +129,7 @@ describe('agentx_gateway_create_task', () => {
       return new Response(JSON.stringify({ id: 't1', status: 'queued' }), { status: 201 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_create_task', {
+    const body = await callTool('actora_gateway_create_task', {
       session_id: 's1',
       message: 'do it',
       agent_id: 7,
@@ -141,9 +141,9 @@ describe('agentx_gateway_create_task', () => {
   })
 })
 
-// ── agentx_gateway_create_session / get_task / list_tasks / cancel_task ───
+// ── actora_gateway_create_session / get_task / list_tasks / cancel_task ───
 
-describe('agentx_gateway session & task management tools', () => {
+describe('actora_gateway session & task management tools', () => {
   it('create_session POSTs to /sessions with agent_id', async () => {
     const fetchMock = vi.fn(async (url: any, init: any) => {
       expect(String(url)).toContain('/api/v1/sessions')
@@ -151,7 +151,7 @@ describe('agentx_gateway session & task management tools', () => {
       return new Response(JSON.stringify({ id: 'sx', tenant: 'partner-x' }), { status: 201 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_create_session', { agent_id: 3, access_token: 'jwt' })
+    const body = await callTool('actora_gateway_create_session', { agent_id: 3, access_token: 'jwt' })
     const result = JSON.parse(textOf(body))
     expect(result.id).toBe('sx')
   })
@@ -162,7 +162,7 @@ describe('agentx_gateway session & task management tools', () => {
       return new Response(JSON.stringify({ id: 't9', status: 'done' }), { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_get_task', { task_id: 't9', access_token: 'jwt' })
+    const body = await callTool('actora_gateway_get_task', { task_id: 't9', access_token: 'jwt' })
     expect(JSON.parse(textOf(body)).status).toBe('done')
   })
 
@@ -172,7 +172,7 @@ describe('agentx_gateway session & task management tools', () => {
       return new Response(JSON.stringify({ tasks: [{ id: 't1', status: 'running' }] }), { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_list_tasks', { session_id: 's1', access_token: 'jwt' })
+    const body = await callTool('actora_gateway_list_tasks', { session_id: 's1', access_token: 'jwt' })
     expect(JSON.parse(textOf(body)).tasks).toHaveLength(1)
   })
 
@@ -182,19 +182,19 @@ describe('agentx_gateway session & task management tools', () => {
       return new Response(JSON.stringify({ id: 't9', status: 'cancelled' }), { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('agentx_gateway_cancel_task', { task_id: 't9', access_token: 'jwt' })
+    const body = await callTool('actora_gateway_cancel_task', { task_id: 't9', access_token: 'jwt' })
     expect(JSON.parse(textOf(body)).status).toBe('cancelled')
   })
 })
 
 // ── 非对话 MCP 工具 —— R14 隔离范围契约 ──────────────────────────────────
-// R14 的「仅注册用户 JWT」只作用于 6 个 agentx_gateway_* 对话/任务工具；
+// R14 的「仅注册用户 JWT」只作用于 6 个 actora_gateway_* 对话/任务工具；
 // 其余 32 个非对话工具（链上读/写、identity、subscription 等）不带 access_token
 // 也应可用——这正是 B 端替代路径 3 的契约（B 端 key 直接走 MCP 读链上数据）。
 
 describe('non-conversation MCP tools — no JWT required (R14 isolation scope)', () => {
-  it('agentx_identity_total_count succeeds without access_token', async () => {
-    const body = await callTool('agentx_identity_total_count', { chain: 'oxachain' })
+  it('actora_identity_total_count succeeds without access_token', async () => {
+    const body = await callTool('actora_identity_total_count', { chain: 'oxachain' })
     expect(JSON.parse(textOf(body)).totalAgents).toBe(2)
     expect(JSON.parse(textOf(body)).chain).toBe('OxaChain L1')
   })

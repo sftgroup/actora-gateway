@@ -1,4 +1,4 @@
-// AgentX Gateway — R19.2 POST /api/v1/tenant/rotate-key test.
+// Actora Gateway — R19.2 POST /api/v1/tenant/rotate-key test.
 // Rotating replaces the stored api_key_hash and clears any legacy plaintext so
 // the old key dies immediately; the new key is returned exactly once.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -52,7 +52,7 @@ describe('POST /api/v1/tenant/rotate-key (R19.2)', () => {
     queryMock.mockReset()
   })
 
-  it('issues a fresh agentx_ key, stores only its hash, and clears legacy plaintext', async () => {
+  it('issues a fresh actora_ key, stores only its hash, and clears legacy plaintext', async () => {
     queryMock.mockImplementation((sql: string) => {
       if (sql.startsWith('UPDATE tenants SET api_key_hash')) {
         return Promise.resolve({ rows: [{ id: 't-1' }] })
@@ -67,7 +67,7 @@ describe('POST /api/v1/tenant/rotate-key (R19.2)', () => {
     expect(res.status).not.toHaveBeenCalled()
     const body = res.json.mock.calls[0][0]
     expect(body.rotated).toBe(true)
-    expect(body.api_key).toMatch(/^agentx_[0-9a-f]{32}$/)
+    expect(body.api_key).toMatch(/^actora_[0-9a-f]{32}$/)
 
     // The UPDATE must store the SHA-256 of the returned key, never plaintext
     const updateCall = queryMock.mock.calls.find((c: unknown[]) => (c[0] as string).startsWith('UPDATE tenants SET api_key_hash'))

@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Unified Error Handler
+// Actora Gateway — Unified Error Handler
 // ---------------------------------------------------------------------------
 // AppError hierarchy + global Express error middleware.
 // Replaces scattered res.status(500).json({ error: err.message }) patterns.

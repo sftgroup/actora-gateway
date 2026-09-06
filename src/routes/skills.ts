@@ -1,4 +1,4 @@
-// AgentX Gateway — Skills Route
+// Actora Gateway — Skills Route
 // Public skill marketplace + publisher submission + admin review
 
 import { Router, Request, Response } from 'express'

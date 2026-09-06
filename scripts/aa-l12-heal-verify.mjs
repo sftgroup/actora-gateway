@@ -8,7 +8,7 @@ import fs from 'fs'
 
 const env = fs.readFileSync('/home/ubuntu/Agentx/gateway/.env', 'utf8')
 const pk = (env.match(/^AA_DEPLOYER_PRIVATE_KEY=(.*)$/m) || [])[1]?.trim()
-const GW = 'https://agentx.0xainet.top/api/v1'
+const GW = 'https://actora.codes/api/v1'
 const wallet = new ethers.Wallet(pk)
 const signer = privateKeyToAccount(pk)
 

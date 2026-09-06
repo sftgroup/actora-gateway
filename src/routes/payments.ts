@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Unified payments endpoint (P5)
+// Actora Gateway — Unified payments endpoint (P5)
 // ---------------------------------------------------------------------------
 // One transport entry for every payment rail, backed by the generic
-// @0xinfrax/payments engine + the AgentX payments bridge:
+// @0xinfrax/payments engine + the Actora payments bridge:
 //
 //   POST /api/v1/payments          → create a payment (fiat checkout / chain
 //                                    intent / x402 subscription)

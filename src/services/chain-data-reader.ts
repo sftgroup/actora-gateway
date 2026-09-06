@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Chain Data Reader (SDK-based)
+// Actora Gateway — Chain Data Reader (SDK-based)
 // ---------------------------------------------------------------------------
 // Independent, reusable on-chain read utility for the Gateway. Wraps the
-// @agentxv2/sdk `AgentRegistry` / `SubscriptionManager` / `subscribeToEvents`
+// @actora/sdk `AgentRegistry` / `SubscriptionManager` / `subscribeToEvents`
 // primitives (the same logic validated end-to-end against production in
 // examples/sdk-chain-read.ts) behind a dual-chain (Sepolia + OxaChain L1)
 // read-only service. Also re-exports the underlying viem public client so
@@ -19,8 +19,8 @@
 
 import { createPublicClient, createWalletClient, http } from 'viem'
 import type { Address, PublicClient, WalletClient } from 'viem'
-import { AgentRegistry, SubscriptionManager, subscribeToEvents } from '@agentxv2/sdk'
-import type { AgentSummary, AgentXChainEvent, AgentXEventType, PlanDetail, SubscriptionDetail } from '@agentxv2/sdk'
+import { AgentRegistry, SubscriptionManager, subscribeToEvents } from '@actora/sdk'
+import type { AgentSummary, ActoraChainEvent, ActoraEventType, PlanDetail, SubscriptionDetail } from '@actora/sdk'
 import { CHAINS } from './chain-config'
 import type { ChainInfo, ChainKey } from './chain-config'
 import { ZERO_ADDRESS } from '../lib/constants'
@@ -245,8 +245,8 @@ export class ChainDataReader {
    */
   async watchEvents(
     chain: ChainKey,
-    events: AgentXEventType[],
-    onEvent: (event: AgentXChainEvent) => void,
+    events: ActoraEventType[],
+    onEvent: (event: ActoraChainEvent) => void,
     fromBlock?: number
   ): Promise<() => void> {
     const info = this.resolve(chain)

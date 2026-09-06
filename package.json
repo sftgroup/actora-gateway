@@ -1,7 +1,7 @@
 {
-  "name": "@agentxv2/gateway",
+  "name": "@actora/gateway",
   "version": "0.2.0",
-  "description": "AgentX Gateway — Multi-tenant LLM proxy with wallet auth, rate limiting, and API key management",
+  "description": "Actora Gateway — Multi-tenant LLM proxy with wallet auth, rate limiting, and API key management",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
@@ -14,7 +14,7 @@
     "@0xinfrax/aa-sdk": "^0.1.2",
     "@0xinfrax/mpc-sdk": "0.3.0",
     "@0xinfrax/payments": "0.1.4",
-    "@agentxv2/sdk": "^0.11.5",
+    "@actora/sdk": "^0.11.5",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "ethers": "^6.13.0",

@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Chain Registry (single source of truth)
+// Actora Gateway — Chain Registry (single source of truth)
 // ---------------------------------------------------------------------------
 // Dual-chain (Sepolia + OxaChain L1) RPC/chainId/contract-address map, sourced
 // from config.ts. Consumed by the SDK-backed ChainDataReader and the MCP

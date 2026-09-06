@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — MCP Tool Definitions (split from mcp.ts, R7)
+// Actora Gateway — MCP Tool Definitions (split from mcp.ts, R7)
 // ---------------------------------------------------------------------------
-// Declarative list of all 38 AgentX MCP tools with input schemas. Consumed by
+// Declarative list of all 38 Actora MCP tools with input schemas. Consumed by
 // the MCP router (tools/list) and by the tool executor (name validation).
 // ---------------------------------------------------------------------------
 
@@ -20,17 +20,17 @@ function commonArgs(): Record<string, unknown> {
 const MCP_TOOLS: MCPTool[] = [
   // ── IdentityRegistry ────────────────────────────────────────────────────
   {
-    name: 'agentx_identity_list',
+    name: 'actora_identity_list',
     description: 'List all Agent IDs owned by a wallet address on Sepolia or OxaChain L1.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), ownerAddress: { type: 'string', description: 'Ethereum wallet address (0x...)' } }, required: ['ownerAddress'] },
   },
   {
-    name: 'agentx_identity_get',
+    name: 'actora_identity_get',
     description: 'Get agent details — tokenURI, metadata, existence.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent numeric ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_identity_list_all',
+    name: 'actora_identity_list_all',
     description: 'List all agents with structured metadata (name, capabilities, skills, isActive). Supports ID-range, active-only and capability filters — same as SDK getAllAgents.',
     inputSchema: {
       type: 'object',
@@ -44,22 +44,22 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_identity_metadata',
+    name: 'actora_identity_metadata',
     description: 'Get structured metadata for one agent: name, description, capabilities, skills, isActive, createdAt.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent numeric ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_identity_exists',
+    name: 'actora_identity_exists',
     description: 'Check whether an agent ID exists on-chain.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_identity_total_count',
+    name: 'actora_identity_total_count',
     description: 'Total number of agents registered.',
     inputSchema: { type: 'object', properties: { ...commonArgs() } },
   },
   {
-    name: 'agentx_identity_register',
+    name: 'actora_identity_register',
     description: 'Register a new Agent on-chain. WRITE operation — returns tx payload.',
     inputSchema: {
       type: 'object',
@@ -75,12 +75,12 @@ const MCP_TOOLS: MCPTool[] = [
 
   // ── SubscriptionManager ─────────────────────────────────────────────────
   {
-    name: 'agentx_subscription_plans',
+    name: 'actora_subscription_plans',
     description: 'Get plan details: price, period, pay token, trial days.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), planId: { type: 'integer', description: 'Plan ID' } }, required: ['planId'] },
   },
   {
-    name: 'agentx_subscription_check',
+    name: 'actora_subscription_check',
     description: 'Check if a wallet has an active subscription for an agent.',
     inputSchema: {
       type: 'object',
@@ -89,17 +89,17 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_subscription_detail',
+    name: 'actora_subscription_detail',
     description: 'Full subscription detail including trial info, escrow status.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), subscriptionId: { type: 'integer', description: 'Subscription ID' } }, required: ['subscriptionId'] },
   },
   {
-    name: 'agentx_subscription_my_list',
+    name: 'actora_subscription_my_list',
     description: 'List all subscription IDs for a wallet.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), userAddress: { type: 'string', description: 'Wallet address' } }, required: ['userAddress'] },
   },
   {
-    name: 'agentx_subscription_subscribe',
+    name: 'actora_subscription_subscribe',
     description: 'Subscribe to a plan. WRITE operation.',
     inputSchema: {
       type: 'object',
@@ -108,22 +108,22 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_subscription_cancel',
+    name: 'actora_subscription_cancel',
     description: 'Cancel a subscription. WRITE operation.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), subscriptionId: { type: 'integer', description: 'Subscription ID' } }, required: ['subscriptionId'] },
   },
   {
-    name: 'agentx_subscription_release',
+    name: 'actora_subscription_release',
     description: 'Release escrowed funds. WRITE operation.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), subscriptionId: { type: 'integer', description: 'Subscription ID' } }, required: ['subscriptionId'] },
   },
   {
-    name: 'agentx_subscription_fee',
+    name: 'actora_subscription_fee',
     description: 'Get current platform fee in bps.',
     inputSchema: { type: 'object', properties: { ...commonArgs() } },
   },
   {
-    name: 'agentx_subscription_create_plan',
+    name: 'actora_subscription_create_plan',
     description: 'Create a subscription plan for an agent. WRITE operation. Note: period must be one of "day" | "week" | "month" | "year" (contract `_periodToSeconds` only recognizes these; anything else silently falls back to 30 days).',
     inputSchema: {
       type: 'object',
@@ -141,7 +141,7 @@ const MCP_TOOLS: MCPTool[] = [
 
   // ── Centralized agents (C-6, off-chain gateway DB) ─────────────────────
   {
-    name: 'agentx_central_agent_list',
+    name: 'actora_central_agent_list',
     description: 'List centralized agents (source="central", off-chain, negative IDs — NOT on-chain NFTs). Returns subscription plans from central_plans with the same structure as on-chain plans. Public read.',
     inputSchema: {
       type: 'object',
@@ -155,7 +155,7 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_central_subscription_check',
+    name: 'actora_central_subscription_check',
     description: 'Check whether a wallet has an active subscription for a centralized agent (negative agentId). Resolves off-chain fiat/x402 records first (resolveAccess), same rail as the in-app subscription flow. Public read.',
     inputSchema: {
       type: 'object',
@@ -169,7 +169,7 @@ const MCP_TOOLS: MCPTool[] = [
 
   // ── A2AProtocol ─────────────────────────────────────────────────────────
   {
-    name: 'agentx_a2a_create_task',
+    name: 'actora_a2a_create_task',
     description: 'Create an on-chain A2A task. WRITE operation.',
     inputSchema: {
       type: 'object',
@@ -178,12 +178,12 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_a2a_get_task',
+    name: 'actora_a2a_get_task',
     description: 'Get A2A task details.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), taskId: { type: 'integer', description: 'Task ID' } }, required: ['taskId'] },
   },
   {
-    name: 'agentx_a2a_complete_task',
+    name: 'actora_a2a_complete_task',
     description: 'Complete a task on-chain. WRITE operation.',
     inputSchema: {
       type: 'object',
@@ -192,19 +192,19 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_a2a_my_tasks',
+    name: 'actora_a2a_my_tasks',
     description: 'Get all task IDs for a wallet.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), userAddress: { type: 'string', description: 'Wallet address' } }, required: ['userAddress'] },
   },
   {
-    name: 'agentx_a2a_agent_card',
+    name: 'actora_a2a_agent_card',
     description: 'Get agent A2A card: name, capabilities, supported tasks.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
 
   // ── ReputationRegistry ──────────────────────────────────────────────────
   {
-    name: 'agentx_reputation_rate',
+    name: 'actora_reputation_rate',
     description: 'Rate an agent (1-5). WRITE operation.',
     inputSchema: {
       type: 'object',
@@ -213,19 +213,19 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_reputation_get',
+    name: 'actora_reputation_get',
     description: 'Average rating and review count.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_reputation_reviews',
+    name: 'actora_reputation_reviews',
     description: 'All reviews with reviewer, rating, comment, timestamp.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
 
   // ── ConfigurationRegistry ───────────────────────────────────────────────
   {
-    name: 'agentx_config_get',
+    name: 'actora_config_get',
     description: 'Read a config value by key.',
     inputSchema: {
       type: 'object',
@@ -234,12 +234,12 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_config_list',
+    name: 'actora_config_list',
     description: 'List all configurations for an agent.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_config_set',
+    name: 'actora_config_set',
     description: 'Set config value on-chain. WRITE operation.',
     inputSchema: {
       type: 'object',
@@ -250,38 +250,38 @@ const MCP_TOOLS: MCPTool[] = [
 
   // ── MultiEndpointRegistry ───────────────────────────────────────────────
   {
-    name: 'agentx_endpoint_list',
+    name: 'actora_endpoint_list',
     description: 'All registered endpoints.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_endpoint_active',
+    name: 'actora_endpoint_active',
     description: 'Only active endpoints.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
-    name: 'agentx_endpoint_best_mcp',
+    name: 'actora_endpoint_best_mcp',
     description: 'Best available MCP endpoint URL.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
 
   // ── Gateway ─────────────────────────────────────────────────────────────
   {
-    name: 'agentx_gateway_tenant',
+    name: 'actora_gateway_tenant',
     description: 'Get tenant profile, plan, quota.',
     inputSchema: { type: 'object', properties: { accessToken: { type: 'string', description: 'Gateway JWT token' } }, required: ['accessToken'] },
   },
   {
-    name: 'agentx_gateway_health',
+    name: 'actora_gateway_health',
     description: 'Gateway health + chain contract addresses (both chains).',
     inputSchema: { type: 'object', properties: {} },
   },
   // ── Gateway Conversation & Tasks (P8/P9) ────────────────────────────
   // R14: all conversation/task tools require tenant auth via
   // `access_token` (registered-user JWT) only. B-end integration keys
-  // (`agentx_...`) cannot call MCP — they are limited to the REST chat service.
+  // (`actora_...`) cannot call MCP — they are limited to the REST chat service.
   {
-    name: 'agentx_gateway_chat',
+    name: 'actora_gateway_chat',
     description: 'Single-turn conversation with an agent (SSE stream collected into a reply). Requires access_token (registered-user JWT).',
     inputSchema: {
       type: 'object',
@@ -297,7 +297,7 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_gateway_create_session',
+    name: 'actora_gateway_create_session',
     description: 'Create a conversation session (dialog container; idempotent). Requires access_token (registered-user JWT).',
     inputSchema: {
       type: 'object',
@@ -309,12 +309,12 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_gateway_create_task',
+    name: 'actora_gateway_create_task',
     description: 'Create a background task in a session (returns immediately with taskId; queued→running→done). May return 403 PARALLEL_TASKS_DISABLED. Requires access_token (registered-user JWT).',
     inputSchema: {
       type: 'object',
       properties: {
-        session_id: { type: 'string', description: 'Session ID (from agentx_gateway_create_session)' },
+        session_id: { type: 'string', description: 'Session ID (from actora_gateway_create_session)' },
         message: { type: 'string', description: 'Task instruction' },
         agent_id: { type: 'integer', description: 'Agent ID (omit when using inline prompt)' },
         prompt: { type: 'string', description: 'Inline mode: caller-supplied system prompt' },
@@ -325,7 +325,7 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_gateway_get_task',
+    name: 'actora_gateway_get_task',
     description: 'Get task detail by id (status, result, error). Requires access_token (registered-user JWT).',
     inputSchema: {
       type: 'object',
@@ -337,7 +337,7 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_gateway_list_tasks',
+    name: 'actora_gateway_list_tasks',
     description: 'List all tasks of a session. Requires access_token (registered-user JWT).',
     inputSchema: {
       type: 'object',
@@ -349,7 +349,7 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
   {
-    name: 'agentx_gateway_cancel_task',
+    name: 'actora_gateway_cancel_task',
     description: 'Cancel a task (queued → cancelled; running → aborted; terminal states are idempotent). Requires access_token (registered-user JWT).',
     inputSchema: {
       type: 'object',

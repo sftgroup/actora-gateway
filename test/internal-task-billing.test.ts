@@ -1,4 +1,4 @@
-// AgentX Gateway — Internal Task Billing callback unit tests.
+// Actora Gateway — Internal Task Billing callback unit tests.
 // Covers the shared-secret guard, platform-mode metering (tenantAddress →
 // tenantId mapping + updateQuota), and idempotency across SSE/callback paths.
 import { describe, it, expect, beforeEach, vi } from 'vitest'

@@ -1,16 +1,16 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — x402 Ledger ↔ On-Chain Balance Reconciliation (t3)
+// Actora Gateway — x402 Ledger ↔ On-Chain Balance Reconciliation (t3)
 // ---------------------------------------------------------------------------
 // Periodically anchors the off-chain ledger (x402_balances) against the
 // on-chain assets that back it.
 //
 //   EOA 模式：链上资产 = 收款 X402_PAY_TO 余额（所有充值直转该 EOA）。
-//   escrow 模式：链上资产 = Σ escrow.balanceOf(AgentX ledger 持有者)
+//   escrow 模式：链上资产 = Σ escrow.balanceOf(Actora ledger 持有者)
 //                + 收款 X402_PAY_TO 余额（legacy/旧路径充值滞留）。
-//                Σ balanceOf 只遍历 AgentX ledger holder，天然排除同合约中
+//                Σ balanceOf 只遍历 Actora ledger holder，天然排除同合约中
 //                infraX 平台资金（OE-4 迁移的 9.99994 OXA 记在其 EOA 名下）。
 //
-//   消费模型：AgentX 的 deduct 只改 ledger（x402_balances），不调 escrow.charge，
+//   消费模型：Actora 的 deduct 只改 ledger（x402_balances），不调 escrow.charge，
 //   因此链上托管 ≥ ledger 负债（已消费资金滞留金库/EOA）。对账 = 资金充足性
 //   检查：链上资产 < ledger 总量 - 容差 → 缺口告警（真实风控）；富余为正常。
 //
@@ -85,7 +85,7 @@ export async function runX402Reconciliation(): Promise<ReconcileResult> {
   try {
     if (escrow) {
       result.mode = 'escrow'
-      // AgentX ledger 持有者在金库的托管之和（不含 infraX 平台资金）。
+      // Actora ledger 持有者在金库的托管之和（不含 infraX 平台资金）。
       const { rows: holders } = await pool.query(
         `SELECT address FROM x402_balances
          WHERE balance_wei::numeric > 0 ORDER BY updated_at DESC LIMIT $1`,

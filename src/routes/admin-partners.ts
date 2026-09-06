@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — Admin Partner Routes (split from admin.ts, R7)
+// Actora Gateway — Admin Partner Routes (split from admin.ts, R7)
 // ---------------------------------------------------------------------------
 // GET    /api/v1/admin/applications          — List B-end partner applications
 // POST   /api/v1/admin/applications/:id/decide — Approve/reject (approve auto-creates channel)
@@ -89,7 +89,7 @@ router.post('/applications/:id/decide', async (req: Request, res: Response) => {
             slug = `${baseSlug}-${attempt}`
           }
           const wallet = `partner-${slug}`
-          const apiKey = 'agentx_' + crypto.randomBytes(16).toString('hex')
+          const apiKey = 'actora_' + crypto.randomBytes(16).toString('hex')
           const plan = await client.query(`SELECT id, quota_daily FROM plans WHERE slug = 'enterprise'`)
           if (plan.rows.length === 0) throw new Error('enterprise plan not found')
           const tenant = await client.query(
@@ -119,7 +119,7 @@ router.post('/applications/:id/decide', async (req: Request, res: Response) => {
             success: true, decision: 'approved', type: 'developer',
             integration: partner.rows[0],
             api_key: apiKey,
-            warning: "api_key is shown only on approval — store it in the caller's AGENTX_CONVERSATION_API_KEY",
+            warning: "api_key is shown only on approval — store it in the caller's ACTORA_CONVERSATION_API_KEY",
           })
           return
         }
@@ -171,7 +171,7 @@ router.post('/applications/:id/decide', async (req: Request, res: Response) => {
 
 // ── Integration Partners (R11: multi-caller access config) ──────────────────
 // Each partner row owns a tenant whose tenants.api_key is the caller's
-// AGENTX_CONVERSATION_API_KEY (generated as `agentx_` + 32 hex, shown only once
+// ACTORA_CONVERSATION_API_KEY (generated as `actora_` + 32 hex, shown only once
 // on create / rotate).
 
 // List partners (joined with their tenant plan; never returns the raw api_key)
@@ -217,7 +217,7 @@ router.post('/integrations', async (req: Request, res: Response) => {
     }
 
     const wallet = `partner-${String(slug).toLowerCase()}`
-    const apiKey = 'agentx_' + crypto.randomBytes(16).toString('hex')
+    const apiKey = 'actora_' + crypto.randomBytes(16).toString('hex')
 
     const client = await pool.connect()
     try {
@@ -248,7 +248,7 @@ router.post('/integrations', async (req: Request, res: Response) => {
         success: true,
         integration: partner.rows[0],
         api_key: apiKey, // shown only once
-        warning: 'api_key is shown only on creation/rotation — store it in the caller\'s AGENTX_CONVERSATION_API_KEY',
+        warning: 'api_key is shown only on creation/rotation — store it in the caller\'s ACTORA_CONVERSATION_API_KEY',
       })
     } catch (err) {
       await client.query('ROLLBACK')
@@ -327,7 +327,7 @@ router.post('/integrations/:id/rotate-key', async (req: Request, res: Response) 
       res.status(400).json({ error: 'Integration has no tenant — recreate it' })
       return
     }
-    const apiKey = 'agentx_' + crypto.randomBytes(16).toString('hex')
+    const apiKey = 'actora_' + crypto.randomBytes(16).toString('hex')
     await pool.query(`UPDATE tenants SET api_key = $1, updated_at = NOW() WHERE id = $2`, [apiKey, tenantId])
     res.json({ success: true, api_key: apiKey, warning: 'api_key is shown only on creation/rotation' })
   } catch (err: any) {

@@ -1,4 +1,4 @@
-// AgentX Gateway — Conversation Proxy
+// Actora Gateway — Conversation Proxy
 // Forwards agent conversation requests to the Conversation Service microservice
 
 import { config } from '../config'

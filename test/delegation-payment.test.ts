@@ -1,4 +1,4 @@
-// AgentX Gateway — A2A 委派代付编排单元测试（R19.7 / AItrader REQ-1，共存修法）。
+// Actora Gateway — A2A 委派代付编排单元测试（R19.7 / AItrader REQ-1，共存修法）。
 // 覆盖「未订阅 agent 被委派调用」时 resolveDelegationPayer 的代付通道编排：
 //   - 拥有/订阅 → 直接放行，不触发代付；
 //   - 未订阅且余额不足 → 依次尝试 agent MPC 钱包、端用户 Session Key 自动代付，

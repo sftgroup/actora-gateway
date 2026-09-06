@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — MCP Tool Executor (split from mcp.ts, R7)
+// Actora Gateway — MCP Tool Executor (split from mcp.ts, R7)
 // ---------------------------------------------------------------------------
 // Chain config, cached providers, local ABIs and the executeToolCall switch
-// that implements every AgentX MCP tool. Pure logic — no Express router here.
+// that implements every Actora MCP tool. Pure logic — no Express router here.
 // ---------------------------------------------------------------------------
 
 import { ethers } from 'ethers'
@@ -80,7 +80,7 @@ function toObj(keys: string[], vals: any[]): Record<string, unknown> {
 const gatewayApiBase = `http://127.0.0.1:${config.port}/api/v1`
 
 /** Resolve tenant auth from MCP args. R14: conversation/task tools accept ONLY
- * `access_token` (registered-user JWT). B-end `api_key` (agentx_...) is rejected —
+ * `access_token` (registered-user JWT). B-end `api_key` (actora_...) is rejected —
  * B-end keys are limited to the REST chat service. */
 function gatewayAuthHeaders(args: Record<string, unknown>): { headers: Record<string, string>; error?: string } {
   const token = args.access_token as string | undefined
@@ -167,12 +167,12 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
   try {
     switch (name) {
       // ── Identity (SDK-backed via ChainDataReader) ─────────────────
-      case 'agentx_identity_list': {
+      case 'actora_identity_list': {
         const owner = args.ownerAddress as string
         const ids = await chainDataReader.getAgentsByOwner(ck, owner as Address)
         return { agentIds: ids, owner, chain: chainLabel, chainId }
       }
-      case 'agentx_identity_get': {
+      case 'actora_identity_get': {
         const agentId = Number(args.agentId)
         const exists = await chainDataReader.agentExists(ck, agentId)
         let tokenURI: string | null = null
@@ -182,13 +182,13 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         }
         return { agentId, exists, tokenURI, chain: chainLabel, chainId }
       }
-      case 'agentx_identity_exists':
+      case 'actora_identity_exists':
         return { exists: await chainDataReader.agentExists(ck, Number(args.agentId)), chain: chainLabel, chainId }
-      case 'agentx_identity_total_count': {
+      case 'actora_identity_total_count': {
         const total = await chainDataReader.totalAgents(ck)
         return { totalAgents: total, chain: chainLabel, chainId }
       }
-      case 'agentx_identity_list_all': {
+      case 'actora_identity_list_all': {
         const total = await chainDataReader.totalAgents(ck)
         if (total <= 0) return { agents: [], total: 0, chain: chainLabel, chainId }
         const fromId = Math.max(1, Number(args.fromId ?? 1))
@@ -206,29 +206,29 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         })
         return { agents, total: agents.length, range: { fromId, toId }, chain: chainLabel, chainId }
       }
-      case 'agentx_identity_metadata': {
+      case 'actora_identity_metadata': {
         const agentId = Number(args.agentId)
         const [a] = await chainDataReader.listAgents(ck, { fromId: agentId, toId: agentId, batchSize: 1 })
         if (!a) return { agentId, exists: false, chain: chainLabel, chainId }
         return { ...a, exists: true, chain: chainLabel, chainId }
       }
-      case 'agentx_identity_register':
+      case 'actora_identity_register':
         return { _writeOp: true, message: `WRITE. Use a wallet client to sign and submit to ${chainLabel}.`, contract: chain.identityRegistry, chain: chainLabel, chainId }
 
       // ── Subscription (SDK-backed via ChainDataReader) ──────────────
-      case 'agentx_subscription_plans': {
+      case 'actora_subscription_plans': {
         const planId = Number(args.planId)
         const plan = await chainDataReader.getPlan(ck, planId)
         return { planId: plan.planId, agentId: plan.agentId, creator: plan.creator, price: plan.price.toString(), period: plan.period, active: plan.active, payToken: plan.payToken, trialDays: plan.trialDays, chain: chainLabel, chainId }
       }
-      case 'agentx_subscription_check': {
+      case 'actora_subscription_check': {
         // Accept both 'subscriberAddress' and 'subscriber' parameter names
         const subscriber = (args.subscriberAddress || args.subscriber || args.subscriber_address) as string
         const subscriberAddr = ethers.getAddress(subscriber)
         const ok = await hasSubscriptionAccess(subscriberAddr, Number(args.agentId), ck)
         return { active: ok, subscriber: subscriberAddr, agentId: Number(args.agentId), chain: chainLabel, chainId }
       }
-      case 'agentx_subscription_detail': {
+      case 'actora_subscription_detail': {
         const d = await chainDataReader.getSubscriptionDetail(ck, Number(args.subscriptionId))
         if (!d) return { error: `Subscription ${args.subscriptionId} not found`, chain: chainLabel, chainId }
         return {
@@ -239,22 +239,22 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
           chain: chainLabel, chainId,
         }
       }
-      case 'agentx_subscription_my_list': {
+      case 'actora_subscription_my_list': {
         const user = args.userAddress as string
         const ids = await chainDataReader.getUserSubscriptions(ck, user as Address)
         return { subscriptionIds: ids, user, chain: chainLabel, chainId }
       }
-      case 'agentx_subscription_subscribe':
+      case 'actora_subscription_subscribe':
         return { _writeOp: true, message: `WRITE. Subscribe via wallet client on ${chainLabel}.`, contract: chain.subscriptionManager, chain: chainLabel, chainId }
-      case 'agentx_subscription_cancel':
+      case 'actora_subscription_cancel':
         return { _writeOp: true, message: `WRITE. Cancel via wallet client on ${chainLabel}.`, contract: chain.subscriptionManager, chain: chainLabel, chainId }
-      case 'agentx_subscription_release':
+      case 'actora_subscription_release':
         return { _writeOp: true, message: `WRITE. Release via wallet client on ${chainLabel}.`, contract: chain.subscriptionManager, chain: chainLabel, chainId }
-      case 'agentx_subscription_fee': {
+      case 'actora_subscription_fee': {
         const fee = await chainDataReader.platformFeeBps(ck)
         return { platformFeeBps: fee, chain: chainLabel, chainId }
       }
-      case 'agentx_subscription_create_plan':
+      case 'actora_subscription_create_plan':
         return {
           _writeOp: true,
           message: `WRITE. Create plan via wallet client on ${chainLabel}.`,
@@ -271,7 +271,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         }
 
       // ── Centralized agents (C-6, off-chain gateway DB) ──────────────
-      case 'agentx_central_agent_list': {
+      case 'actora_central_agent_list': {
         const pool = getPool()
         const activeOnly = args.activeOnly === true || args.activeOnly === 'true'
         const category = String(args.category ?? '').trim().toLowerCase()
@@ -345,7 +345,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         }))
         return { agents, total, page, pageSize }
       }
-      case 'agentx_central_subscription_check': {
+      case 'actora_central_subscription_check': {
         const subscriber = String(args.subscriber ?? '')
         if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
           return { error: 'subscriber must be a valid 0x wallet address' }
@@ -356,30 +356,30 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       }
 
       // ── A2A ───────────────────────────────────────
-      case 'agentx_a2a_get_task': {
+      case 'actora_a2a_get_task': {
         const t = await getContract(ck, chain.a2aProtocol, A2A_ABI).getTask(Number(args.taskId))
         return { ...toObj(['taskId', 'agentId', 'taskType', 'inputData', 'outputData', 'status', 'clientAddress', 'createdAt', 'completedAt'], t), chain: chainLabel, chainId }
       }
-      case 'agentx_a2a_my_tasks': {
+      case 'actora_a2a_my_tasks': {
         const ids = await getContract(ck, chain.a2aProtocol, A2A_ABI).getUserTasks(args.userAddress as string)
         return { taskIds: formatBigInts(ids), user: args.userAddress, chain: chainLabel, chainId }
       }
-      case 'agentx_a2a_agent_card': {
+      case 'actora_a2a_agent_card': {
         const card = await getContract(ck, chain.a2aProtocol, A2A_ABI).getAgentCard(Number(args.agentId))
         const [, aId, name, , , capabilities, supportedTasks, comm, auth, , isActive] = card
         return { agentId: Number(aId), name, capabilities, supportedTasks, communicationProtocol: comm, authenticationMethod: auth, isActive, chain: chainLabel, chainId }
       }
-      case 'agentx_a2a_create_task':
+      case 'actora_a2a_create_task':
         return { _writeOp: true, message: `WRITE. Create task via wallet client on ${chainLabel}.`, contract: chain.a2aProtocol, chain: chainLabel, chainId }
-      case 'agentx_a2a_complete_task':
+      case 'actora_a2a_complete_task':
         return { _writeOp: true, message: `WRITE. Complete task via wallet client on ${chainLabel}.`, contract: chain.a2aProtocol, chain: chainLabel, chainId }
 
       // ── Reputation ─────────────────────────────────
-      case 'agentx_reputation_get': {
+      case 'actora_reputation_get': {
         const [count, avgScore] = await getContract(ck, chain.reputationRegistry, REP_ABI).getReputationSummary(Number(args.agentId), [], ethers.ZeroHash, ethers.ZeroHash)
         return { agentId: Number(args.agentId), averageScore: Number(avgScore), reviewCount: Number(count), chain: chainLabel, chainId }
       }
-      case 'agentx_reputation_reviews': {
+      case 'actora_reputation_reviews': {
         const clients = await getContract(ck, chain.reputationRegistry, REP_ABI).getClients(Number(args.agentId))
         const reviews: any[] = []
         for (const client of clients.map(String)) {
@@ -393,45 +393,45 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         }
         return { agentId: Number(args.agentId), reviews, chain: chainLabel, chainId }
       }
-      case 'agentx_reputation_rate':
+      case 'actora_reputation_rate':
         return { _writeOp: true, message: `WRITE. Rate via wallet client on ${chainLabel}.`, contract: chain.reputationRegistry, chain: chainLabel, chainId }
 
       // ── Configuration ──────────────────────────────
-      case 'agentx_config_get': {
+      case 'actora_config_get': {
         const v = await getContract(ck, chain.configurationRegistry, CFG_ABI).getConfig(Number(args.agentId), args.configKey as string)
         return { agentId: Number(args.agentId), configKey: v.configKey, configValue: v.configValue, dataType: v.dataType, description: v.description, isActive: v.isActive, chain: chainLabel, chainId }
       }
-      case 'agentx_config_list': {
+      case 'actora_config_list': {
         const configs = await getContract(ck, chain.configurationRegistry, CFG_ABI).getAgentConfigs(Number(args.agentId))
         return { agentId: Number(args.agentId), configs: configs.map((c: any) => ({ configKey: c.configKey, configValue: c.configValue, dataType: c.dataType, description: c.description, isActive: c.isActive })), chain: chainLabel, chainId }
       }
-      case 'agentx_config_set':
+      case 'actora_config_set':
         return { _writeOp: true, message: `WRITE. Set config via wallet client on ${chainLabel}.`, contract: chain.configurationRegistry, chain: chainLabel, chainId }
 
       // ── MultiEndpoint ──────────────────────────────
-      case 'agentx_endpoint_list': {
+      case 'actora_endpoint_list': {
         const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getAgentEndpoints(Number(args.agentId))
         return { agentId: Number(args.agentId), endpoints: eps.map((e: any) => ({ endpointId: Number(e[0]), name: e[2], type: e[3], protocol: e[4], url: e[5], isActive: e[7] })), chain: chainLabel, chainId }
       }
-      case 'agentx_endpoint_active': {
+      case 'actora_endpoint_active': {
         const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getActiveAgentEndpoints(Number(args.agentId))
         return { agentId: Number(args.agentId), endpoints: eps.map((e: any) => ({ endpointId: Number(e[0]), name: e[2], type: e[3], protocol: e[4], url: e[5] })), chain: chainLabel, chainId }
       }
-      case 'agentx_endpoint_best_mcp': {
+      case 'actora_endpoint_best_mcp': {
         const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getActiveAgentEndpoints(Number(args.agentId))
         const mcp = eps.find((e: any) => e[3] === 'mcp' || e[4] === 'mcp')
         return { agentId: Number(args.agentId), mcpUrl: mcp ? mcp[5] : null, chain: chainLabel, chainId }
       }
 
       // ── Gateway ────────────────────────────────────
-      case 'agentx_gateway_tenant': {
+      case 'actora_gateway_tenant': {
         const token = args.accessToken as string
         if (!token) return { error: 'accessToken required' }
         const res = await fetch(`http://127.0.0.1:${config.port}/api/v1/tenant/me`, { headers: { Authorization: `Bearer ${token}` } })
         if (!res.ok) return { error: `HTTP ${res.status}`, detail: await res.text() }
         return res.json()
       }
-      case 'agentx_gateway_health':
+      case 'actora_gateway_health':
         return {
           status: 'ok',
           time: new Date().toISOString(),
@@ -442,7 +442,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         }
 
       // ── Gateway Conversation & Tasks (P8/P9) ────────────────────────
-      case 'agentx_gateway_chat': {
+      case 'actora_gateway_chat': {
         const message = args.message as string
         if (!message) return { error: 'message is required' }
         const auth = gatewayAuthHeaders(args)
@@ -454,7 +454,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         if (args.tenant_key_id !== undefined) body.tenantKeyId = args.tenant_key_id
         return collectChat(auth.headers, body)
       }
-      case 'agentx_gateway_create_session': {
+      case 'actora_gateway_create_session': {
         const auth = gatewayAuthHeaders(args)
         if (auth.error) return { error: auth.error }
         const body: Record<string, unknown> = {}
@@ -462,7 +462,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         if (args.title !== undefined) body.title = args.title
         return gatewayPost('/sessions', auth.headers, body)
       }
-      case 'agentx_gateway_create_task': {
+      case 'actora_gateway_create_task': {
         const sessionId = args.session_id as string
         const message = args.message as string
         if (!sessionId || !message) return { error: 'session_id and message are required' }
@@ -474,21 +474,21 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         if (args.tenant_key_id !== undefined) body.tenantKeyId = args.tenant_key_id
         return gatewayPost(`/sessions/${encodeURIComponent(sessionId)}/tasks`, auth.headers, body)
       }
-      case 'agentx_gateway_get_task': {
+      case 'actora_gateway_get_task': {
         const taskId = args.task_id as string
         if (!taskId) return { error: 'task_id is required' }
         const auth = gatewayAuthHeaders(args)
         if (auth.error) return { error: auth.error }
         return gatewayGet(`/tasks/${encodeURIComponent(taskId)}`, auth.headers)
       }
-      case 'agentx_gateway_list_tasks': {
+      case 'actora_gateway_list_tasks': {
         const sessionId = args.session_id as string
         if (!sessionId) return { error: 'session_id is required' }
         const auth = gatewayAuthHeaders(args)
         if (auth.error) return { error: auth.error }
         return gatewayGet(`/sessions/${encodeURIComponent(sessionId)}/tasks`, auth.headers)
       }
-      case 'agentx_gateway_cancel_task': {
+      case 'actora_gateway_cancel_task': {
         const taskId = args.task_id as string
         if (!taskId) return { error: 'task_id is required' }
         const auth = gatewayAuthHeaders(args)

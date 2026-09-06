@@ -1,4 +1,4 @@
-// AgentX Gateway — R19.1 /api/v1/tenant/me regression test.
+// Actora Gateway — R19.1 /api/v1/tenant/me regression test.
 // Partner tenants register WITHOUT a plan (plan_id NULL). /me must not pass an
 // empty uuid to Postgres (string_to_uuid error) — plan query is skipped.
 import { describe, it, expect, vi, beforeEach } from 'vitest'

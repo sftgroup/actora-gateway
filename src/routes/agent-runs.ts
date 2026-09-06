@@ -1,4 +1,4 @@
-// AgentX Gateway — Agent Runs Route
+// Actora Gateway — Agent Runs Route
 // SSE proxy: forwards conversation requests to Conversation Service
 
 import { Router, Request, Response } from 'express'

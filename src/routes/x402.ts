@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — x402 verification & balance API
+// Actora Gateway — x402 verification & balance API
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'

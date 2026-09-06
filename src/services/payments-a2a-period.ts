@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — a2a-pay + period-authorization rails (R17.6)
+// Actora Gateway — a2a-pay + period-authorization rails (R17.6)
 // ---------------------------------------------------------------------------
 // @0xinfrax/payments@0.1.2 removed the a2a rail (create → settle) and the
-// period-authorization rail, so AgentX self-hosted both (R17.5). Since
+// period-authorization rail, so Actora self-hosted both (R17.5). Since
 // @0xinfrax/payments@0.1.3 restored both rails inside the generic engine, this
 // service now delegates to the module:
 //   - a2a    → PaymentsService.createPayment({ method: 'a2a' }) + a2aSettle()
@@ -98,7 +98,7 @@ export class A2APeriodService {
     })
     if (result.method !== 'a2a') throw new Error('Unexpected a2a payment result')
     // The module's recordIntent (PaymentIntentInput) carries no payee column,
-    // but the AgentX payment_intents audit table (migration 021) has one —
+    // but the Actora payment_intents audit table (migration 021) has one —
     // backfill it so the a2a receiving wallet is recorded like the self-hosted
     // rail did.
     await getPool().query(

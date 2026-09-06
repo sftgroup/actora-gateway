@@ -1,15 +1,15 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — MCP Server (Model Context Protocol)
+// Actora Gateway — MCP Server (Model Context Protocol)
 // ---------------------------------------------------------------------------
 // Standard MCP JSON-RPC 2.0 endpoint. Supports dual-chain (Sepolia + OxaChain L1).
 //   POST /mcp
-//     tools/list  → all AgentX platform tools (definitions in mcp-tools.ts)
+//     tools/list  → all Actora platform tools (definitions in mcp-tools.ts)
 //     tools/call  → params.name + params.arguments.{chain:"sepolia"|"oxachain"}
 //                   (execution logic in mcp-executor.ts)
 //     initialize  → handshake
 //
 // Claude Desktop config:
-//   { "mcpServers": { "agentx": { "url": "https://agentx.0xainet.top/mcp" } } }
+//   { "mcpServers": { "actora": { "url": "https://actora.codes/mcp" } } }
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -66,7 +66,7 @@ router.post('/', async (req: Request, res: Response) => {
       }
 
       case 'initialize':
-        res.json({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'agentx-gateway', version: '0.2.0' }, capabilities: { tools: {} } } })
+        res.json({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', serverInfo: { name: 'actora-gateway', version: '0.2.0' }, capabilities: { tools: {} } } })
         return
 
       case 'notifications/initialized':

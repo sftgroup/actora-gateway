@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — shared constants
+// Actora Gateway — shared constants
 // ---------------------------------------------------------------------------
 
 /** address(0) — native token / ETH sentinel (payToken, asset, etc.). */

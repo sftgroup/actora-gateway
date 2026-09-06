@@ -1,4 +1,4 @@
-// AgentX Gateway — Token Packs unit tests (AGENTX_CHARGING_PLAN §7.1)
+// Actora Gateway — Token Packs unit tests (ACTORA_CHARGING_PLAN §7.1)
 // Covers: spec/pricing, buyTokenPack (payment verify / payer match / idempotent),
 // getActiveTokenPackBalance (sum + lazy expiry), consumeTokenPacks (single pack /
 // cross-pack earliest-expiry / insufficient balance / no packs).

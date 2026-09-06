@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// AgentX Gateway — User Session Key Auto-Pay（AItrader REQ-1）
+// Actora Gateway — User Session Key Auto-Pay（AItrader REQ-1）
 // ---------------------------------------------------------------------------
 // A2A 委派按次付费的端用户自动扣费路径：用户（task 客户端地址）余额不足时，若已授权
-// x402-pay Session Key（仅允许向 AgentX payTo 转账、纯 value、限额 maxPerTx/maxTotal、
+// x402-pay Session Key（仅允许向 Actora payTo 转账、纯 value、限额 maxPerTx/maxTotal、
 // 可撤销），Gateway 经 infraX session-key 引擎自动代签转账 payTo → verifyAndCredit 幂等
 // 入账 ledger（credit sender=sessionAddress）→ 调用方以 sessionAddress 为 payer 重试
 // canAccessAgentOrPay 扣费放行。与预存/agent 自主钱包（MPC）路径并存。
