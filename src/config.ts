@@ -187,6 +187,12 @@ export const config = {
   aaKernelImplementationOxaChain: process.env.AA_OXACHAIN_IMPLEMENTATION || '0x5131d75af2126eba05edbb6bc24902c42d1b52b4',
   aaEcdsaValidatorOxaChain: process.env.AA_OXACHAIN_ECDSA_VALIDATOR || '0xb0d4f548e022b8a9d5b454ffb7f327ee2afeb16c',
   aaSessionModuleOxaChain: process.env.AA_OXACHAIN_SESSION_MODULE || '0xfbbca78d2d7d08c1163aa57a0056973ef4fd8c74',
+
+  // ── 已接入伙伴 API Key（登记于生产网关 .env）─────────────────────────────
+  // 供网关内部按调用方 slug 读取伙伴 Key（代跑 / 归属校验等）。调用方侧仍用
+  // 自己的 actora_... Key 调网关。未配置时为空字符串，能力按需降级。
+  pocketxWalletApiKey: process.env.POCKETX_WALLET_API_KEY || '',
+  reachApiKey: process.env.REACH_API_KEY || '',
 }
 
 // ---------------------------------------------------------------------------
