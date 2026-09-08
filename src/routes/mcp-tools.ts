@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — MCP Tool Definitions (split from mcp.ts, R7)
 // ---------------------------------------------------------------------------
-// Declarative list of all 41 Actora MCP tools with input schemas. Consumed by
+// Declarative list of all 43 Actora MCP tools with input schemas. Consumed by
 // the MCP router (tools/list) and by the tool executor (name validation).
 // ---------------------------------------------------------------------------
 
