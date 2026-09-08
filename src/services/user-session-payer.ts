@@ -41,13 +41,15 @@ export function isUserSessionPayerEnabled(): boolean {
 
 /** 引擎统一请求：成功返回 body.data（缺省时返回 body），非 2xx 抛出。 */
 async function engineRequest<T>(method: string, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
+  const headers: Record<string, string> = {}
+  // Fastify 对 Content-Type: application/json + 空 body 返回 400 FST_ERR_CTP_EMPTY_JSON_BODY，
+  // 因此仅在有 body 时设置该头（DELETE 撤销等无 body 请求必须省略，否则引擎拒绝）。
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  if (config.sessionKeyApiToken) headers.Authorization = `Bearer ${config.sessionKeyApiToken}`
   const res = await fetch(`${config.sessionKeyServerUrl}${path}`, {
     method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(config.sessionKeyApiToken ? { Authorization: `Bearer ${config.sessionKeyApiToken}` } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   })
   const json = await res.json().catch(() => ({}))
