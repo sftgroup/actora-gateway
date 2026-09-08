@@ -13,7 +13,7 @@ import { config } from '../config'
 import { paymentsService } from '../services/payments'
 import { getWorkerStatus } from '../services/a2a-worker'
 import { emitA2ATaskEvent, subscribeA2ATaskEvents, getA2ATaskEvent } from '../services/a2a-events'
-import { isUserSessionPayerEnabled } from '../services/user-session-payer'
+import { isUserSessionPayerEnabled, revokeUserX402PaySession } from '../services/user-session-payer'
 import { loadTaskPayments } from '../services/a2a-pay-log'
 
 const router = Router()
@@ -169,6 +169,8 @@ router.get('/session-key/info', async (req: Request, res: Response) => {
       baseUrl: config.sessionKeyPublicUrl || config.sessionKeyServerUrl,
       // x402-pay 白名单收款地址：通用授权（不绑定任务）时前端用它构造 contracts 白名单。
       payTo: config.x402PayTo ?? '',
+      // infraX「撤销时余额退回主钱包」是否已交付；false 时前端禁用「撤销并提取」。
+      balanceReturnEnabled: config.sessionKeyBalanceReturn,
     })
   } catch (err: any) {
     console.error('[a2a] session-key/info error:', err.message)
@@ -206,6 +208,44 @@ router.post('/session-key/create', async (req: Request, res: Response) => {
     res.status(engineRes.status).json(json)
   } catch (err: any) {
     console.error('[a2a] session-key/create proxy error:', err.message)
+    res.status(502).json({ error: 'Session Key 引擎请求失败' })
+  }
+})
+
+// ── Session Key revoke + balance return proxy（撤销并提取）────────────────
+// 撤销用户当前 active 的 x402-pay Session Key（引擎 DELETE /api/v1/sessions/:id），
+// 引擎已交付余额退回（config.sessionKeyBalanceReturn=true）时透传 refundAmount/
+// refundTxHash。调用方以 body.userAddress 定位会话（与 create 同源：能力未启用或
+// 无可撤销会话返回 4xx；撤销本身安全，仅停止自动代付）。
+// infraX 未交付退回时禁用：config.sessionKeyBalanceReturn=false → 409 BALANCE_RETURN_
+// UNSUPPORTED，避免用户误撤销后 sessionAddress 余额被锁（见 docs/session-key-balance-
+// return-requirement-infrax.md）。
+router.post('/session-key/revoke', async (req: Request, res: Response) => {
+  try {
+    if (!isUserSessionPayerEnabled()) {
+      res.status(400).json({ error: 'Session Key 能力未启用' })
+      return
+    }
+    const userAddress = String(req.body?.userAddress ?? '').toLowerCase()
+    if (!/^0x[0-9a-f]{40}$/.test(userAddress)) {
+      res.status(400).json({ error: 'Invalid userAddress' })
+      return
+    }
+    if (!config.sessionKeyBalanceReturn) {
+      res.status(409).json({
+        errorCode: 'BALANCE_RETURN_UNSUPPORTED',
+        error: '余额退回待 infraX 支持（撤销会锁定 sessionAddress 余额），已禁止执行',
+      })
+      return
+    }
+    const result = await revokeUserX402PaySession(userAddress)
+    if (!result) {
+      res.status(404).json({ error: 'No active session to revoke', userAddress })
+      return
+    }
+    res.json({ revoked: result.revoked, ...(result.refundAmount ? { refundAmount: result.refundAmount } : {}), ...(result.refundTxHash ? { refundTxHash: result.refundTxHash } : {}) })
+  } catch (err: any) {
+    console.error('[a2a] session-key/revoke error:', err.message)
     res.status(502).json({ error: 'Session Key 引擎请求失败' })
   }
 })

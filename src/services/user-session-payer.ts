@@ -126,3 +126,43 @@ export async function trySessionKeyPayForDelegation(params: {
     return null
   }
 }
+
+/**
+ * 撤销用户当前 active 的 x402-pay Session Key，并在引擎支持时把 sessionAddress 剩余
+ * 原生余额退回 owner 主地址。引擎撤销接口：DELETE /api/v1/sessions/:id。
+ *
+ * 终结能力受 infraX 交付状态约束：config.sessionKeyBalanceReturn=false 时只做撤销、不
+ * 断言退回（余额仍停留在 sessionAddress 托管锁定中），返回 refund=null；为 true 时透传
+ * 引擎返回的 refundAmount/refundTxHash。
+ *
+ * 返回 null 表示无可撤销会话或引擎不可达（调用方以 4xx 兜底）；否则返回撤销结果。
+ */
+export async function revokeUserX402PaySession(
+  userAddress: string,
+): Promise<{ revoked: boolean; refundAmount?: string; refundTxHash?: string } | null> {
+  if (!isUserSessionPayerEnabled()) return null
+  const session = await resolveUserX402PaySession(userAddress)
+  if (!session) return null
+  try {
+    const result = await engineRequest<{
+      revoked?: boolean | string
+      status?: string
+      refundAmount?: string
+      refundTxHash?: string
+    }>('DELETE', `/api/v1/sessions/${encodeURIComponent(session.id)}`, undefined, 30_000)
+    const revoked = Boolean(result?.revoked ?? result?.status === 'revoked')
+    if (!revoked) throw new Error('session-key revoke did not report revoked')
+    log.info(
+      `[user-session-payer] revoked session ${session.id} for user ${userAddress.slice(0, 10)} ` +
+      `(refund=${result?.refundAmount ?? 'n/a'}, tx=${result?.refundTxHash ?? 'n/a'})`,
+    )
+    return {
+      revoked,
+      ...(result?.refundAmount ? { refundAmount: result.refundAmount } : {}),
+      ...(result?.refundTxHash ? { refundTxHash: result.refundTxHash } : {}),
+    }
+  } catch (err: any) {
+    log.warn(`[user-session-payer] revoke failed: ${err.message}`)
+    return null
+  }
+}

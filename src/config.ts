@@ -118,6 +118,10 @@ export const config = {
   sessionKeyPublicUrl: process.env.SESSION_KEY_PUBLIC_URL || '',
   /** oxachain 链 ID（EIP-712 签名域 chainId）。 */
   sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 19505),
+  /** infraX 已交付「撤销时余额退回主钱包」（SESSION_KEY_BALANCE_RETURN=true）时为 true；
+   *  对应需求见 docs/session-key-balance-return-requirement-infrax.md。false 时前端
+   *  禁用「撤销并提取」，避免用户误撤销后 sessionAddress 余额被锁。 */
+  sessionKeyBalanceReturn: process.env.SESSION_KEY_BALANCE_RETURN === 'true',
 
   // ── Stablecoin accept/verify (P3, x402 rail) ─────────────────────────────
   // When configured, the x402 v2 challenge also advertises an `exact` accept
