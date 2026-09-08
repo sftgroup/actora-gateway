@@ -129,6 +129,21 @@ async function gatewayDelete(path: string, auth: Record<string, string>): Promis
   return res.json()
 }
 
+/** PATCH a gateway endpoint; returns parsed JSON or {error}. */
+async function gatewayPatch(path: string, auth: Record<string, string>, body: Record<string, unknown>): Promise<unknown> {
+  const res = await fetch(`${gatewayApiBase}${path}`, {
+    method: 'PATCH',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let detail = ''
+    try { detail = await res.text() } catch {}
+    return { error: `HTTP ${res.status}`, detail: detail.slice(0, 2000) }
+  }
+  return res.json()
+}
+
 /** Run a single-turn conversation (POST /agent/runs) and collect the SSE stream. */
 async function collectChat(auth: Record<string, string>, body: Record<string, unknown>): Promise<unknown> {
   const res = await fetch(`${gatewayApiBase}/agent/runs`, {
@@ -353,6 +368,77 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         const agentId = Number(args.agentId)
         const active = await hasSubscriptionAccess(subscriber, agentId, 'oxachain')
         return { active, subscriber, agentId }
+      }
+      case 'actora_central_agent_create': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const body: Record<string, unknown> = { name: String(args.name ?? '') }
+        if (!body.name) return { error: 'name is required' }
+        for (const k of ['description', 'tags', 'capabilities', 'skills', 'category'] as const) {
+          if (args[k] !== undefined) body[k] = args[k]
+        }
+        return gatewayPost('/agents/central', auth.headers, body)
+      }
+      case 'actora_central_agent_update': {
+        const agentId = Number(args.agentId)
+        if (!Number.isInteger(agentId)) return { error: 'agentId is required' }
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const body: Record<string, unknown> = {}
+        for (const k of ['name', 'description', 'tags', 'capabilities', 'skills', 'category', 'isActive'] as const) {
+          if (args[k] !== undefined) body[k] = args[k]
+        }
+        return gatewayPatch(`/agents/central/${agentId}`, auth.headers, body)
+      }
+      case 'actora_central_subscription_subscribe': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const agentId = Number(args.agentId)
+        const subscriber = String(args.subscriber ?? '')
+        if (!Number.isInteger(agentId)) return { error: 'agentId is required' }
+        if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
+          return { error: 'subscriber must be a valid 0x wallet address' }
+        }
+        const period = String(args.period ?? 'month')
+        const txHash = args.txHash ? String(args.txHash) : ''
+        const priceWeiArg = args.priceWei !== undefined ? String(args.priceWei) : undefined
+
+        // 首次调用（无 txHash）：返回付款指令，等待钱包完成 x402 转账后携 txHash 重试。
+        if (!txHash) {
+          const priceWei = priceWeiArg
+            ?? (await getPool().query(
+              `SELECT price_wei FROM central_plans WHERE agent_id = $1 AND active = true ORDER BY id ASC LIMIT 1`,
+              [agentId]
+            )).rows[0]?.price_wei as string | undefined
+          if (!priceWei) {
+            return { error: 'No active plan found for this centralized agent — create/activate one first' }
+          }
+          return {
+            paymentRequired: true,
+            amountWei: priceWei,
+            period,
+            network: config.x402Chain || 'oxachain',
+            payTo: config.x402PayTo || null,
+            instructions: 'Send the on-chain native transfer to payTo on the network above, then call this tool again with the resulting txHash to verify and activate the subscription.',
+          }
+        }
+
+        const body: Record<string, unknown> = {
+          method: 'x402',
+          purpose: 'agent-subscription',
+          subscriber,
+          agentId,
+          period,
+          txHash,
+        }
+        if (priceWeiArg) body.valueWei = priceWeiArg
+        const result = await gatewayPost('/payments', auth.headers, body)
+        if (result && typeof result === 'object' && 'error' in result) return result
+        return {
+          ...(result as Record<string, unknown>),
+          subscriptionId: (result as Record<string, unknown>).subscriptionId ?? null,
+          status: 'subscribed',
+        }
       }
 
       // ── A2A ───────────────────────────────────────

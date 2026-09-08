@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — MCP Tool Definitions (split from mcp.ts, R7)
 // ---------------------------------------------------------------------------
-// Declarative list of all 38 Actora MCP tools with input schemas. Consumed by
+// Declarative list of all 41 Actora MCP tools with input schemas. Consumed by
 // the MCP router (tools/list) and by the tool executor (name validation).
 // ---------------------------------------------------------------------------
 
@@ -164,6 +164,58 @@ const MCP_TOOLS: MCPTool[] = [
         agentId: { type: 'integer', description: 'Centralized agent ID (negative)' },
       },
       required: ['subscriber', 'agentId'],
+    },
+  },
+  {
+    name: 'actora_central_agent_create',
+    description: 'Create a centralized agent (source="central", off-chain, negative ID — NOT an on-chain NFT). Requires access_token (registered-user JWT). A default 1 OXA/month plan is created automatically; adjust it later with actora_central_agent_update. WRITE operation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Agent name (required)' },
+        description: { type: 'string', description: 'Agent description' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags' },
+        capabilities: { type: 'array', items: { type: 'string' }, description: 'Capabilities, e.g. ["chat","trading"]' },
+        skills: { type: 'array', items: { type: 'string' }, description: 'Skill names' },
+        category: { type: 'string', description: 'Category, e.g. "finance"' },
+        access_token: { type: 'string', description: 'Gateway JWT — registered-user auth (required)' },
+      },
+      required: ['name', 'access_token'],
+    },
+  },
+  {
+    name: 'actora_central_agent_update',
+    description: 'Update a centralized agent you own (PATCH semantics — only provided fields change). Requires access_token (registered-user JWT). WRITE operation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'integer', description: 'Centralized agent ID (negative)' },
+        name: { type: 'string', description: 'Agent name' },
+        description: { type: 'string', description: 'Agent description' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Tags' },
+        capabilities: { type: 'array', items: { type: 'string' }, description: 'Capabilities' },
+        skills: { type: 'array', items: { type: 'string' }, description: 'Skill names' },
+        category: { type: 'string', description: 'Category' },
+        isActive: { type: 'boolean', description: 'List (true) or delist (false) the agent' },
+        access_token: { type: 'string', description: 'Gateway JWT — registered-user auth (required)' },
+      },
+      required: ['agentId', 'access_token'],
+    },
+  },
+  {
+    name: 'actora_central_subscription_subscribe',
+    description: 'Subscribe to a centralized agent via the x402 rail. Requires access_token (registered-user JWT). First call (without txHash) returns the payment instruction (amountWei / payTo / network); after the wallet completes the on-chain x402 transfer, call again with the resulting txHash to verify and activate the subscription.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'integer', description: 'Centralized agent ID (negative)' },
+        subscriber: { type: 'string', description: 'Buyer wallet address (0x...)' },
+        period: { type: 'string', description: '"day" | "week" | "month" | "year" (default "month")' },
+        priceWei: { type: 'string', description: 'Plan price in wei (overrides the default active plan price)' },
+        txHash: { type: 'string', description: 'x402 on-chain payment tx hash — include to verify and activate' },
+        access_token: { type: 'string', description: 'Gateway JWT — registered-user auth (required)' },
+      },
+      required: ['agentId', 'subscriber', 'access_token'],
     },
   },
 
