@@ -63,9 +63,18 @@ export class ChainDataReader {
     const info = CHAINS[chain]
     if (!info) {
       log.warn(`resolve() rejected unknown chain "${chain}"`)
-      throw new Error(`Unknown chain: "${chain}". Must be "sepolia", "oxachain" or "bsc".`)
+      throw new Error(`Unknown chain: "${chain}". Must be "sepolia", "oxachain", "bsc", "ethereum" or "base".`)
     }
     return info
+  }
+
+  /**
+   * 链合约是否已部署（IdentityRegistry/SubscriptionManager 地址非 ZERO_ADDRESS）。
+   * ethereum/base 为预留链，未部署前返回 false，调用方应返回 pending/空结果。
+   */
+  isChainConfigured(chain: ChainKey): boolean {
+    const info = CHAINS[chain]
+    return !!info && info.identityRegistry !== ZERO_ADDRESS && info.subscriptionManager !== ZERO_ADDRESS
   }
 
   /** Cached viem public client for a chain. */

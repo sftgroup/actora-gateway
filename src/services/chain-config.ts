@@ -8,10 +8,10 @@
 
 import { config } from '../config'
 
-export type ChainKey = 'sepolia' | 'oxachain' | 'bsc'
+export type ChainKey = 'sepolia' | 'oxachain' | 'bsc' | 'ethereum' | 'base'
 
-/** 市场索引链（sepolia 测试网不进入市场索引，避免污染公开 Agent 列表）。 */
-export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc']
+/** 市场索引链（sepolia 测试网不进市场索引；ethereum/base 为预留，合约未部署时自动跳过）。 */
+export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc', 'ethereum', 'base']
 
 export interface ChainInfo {
   rpcUrl: string
@@ -64,5 +64,30 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     multiEndpoint: config.multiEndpointBsc,
     plansSyncFromBlock: config.plansSyncFromBlockBsc,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBsc,
+  },
+  // ── 预留：Ethereum / Base（合约未部署，地址为 ZERO_ADDRESS → watcher 自动跳过）──
+  ethereum: {
+    rpcUrl: config.rpcUrlEthereum,
+    chainId: config.chainIdEthereum,
+    identityRegistry: config.identityRegistryEthereum,
+    subscriptionManager: config.subscriptionManagerEthereum,
+    a2aProtocol: config.a2aProtocolEthereum,
+    reputationRegistry: config.reputationRegistryEthereum,
+    configurationRegistry: config.configurationRegistryEthereum,
+    multiEndpoint: config.multiEndpointEthereum,
+    plansSyncFromBlock: config.plansSyncFromBlockEthereum,
+    subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockEthereum,
+  },
+  base: {
+    rpcUrl: config.rpcUrlBase,
+    chainId: config.chainIdBase,
+    identityRegistry: config.identityRegistryBase,
+    subscriptionManager: config.subscriptionManagerBase,
+    a2aProtocol: config.a2aProtocolBase,
+    reputationRegistry: config.reputationRegistryBase,
+    configurationRegistry: config.configurationRegistryBase,
+    multiEndpoint: config.multiEndpointBase,
+    plansSyncFromBlock: config.plansSyncFromBlockBase,
+    subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBase,
   },
 }

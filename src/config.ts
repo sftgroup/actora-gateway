@@ -5,6 +5,9 @@
 import dotenv from 'dotenv'
 dotenv.config()
 
+/** 未部署链（ETH/Base 预留）的占位合约地址。 */
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+
 export const config = {
   port: parseInt(process.env.PORT || '3090', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -89,6 +92,30 @@ export const config = {
   reputationRegistryBsc: process.env.REPUTATION_REGISTRY_BSC || '0xBaDB0F3956252DE6e31aE749245E8bA6Fda288ee',
   configurationRegistryBsc: process.env.CONFIGURATION_REGISTRY_BSC || '0xd9B984cF591dc1C3663991e7D75c44C2bDE1a9BB',
   multiEndpointBsc: process.env.MULTI_ENDPOINT_BSC || '0x80Bc36634693d7935109f5cdbc95E64a9c1bdA6a',
+
+  // ── Ethereum Mainnet / Base — 预留（合约未部署，地址默认 ZERO_ADDRESS）──
+  // chainConfigured() 会跳过未配置链（地址为 ZERO_ADDRESS 时不启动 watcher）。
+  // 部署合约后填入真实地址 + 同步起始块，重启网关即开通。
+  rpcUrlEthereum: process.env.RPC_URL_ETHEREUM || 'https://ethereum-rpc.publicnode.com',
+  chainIdEthereum: parseInt(process.env.CHAIN_ID_ETHEREUM || '1', 10),
+  plansSyncFromBlockEthereum: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
+  subscriptionsSyncFromBlockEthereum: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
+  identityRegistryEthereum: process.env.IDENTITY_REGISTRY_ETHEREUM || ZERO_ADDRESS,
+  subscriptionManagerEthereum: process.env.SUBSCRIPTION_MANAGER_ETHEREUM || ZERO_ADDRESS,
+  a2aProtocolEthereum: process.env.A2A_PROTOCOL_ETHEREUM || ZERO_ADDRESS,
+  reputationRegistryEthereum: process.env.REPUTATION_REGISTRY_ETHEREUM || ZERO_ADDRESS,
+  configurationRegistryEthereum: process.env.CONFIGURATION_REGISTRY_ETHEREUM || ZERO_ADDRESS,
+  multiEndpointEthereum: process.env.MULTI_ENDPOINT_ETHEREUM || ZERO_ADDRESS,
+  rpcUrlBase: process.env.RPC_URL_BASE || 'https://base-rpc.publicnode.com',
+  chainIdBase: parseInt(process.env.CHAIN_ID_BASE || '8453', 10),
+  plansSyncFromBlockBase: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_BASE || '0', 10),
+  subscriptionsSyncFromBlockBase: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_BASE || '0', 10),
+  identityRegistryBase: process.env.IDENTITY_REGISTRY_BASE || ZERO_ADDRESS,
+  subscriptionManagerBase: process.env.SUBSCRIPTION_MANAGER_BASE || ZERO_ADDRESS,
+  a2aProtocolBase: process.env.A2A_PROTOCOL_BASE || ZERO_ADDRESS,
+  reputationRegistryBase: process.env.REPUTATION_REGISTRY_BASE || ZERO_ADDRESS,
+  configurationRegistryBase: process.env.CONFIGURATION_REGISTRY_BASE || ZERO_ADDRESS,
+  multiEndpointBase: process.env.MULTI_ENDPOINT_BASE || ZERO_ADDRESS,
 
   // ── Fiat subscriptions (A1) ──────────────────────────────────────────────
   // Empty keys = feature disabled (endpoints respond 503 with a clear hint).

@@ -24,8 +24,8 @@ function parseIntOptional(value: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-/** 市场链（agents 表 chain 列的有效值：链上 oxachain/bsc + 中心化 central）。 */
-const CHAIN_VALUES = new Set(['oxachain', 'bsc', 'central'])
+/** DB chain 白名单（ethereum/base 为预留链，DB 暂无数据时返回空列表）。 */
+const CHAIN_VALUES = new Set(['oxachain', 'bsc', 'central', 'ethereum', 'base'])
 
 /** 解析 chain 查询参数；非法/缺省返回 fallback。 */
 function resolveChainParam(raw: unknown, fallback: string): string {

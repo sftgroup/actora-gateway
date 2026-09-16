@@ -15,9 +15,14 @@ const router = Router()
 
 function resolveChain(req: Request): ChainKey {
   const c = String(req.query.chain ?? 'oxachain').toLowerCase()
-  // 多链：sepolia（测试）/ oxachain（默认）/ bsc（BSC 主网市场，2026-09-17 开通）
-  if (c === 'sepolia' || c === 'bsc') return c
+  // 多链：sepolia（测试）/ oxachain（默认）/ bsc（BSC 主网市场）/ ethereum、base（预留，合约未部署）
+  if (c === 'sepolia' || c === 'bsc' || c === 'ethereum' || c === 'base') return c
   return 'oxachain'
+}
+
+/** 未部署链（预留）→ 503，避免对 0x0 合约发起查询。 */
+function assertChainConfigured(chain: ChainKey): boolean {
+  return chainDataReader.isChainConfigured(chain)
 }
 
 function serializePlan(plan: { planId: number; agentId: number; creator: string; price: bigint; period: string; active: boolean; payToken: string; trialDays: number }) {
@@ -29,6 +34,11 @@ router.get('/health', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
     const chain = resolveChain(req)
+    if (!assertChainConfigured(chain)) {
+      log.info(`GET /chain/health (chain=${chain}) → pending (contracts not deployed)`)
+      res.json({ status: 'pending', chain, blockNumber: null, totalAgents: 0, time: new Date().toISOString() })
+      return
+    }
     const [blockNumber, totalAgents] = await Promise.all([
       chainDataReader.getBlockNumber(chain),
       chainDataReader.totalAgents(chain),
@@ -46,6 +56,10 @@ router.get('/total', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
     const chain = resolveChain(req)
+    if (!assertChainConfigured(chain)) {
+      res.status(503).json({ error: `chain "${chain}" not deployed yet` })
+      return
+    }
     const totalAgents = await chainDataReader.totalAgents(chain)
     log.info(`GET /chain/total (chain=${chain}) → ${totalAgents} in ${Date.now() - t0}ms`)
     res.json({ chain, totalAgents })
@@ -60,6 +74,10 @@ router.get('/agents', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
     const chain = resolveChain(req)
+    if (!assertChainConfigured(chain)) {
+      res.status(503).json({ error: `chain "${chain}" not deployed yet` })
+      return
+    }
     const fromId = req.query.fromId ? Number(req.query.fromId) : undefined
     const toId = req.query.toId ? Number(req.query.toId) : undefined
     const activeOnly = req.query.activeOnly === 'true' || req.query.activeOnly === '1'
@@ -79,6 +97,10 @@ router.get('/agents/:agentId', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
     const chain = resolveChain(req)
+    if (!assertChainConfigured(chain)) {
+      res.status(503).json({ error: `chain "${chain}" not deployed yet` })
+      return
+    }
     const agentId = Number(req.params.agentId)
     if (!Number.isInteger(agentId) || agentId <= 0) {
       res.status(400).json({ error: 'Invalid agent id' })
@@ -101,6 +123,10 @@ router.get('/plans/:planId', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
     const chain = resolveChain(req)
+    if (!assertChainConfigured(chain)) {
+      res.status(503).json({ error: `chain "${chain}" not deployed yet` })
+      return
+    }
     const planId = Number(req.params.planId)
     if (!Number.isInteger(planId) || planId <= 0) {
       res.status(400).json({ error: 'Invalid plan id' })
@@ -120,6 +146,10 @@ router.get('/check-subscription', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
     const chain = resolveChain(req)
+    if (!assertChainConfigured(chain)) {
+      res.status(503).json({ error: `chain "${chain}" not deployed yet` })
+      return
+    }
     const subscriber = String(req.query.subscriber ?? '')
     const agentId = Number(req.query.agentId)
     if (!subscriber || !agentId) {
