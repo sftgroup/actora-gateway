@@ -96,7 +96,9 @@ async function pollAndProcess(): Promise<void> {
   try {
     const a2a = getA2AReadonly()
     const pool = getPool()
-    const { rows: agents } = await pool.query(`SELECT id, name, owner, description FROM agents ORDER BY id`)
+    // 仅处理 oxachain 链上 agent（A2A 委派经 oxachain A2AProtocol 合约上链，
+    // BSC agent 的 ID 与 oxachain 冲突，混入会串链）。
+    const { rows: agents } = await pool.query(`SELECT id, name, owner, description FROM agents WHERE chain = 'oxachain' ORDER BY id`)
     if (agents.length === 0) { isRunning = false; return }
 
     let processedCount = 0

@@ -24,6 +24,15 @@ function parseIntOptional(value: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
+/** 市场链（agents 表 chain 列的有效值：链上 oxachain/bsc + 中心化 central）。 */
+const CHAIN_VALUES = new Set(['oxachain', 'bsc', 'central'])
+
+/** 解析 chain 查询参数；非法/缺省返回 fallback。 */
+function resolveChainParam(raw: unknown, fallback: string): string {
+  const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return CHAIN_VALUES.has(v) ? v : fallback
+}
+
 // ── List agents (filter + pagination) ───────────────────────────────────────
 
 router.get('/', async (req: Request, res: Response) => {
@@ -36,6 +45,8 @@ router.get('/', async (req: Request, res: Response) => {
       : []
     const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : ''
     const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : ''
+    // chain 过滤（'' = 全部链）：oxachain / bsc / central（多链市场，BSC 开通后）
+    const chain = resolveChainParam(req.query.chain, '')
     const fromId = parseIntOptional(req.query.fromId)
     const toId = parseIntOptional(req.query.toId)
     const page = Math.max(1, parseIntOptional(req.query.page) ?? 1)
@@ -47,6 +58,10 @@ router.get('/', async (req: Request, res: Response) => {
     if (activeOnly) {
       params.push(true)
       where.push(`is_active = $${params.length}`)
+    }
+    if (chain) {
+      params.push(chain)
+      where.push(`chain = $${params.length}`)
     }
     if (category) {
       params.push(category)
@@ -72,7 +87,7 @@ router.get('/', async (req: Request, res: Response) => {
 
     const [{ rows }] = await Promise.all([
       pool.query(
-        `SELECT id, owner, name, description, tags, capabilities, skills, category, is_active,
+        `SELECT chain, id, owner, name, description, tags, capabilities, skills, category, is_active,
                 source, agent_created_at, synced_at, created_at
          FROM agents
          ${whereSql}
@@ -94,22 +109,27 @@ router.get('/', async (req: Request, res: Response) => {
 
 // ── Count agents ────────────────────────────────────────────────────────────
 
-router.get('/count', async (_req: Request, res: Response) => {
+router.get('/count', async (req: Request, res: Response) => {
   try {
     const pool = getPool()
+    const chain = resolveChainParam(req.query.chain, '')
+    const chainWhere = chain ? 'WHERE chain = $1' : ''
+    const chainParams = chain ? [chain] : []
     const { rows } = await pool.query(
       `SELECT
          COUNT(*) AS total,
          COUNT(*) FILTER (WHERE is_active) AS active
-       FROM agents`
+       FROM agents ${chainWhere}`,
+      chainParams
     )
     // Category counts are derived from the dedicated `category` column
     // (application category written at publish / indexed from chain).
     const { rows: catRows } = await pool.query(
       `SELECT category, COUNT(*) AS cnt
-       FROM agents
+       FROM agents ${chainWhere}
        GROUP BY category
-       ORDER BY cnt DESC`
+       ORDER BY cnt DESC`,
+      chainParams
     )
     const byCategory: Record<string, number> = {}
     for (const r of catRows) {
@@ -141,18 +161,21 @@ router.get('/:id/stats', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
+    // 多链：默认 oxachain；BSC agent 的统计按 (chain, agent_id) 聚合。
+    const chain = resolveChainParam(req.query.chain, 'oxachain')
     const { rows } = await pool.query(
       `SELECT
          COUNT(*) AS total,
          COUNT(*) FILTER (WHERE status = 1) AS active,
          COALESCE(SUM(amount_wei::numeric) FILTER (WHERE status != 0), 0) AS revenue,
          COALESCE(SUM(amount_wei::numeric) FILTER (WHERE status = 1 AND period = 'month'), 0) AS mrr
-       FROM chain_subscriptions WHERE agent_id = $1`,
-      [id]
+       FROM chain_subscriptions WHERE agent_id = $1 AND chain = $2`,
+      [id, chain]
     )
     const r = rows[0] ?? {}
     res.json({
       agentId: id,
+      chain,
       totalSubscriptions: Number(r.total ?? 0),
       activeSubscriptions: Number(r.active ?? 0),
       // Decimal strings so the frontend can parse them with BigInt losslessly.
@@ -174,19 +197,29 @@ router.get('/:id', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
+    // 多链：显式 chain 参数（oxachain/bsc/central）精确命中；缺省时向后兼容
+    // 旧行为——正 ID 命中 oxachain、负 ID（中心化）命中 central，避免 BSC 与
+    // oxachain ID 空间冲突造成的歧义（BSC agent 必须传 ?chain=bsc）。
+    const chain = resolveChainParam(req.query.chain, '')
+    const chainClause = chain
+      ? 'chain = $2'
+      : `chain IN ('oxachain', 'central')`
     const { rows } = await pool.query(
-      `SELECT id, owner, name, description, tags, capabilities, skills, is_active,
+      `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
               source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
-       FROM agents WHERE id = $1`,
-      [id]
+       FROM agents WHERE id = $1 AND ${chainClause}
+       ORDER BY chain = 'oxachain' DESC
+       LIMIT 1`,
+      chain ? [id, chain] : [id]
     )
 
     if (rows.length === 0) {
       return res.status(404).json({ error: 'Agent not found' })
     }
+    const agentChain: string = rows[0].chain
 
     // 中心化 Agent：订阅计划来自 central_plans（同一响应结构，前端订阅流程无感）；
-    // 链上 Agent：计划来自事件索引的 subscription_plans 表。
+    // 链上 Agent：计划来自事件索引的 subscription_plans 表（按链隔离）。
     let subscriptionPlans: Array<Record<string, unknown>> = []
     if (rows[0].source === 'central') {
       const { rows: centralRows } = await pool.query(
@@ -208,9 +241,9 @@ router.get('/:id', async (req: Request, res: Response) => {
       // On-chain subscription plans maintained by the event-driven plans indexer.
       const { rows: planRows } = await pool.query(
         `SELECT plan_id, agent_id, creator, price, period, pay_token, trial_days, active
-         FROM subscription_plans WHERE agent_id = $1 AND active = true
+         FROM subscription_plans WHERE agent_id = $1 AND chain = $2 AND active = true
          ORDER BY plan_id ASC`,
-        [id]
+        [id, agentChain]
       )
       subscriptionPlans = planRows.map((p) => ({
         planId: Number(p.plan_id),

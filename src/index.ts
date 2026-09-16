@@ -294,10 +294,10 @@ app.listen(config.port, () => {
   })
 
   // Start agent sync event watcher (incremental on-chain updates)
-  import('./services/agent-indexer').then(({ startAgentSyncWatcher, startPlanSyncWatcher, startSubscriptionSyncWatcher, syncPlanHistory, syncSubscriptionHistory, syncAgents }) => {
-    startAgentSyncWatcher()
-    startPlanSyncWatcher()
-    startSubscriptionSyncWatcher()
+  import('./services/agent-indexer').then(({ startAgentSyncWatchers, startPlanSyncWatchers, startSubscriptionSyncWatchers, syncPlanHistory, syncSubscriptionHistory, syncAgents }) => {
+    startAgentSyncWatchers()
+    startPlanSyncWatchers()
+    startSubscriptionSyncWatchers()
 
     // Backfill plans table from PlanCreated history (non-blocking)
     syncPlanHistory().catch(err =>

@@ -10,7 +10,7 @@ import { decodeHeader } from '@0xinfrax/payments'
 import type { X402PaymentRequired } from '@0xinfrax/payments'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
-import type { ChainKey } from '../services/chain-data-reader'
+import type { ChainKey } from '@0xinfrax/payments'
 
 const router = Router()
 

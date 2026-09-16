@@ -63,7 +63,7 @@ export class ChainDataReader {
     const info = CHAINS[chain]
     if (!info) {
       log.warn(`resolve() rejected unknown chain "${chain}"`)
-      throw new Error(`Unknown chain: "${chain}". Must be "sepolia" or "oxachain".`)
+      throw new Error(`Unknown chain: "${chain}". Must be "sepolia", "oxachain" or "bsc".`)
     }
     return info
   }

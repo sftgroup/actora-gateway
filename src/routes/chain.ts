@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 // Public read-only endpoints backed by the SDK-based ChainDataReader service.
 // These query the chain directly (no DB cache) — complementary to the indexed
-// /api/v1/agents endpoints. All support ?chain=sepolia|oxachain (default: oxachain).
+// /api/v1/agents endpoints. All support ?chain=sepolia|oxachain|bsc (default: oxachain).
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -15,7 +15,9 @@ const router = Router()
 
 function resolveChain(req: Request): ChainKey {
   const c = String(req.query.chain ?? 'oxachain').toLowerCase()
-  return c === 'sepolia' ? 'sepolia' : 'oxachain'
+  // 多链：sepolia（测试）/ oxachain（默认）/ bsc（BSC 主网市场，2026-09-17 开通）
+  if (c === 'sepolia' || c === 'bsc') return c
+  return 'oxachain'
 }
 
 function serializePlan(plan: { planId: number; agentId: number; creator: string; price: bigint; period: string; active: boolean; payToken: string; trialDays: number }) {

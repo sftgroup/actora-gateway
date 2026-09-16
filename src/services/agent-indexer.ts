@@ -11,6 +11,20 @@ import { parseTokenURIJSON } from '@actora/sdk'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'
+import { CHAINS, MARKET_CHAINS, type ChainKey } from './chain-config'
+
+/** 默认链（向后兼容：未显式指定时同步 oxachain）。 */
+const DEFAULT_CHAIN: ChainKey = 'oxachain'
+
+/** 链是否已开通（IdentityRegistry + SubscriptionManager 均已配置真实地址）。 */
+function chainConfigured(chain: ChainKey): boolean {
+  return CHAINS[chain].identityRegistry !== ZERO_ADDRESS && CHAINS[chain].subscriptionManager !== ZERO_ADDRESS
+}
+
+/** 按链选择 RPC provider。 */
+function chainProvider(chain: ChainKey): ethers.JsonRpcProvider {
+  return new ethers.JsonRpcProvider(CHAINS[chain].rpcUrl)
+}
 
 const IDENTITY_ABI = [
   'function tokenURI(uint256 tokenId) view returns (string)',
@@ -73,7 +87,7 @@ export function extractMetadata(parsed: Record<string, unknown> | null, agentId:
 // ── Upsert ──────────────────────────────────────────────────────────────────
 
 /** Fetch one agent from chain and upsert it into the agents table. */
-async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract): Promise<boolean> {
+async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
 
   const [owner, tokenURI, attrsRaw] = await Promise.all([
@@ -122,9 +136,9 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract): 
     extractMetadata(mergedParsed, agentId)
 
   await pool.query(
-    `INSERT INTO agents (id, owner, name, description, tags, capabilities, skills, category, is_active, agent_created_at, token_uri, metadata_json, synced_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW(),NOW())
-     ON CONFLICT (id) DO UPDATE SET
+    `INSERT INTO agents (chain, id, owner, name, description, tags, capabilities, skills, category, is_active, agent_created_at, token_uri, metadata_json, synced_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),NOW())
+     ON CONFLICT (chain, id) DO UPDATE SET
        owner = EXCLUDED.owner,
        name = EXCLUDED.name,
        description = EXCLUDED.description,
@@ -139,7 +153,7 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract): 
        synced_at = NOW(),
        updated_at = NOW()`,
     [
-      agentId, owner, name, description, tags, capabilities, skills,
+      chain, agentId, owner, name, description, tags, capabilities, skills,
       category, isActive, agentCreatedAt, tokenURI, JSON.stringify(parsed || {}),
     ]
   )
@@ -150,11 +164,12 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract): 
 
 let fullSyncRunning = false
 
-export async function syncAgents(): Promise<{ synced: number; total: number }> {
+/** 对单链执行全量 agent 同步。 */
+export async function syncAgentsForChain(chain: ChainKey = DEFAULT_CHAIN): Promise<{ synced: number; total: number }> {
   if (fullSyncRunning) return { synced: 0, total: 0 }  // re-entrancy guard (timer + manual trigger)
 
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.identityRegistryOxaChain, IDENTITY_ABI, provider)
+  const provider = chainProvider(chain)
+  const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, provider)
 
   const total = Number(await contract.totalAgents().catch(() => 0))
   if (total <= 0) return { synced: 0, total: 0 }
@@ -171,7 +186,7 @@ export async function syncAgents(): Promise<{ synced: number; total: number }> {
       }
 
       const results = await Promise.allSettled(
-        batchIds.map((id) => fetchAndUpsertAgent(id, contract))
+        batchIds.map((id) => fetchAndUpsertAgent(id, contract, chain))
       )
       synced += results.filter(r => r.status === 'fulfilled' && r.value).length
     }
@@ -182,49 +197,70 @@ export async function syncAgents(): Promise<{ synced: number; total: number }> {
   return { synced, total }
 }
 
+/** 全量同步所有市场链（oxachain + bsc）。 */
+export async function syncAgents(): Promise<{ synced: number; total: number }> {
+  let synced = 0
+  let total = 0
+  for (const chain of MARKET_CHAINS) {
+    const r = await syncAgentsForChain(chain).catch(() => ({ synced: 0, total: 0 }))
+    synced += r.synced
+    total += r.total
+  }
+  return { synced, total }
+}
+
 // ── Incremental sync (event-driven) ─────────────────────────────────────────
 
 /** Sync a single agent (mint/transfer event). Returns true when upserted. */
-export async function syncAgentId(agentId: number): Promise<boolean> {
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.identityRegistryOxaChain, IDENTITY_ABI, provider)
-  return fetchAndUpsertAgent(agentId, contract)
+export async function syncAgentId(agentId: number, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
+  const provider = chainProvider(chain)
+  const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, provider)
+  return fetchAndUpsertAgent(agentId, contract, chain)
 }
 
 /** Remove a destroyed agent (Transfer → 0x0 burn event). */
-export async function removeAgent(agentId: number): Promise<void> {
+export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHAIN): Promise<void> {
   const pool = getPool()
-  await pool.query('DELETE FROM agents WHERE id = $1', [agentId])
+  await pool.query('DELETE FROM agents WHERE chain = $1 AND id = $2', [chain, agentId])
 }
 
 // ── Event-driven incremental sync watcher ──────────────────────────────────
 
 /**
- * Watch IdentityRegistry Transfer events and keep the agents table fresh:
+ * Watch IdentityRegistry Transfer events on all market chains and keep the
+ * agents table fresh:
  * - mint / ownership transfer (to != 0x0) → upsert the agent (re-reads chain state)
  * - burn (to == 0x0) → remove the agent row
  * Covers AgentRegistered indirectly (mint emits Transfer from 0x0).
  */
-export function startAgentSyncWatcher(): void {
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.identityRegistryOxaChain, IDENTITY_ABI, provider)
-
-  contract.on('Transfer', (from: string, to: string, tokenId: bigint | number) => {
-    const agentId = Number(tokenId)
-    if (to.toLowerCase() === ZERO_ADDRESS) {
-      removeAgent(agentId).catch(err =>
-        console.error(`[agent-indexer] remove failed for #${agentId}:`, err.message)
-      )
-    } else {
-      syncAgentId(agentId).then(ok => {
-        if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId}`)
-      }).catch(err =>
-        console.error(`[agent-indexer] incremental sync failed for #${agentId}:`, err.message)
-      )
+const agentWatchers: ethers.Contract[] = []
+export function startAgentSyncWatchers(): void {
+  for (const chain of MARKET_CHAINS) {
+    if (!chainConfigured(chain)) {
+      console.warn(`[agent-indexer] ${chain} not configured yet — agent watcher skipped`)
+      continue
     }
-  })
 
-  console.log('[agent-indexer] Event-driven sync watcher started')
+    const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, chainProvider(chain))
+    agentWatchers.push(contract) // keep provider/contract alive (event listeners)
+
+    contract.on('Transfer', (from: string, to: string, tokenId: bigint | number) => {
+      const agentId = Number(tokenId)
+      if (to.toLowerCase() === ZERO_ADDRESS) {
+        removeAgent(agentId, chain).catch(err =>
+          console.error(`[agent-indexer] remove failed for #${agentId} on ${chain}:`, err.message)
+        )
+      } else {
+        syncAgentId(agentId, chain).then(ok => {
+          if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId} on ${chain}`)
+        }).catch(err =>
+          console.error(`[agent-indexer] incremental sync failed for #${agentId} on ${chain}:`, err.message)
+        )
+      }
+    })
+
+    console.log(`[agent-indexer] Event-driven sync watcher started for ${chain}`)
+  }
 }
 
 // ── Plans sync (SubscriptionManager) ────────────────────────────────────────
@@ -232,7 +268,7 @@ export function startAgentSyncWatcher(): void {
 // plans table from PlanCreated events (same event-driven pattern as agents).
 
 /** Fetch one plan from chain and upsert it into the plans table. */
-async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract): Promise<boolean> {
+async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
 
   const raw = await contract.getPlan(planId).catch(() => null)
@@ -247,9 +283,9 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract): Pr
   const period = PERIOD_NORMALIZE[rawPeriod] ?? rawPeriod
 
   await pool.query(
-    `INSERT INTO subscription_plans (plan_id, agent_id, creator, price, period, pay_token, trial_days, active, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
-     ON CONFLICT (plan_id) DO UPDATE SET
+    `INSERT INTO subscription_plans (chain, plan_id, agent_id, creator, price, period, pay_token, trial_days, active, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+     ON CONFLICT (chain, plan_id) DO UPDATE SET
        agent_id = EXCLUDED.agent_id,
        creator = EXCLUDED.creator,
        price = EXCLUDED.price,
@@ -258,43 +294,55 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract): Pr
        trial_days = EXCLUDED.trial_days,
        active = EXCLUDED.active,
        updated_at = NOW()`,
-    [planId, Number(agentId), creator, price.toString(), period, payToken, Number(trialDays), active]
+    [chain, planId, Number(agentId), creator, price.toString(), period, payToken, Number(trialDays), active]
   )
   return true
 }
 
 /** Backfill the subscription_plans table from PlanCreated history (runs once on boot). */
 export async function syncPlanHistory(): Promise<number> {
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.subscriptionManagerOxaChain, SUBSCRIPTION_ABI, provider)
+  let total = 0
+  for (const chain of MARKET_CHAINS) {
+    if (!chainConfigured(chain)) continue
 
-  const fromBlock = config.plansSyncFromBlock
-  const filter = contract.filters.PlanCreated()
-  const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
-  if (logs.length === 0) return 0
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_ABI, chainProvider(chain))
+    const fromBlock = CHAINS[chain].plansSyncFromBlock
+    const filter = contract.filters.PlanCreated()
+    const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
+    if (logs.length === 0) continue
 
-  const results = await Promise.allSettled(
-    logs.map((log) => fetchAndUpsertPlan(Number(log.args.planId), contract))
-  )
-  const ok = results.filter(r => r.status === 'fulfilled' && r.value).length
-  console.log(`[agent-indexer] Plan history sync: ${ok}/${logs.length} plans (from block ${fromBlock})`)
-  return ok
+    const results = await Promise.allSettled(
+      logs.map((log) => fetchAndUpsertPlan(Number(log.args.planId), contract, chain))
+    )
+    const ok = results.filter(r => r.status === 'fulfilled' && r.value).length
+    total += ok
+    console.log(`[agent-indexer] Plan history sync [${chain}]: ${ok}/${logs.length} plans (from block ${fromBlock})`)
+  }
+  return total
 }
 
-/** Watch SubscriptionManager PlanCreated events → keep the plans table fresh. */
-export function startPlanSyncWatcher(): void {
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.subscriptionManagerOxaChain, SUBSCRIPTION_ABI, provider)
+/** Watch SubscriptionManager PlanCreated events on all market chains → keep the plans table fresh. */
+const planWatchers: ethers.Contract[] = []
+export function startPlanSyncWatchers(): void {
+  for (const chain of MARKET_CHAINS) {
+    if (!chainConfigured(chain)) {
+      console.warn(`[agent-indexer] ${chain} not configured yet — plan watcher skipped`)
+      continue
+    }
 
-  contract.on('PlanCreated', (planId: bigint | number) => {
-    fetchAndUpsertPlan(Number(planId), contract).then(ok => {
-      if (!ok) console.warn(`[agent-indexer] plan sync returned nothing for #${planId}`)
-    }).catch(err =>
-      console.error(`[agent-indexer] plan sync failed for #${planId}:`, err.message)
-    )
-  })
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_ABI, chainProvider(chain))
+    planWatchers.push(contract) // keep provider/contract alive (event listeners)
 
-  console.log('[agent-indexer] Plan sync watcher started')
+    contract.on('PlanCreated', (planId: bigint | number) => {
+      fetchAndUpsertPlan(Number(planId), contract, chain).then(ok => {
+        if (!ok) console.warn(`[agent-indexer] plan sync returned nothing for #${planId} on ${chain}`)
+      }).catch(err =>
+        console.error(`[agent-indexer] plan sync failed for #${planId} on ${chain}:`, err.message)
+      )
+    })
+
+    console.log(`[agent-indexer] Plan sync watcher started for ${chain}`)
+  }
 }
 
 // ── Subscriptions sync (SubscriptionManager) ────────────────────────────────
@@ -304,7 +352,7 @@ export function startPlanSyncWatcher(): void {
 // SubscriptionCancelled / SubscriptionExpired events (same pattern as plans).
 
 /** Fetch one subscription from chain and upsert it into chain_subscriptions. */
-async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethers.Contract): Promise<boolean> {
+async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
 
   const raw = await contract.getSubscriptionDetail(subscriptionId).catch(() => null)
@@ -314,9 +362,9 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
   ]
 
   await pool.query(
-    `INSERT INTO chain_subscriptions (subscription_id, agent_id, subscriber, status, started_at, expires_at, period, pay_token, amount_wei, funds_released, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-     ON CONFLICT (subscription_id) DO UPDATE SET
+    `INSERT INTO chain_subscriptions (chain, subscription_id, agent_id, subscriber, status, started_at, expires_at, period, pay_token, amount_wei, funds_released, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+     ON CONFLICT (chain, subscription_id) DO UPDATE SET
        agent_id = EXCLUDED.agent_id,
        subscriber = EXCLUDED.subscriber,
        status = EXCLUDED.status,
@@ -327,54 +375,66 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
        amount_wei = EXCLUDED.amount_wei,
        funds_released = EXCLUDED.funds_released,
        updated_at = NOW()`,
-    [subscriptionId, Number(agentId), subscriber, Number(status), Number(startedAt), Number(expiresAt), period, payToken, amountPaid.toString(), fundsReleased]
+    [chain, subscriptionId, Number(agentId), subscriber, Number(status), Number(startedAt), Number(expiresAt), period, payToken, amountPaid.toString(), fundsReleased]
   )
   return true
 }
 
-/** Backfill chain_subscriptions from Subscribed history (runs once on boot). */
+/** Backfill chain_subscriptions from Subscribed history on all market chains (runs once on boot). */
 export async function syncSubscriptionHistory(): Promise<number> {
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.subscriptionManagerOxaChain, SUBSCRIPTION_DETAIL_ABI, provider)
+  let total = 0
+  for (const chain of MARKET_CHAINS) {
+    if (!chainConfigured(chain)) continue
 
-  const fromBlock = config.subscriptionsSyncFromBlock
-  const filter = contract.filters.Subscribed()
-  const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
-  if (logs.length === 0) return 0
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, chainProvider(chain))
+    const fromBlock = CHAINS[chain].subscriptionsSyncFromBlock
+    const filter = contract.filters.Subscribed()
+    const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
+    if (logs.length === 0) continue
 
-  const results = await Promise.allSettled(
-    logs.map((log) => fetchAndUpsertSubscription(Number(log.args.subscriptionId), contract))
-  )
-  const ok = results.filter(r => r.status === 'fulfilled' && r.value).length
-  console.log(`[agent-indexer] Subscription history sync: ${ok}/${logs.length} (from block ${fromBlock})`)
-  return ok
+    const results = await Promise.allSettled(
+      logs.map((log) => fetchAndUpsertSubscription(Number(log.args.subscriptionId), contract, chain))
+    )
+    const ok = results.filter(r => r.status === 'fulfilled' && r.value).length
+    total += ok
+    console.log(`[agent-indexer] Subscription history sync [${chain}]: ${ok}/${logs.length} (from block ${fromBlock})`)
+  }
+  return total
 }
 
-/** Watch SubscriptionManager lifecycle events → keep chain_subscriptions fresh. */
-export function startSubscriptionSyncWatcher(): void {
-  const provider = new ethers.JsonRpcProvider(config.rpcUrlOxaChain)
-  const contract = new ethers.Contract(config.subscriptionManagerOxaChain, SUBSCRIPTION_DETAIL_ABI, provider)
+/** Watch SubscriptionManager lifecycle events on all market chains → keep chain_subscriptions fresh. */
+const subscriptionWatchers: ethers.Contract[] = []
+export function startSubscriptionSyncWatchers(): void {
+  for (const chain of MARKET_CHAINS) {
+    if (!chainConfigured(chain)) {
+      console.warn(`[agent-indexer] ${chain} not configured yet — subscription watcher skipped`)
+      continue
+    }
 
-  // Fresh subscribe → full detail read (reflects current status at read time).
-  contract.on('Subscribed', (subscriptionId: bigint | number) => {
-    fetchAndUpsertSubscription(Number(subscriptionId), contract).then(ok => {
-      if (!ok) console.warn(`[agent-indexer] subscription sync returned nothing for #${subscriptionId}`)
-    }).catch(err =>
-      console.error(`[agent-indexer] subscription sync failed for #${subscriptionId}:`, err.message)
-    )
-  })
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, chainProvider(chain))
+    subscriptionWatchers.push(contract) // keep provider/contract alive (event listeners)
 
-  // Status transitions are cheap SQL updates — no chain read needed.
-  const setStatus = (subscriptionId: bigint | number, status: number) => {
-    getPool().query(
-      `UPDATE chain_subscriptions SET status = $1, updated_at = NOW() WHERE subscription_id = $2`,
-      [status, Number(subscriptionId)]
-    ).catch(err =>
-      console.error(`[agent-indexer] subscription status update failed for #${subscriptionId}:`, err.message)
-    )
+    // Fresh subscribe → full detail read (reflects current status at read time).
+    contract.on('Subscribed', (subscriptionId: bigint | number) => {
+      fetchAndUpsertSubscription(Number(subscriptionId), contract, chain).then(ok => {
+        if (!ok) console.warn(`[agent-indexer] subscription sync returned nothing for #${subscriptionId} on ${chain}`)
+      }).catch(err =>
+        console.error(`[agent-indexer] subscription sync failed for #${subscriptionId} on ${chain}:`, err.message)
+      )
+    })
+
+    // Status transitions are cheap SQL updates — no chain read needed.
+    const setStatus = (subscriptionId: bigint | number, status: number) => {
+      getPool().query(
+        `UPDATE chain_subscriptions SET status = $1, updated_at = NOW() WHERE chain = $2 AND subscription_id = $3`,
+        [status, chain, Number(subscriptionId)]
+      ).catch(err =>
+        console.error(`[agent-indexer] subscription status update failed for #${subscriptionId} on ${chain}:`, err.message)
+      )
+    }
+    contract.on('SubscriptionCancelled', (subscriptionId: bigint | number) => setStatus(subscriptionId, 3))
+    contract.on('SubscriptionExpired', (subscriptionId: bigint | number) => setStatus(subscriptionId, 2))
+
+    console.log(`[agent-indexer] Subscription sync watcher started for ${chain}`)
   }
-  contract.on('SubscriptionCancelled', (subscriptionId: bigint | number) => setStatus(subscriptionId, 3))
-  contract.on('SubscriptionExpired', (subscriptionId: bigint | number) => setStatus(subscriptionId, 2))
-
-  console.log('[agent-indexer] Subscription sync watcher started')
 }

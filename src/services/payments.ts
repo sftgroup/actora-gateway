@@ -29,6 +29,13 @@ export const paymentsService = new PaymentsService({
       chainId: config.chainIdOxaChain,
       subscriptionManager: config.subscriptionManagerOxaChain,
     },
+    // BSC 主网（2026-09-17 市场开通）：订阅访问 on-chain 解析读 BSC SubscriptionManager。
+    // ChainKey 类型未声明 bsc，但引擎按字符串 key 查找配置，运行时支持。
+    bsc: {
+      rpcUrl: config.rpcUrlBsc,
+      chainId: config.chainIdBsc,
+      subscriptionManager: config.subscriptionManagerBsc,
+    },
   },
   stripe: config.stripeSecretKey
     ? {

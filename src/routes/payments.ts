@@ -27,7 +27,7 @@ import { a2aPeriodService } from '../services/payments-a2a-period'
 import { x402Available } from '../services/x402'
 import { createPaymentIntent, PaymentIntentError } from '../services/payment-intents'
 import { log } from '../services/chain-data-reader'
-import type { ChainKey } from '../services/chain-data-reader'
+import type { ChainKey } from '@0xinfrax/payments'
 
 const router = Router()
 

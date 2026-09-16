@@ -10,8 +10,7 @@
 //   - a2aPeriodService  （a2a intent）
 // ---------------------------------------------------------------------------
 
-import type { PaymentPeriod } from '@0xinfrax/payments'
-import type { ChainKey } from './chain-data-reader'
+import type { ChainKey, PaymentPeriod } from '@0xinfrax/payments'
 import { paymentsService } from './payments'
 import { paymentsBridge } from './payments-bridge'
 import { a2aPeriodService } from './payments-a2a-period'
