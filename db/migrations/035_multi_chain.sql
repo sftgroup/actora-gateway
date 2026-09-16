@@ -21,6 +21,14 @@ ALTER TABLE central_plans ADD CONSTRAINT central_plans_agent_fkey
   FOREIGN KEY (chain, agent_id) REFERENCES agents(chain, id);
 CREATE INDEX IF NOT EXISTS idx_central_plans_chain ON central_plans(chain);
 
+-- 2b. agent_payer_wallets 外键适配（表已有 chain 列，默认 'oxachain'；
+--     先清理指向已不存在 agent 的孤儿行，否则复合外键无法建立）
+ALTER TABLE agent_payer_wallets DROP CONSTRAINT IF EXISTS agent_payer_wallets_agent_id_fkey;
+DELETE FROM agent_payer_wallets w
+  WHERE NOT EXISTS (SELECT 1 FROM agents a WHERE a.chain = w.chain AND a.id = w.agent_id);
+ALTER TABLE agent_payer_wallets ADD CONSTRAINT agent_payer_wallets_agent_fkey
+  FOREIGN KEY (chain, agent_id) REFERENCES agents(chain, id);
+
 -- 3. subscription_plans（链上订阅计划）多链化
 ALTER TABLE subscription_plans ADD COLUMN IF NOT EXISTS chain VARCHAR(16) NOT NULL DEFAULT 'oxachain';
 ALTER TABLE subscription_plans DROP CONSTRAINT IF EXISTS subscription_plans_pkey;
