@@ -96,7 +96,8 @@ router.post('/applications/:id/decide', async (req: Request, res: Response) => {
             `INSERT INTO tenants (wallet_address, name, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key, kind)
              VALUES ($1, $2, $3, $4, 100, 10, $5, 'partner')
              ON CONFLICT (wallet_address) DO UPDATE
-               SET plan_id = EXCLUDED.plan_id, api_key = EXCLUDED.api_key, kind = 'partner', updated_at = NOW()
+               SET plan_id = EXCLUDED.plan_id, api_key = EXCLUDED.api_key, api_key_hash = NULL,
+                   kind = 'partner', updated_at = NOW()
              RETURNING id`,
             [wallet, `Integration: ${app.company}`, plan.rows[0].id, plan.rows[0].quota_daily, apiKey]
           )
@@ -228,7 +229,8 @@ router.post('/integrations', async (req: Request, res: Response) => {
         `INSERT INTO tenants (wallet_address, name, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key, kind)
          VALUES ($1, $2, $3, $4, 100, 10, $5, 'partner')
          ON CONFLICT (wallet_address) DO UPDATE
-           SET plan_id = EXCLUDED.plan_id, api_key = EXCLUDED.api_key, kind = 'partner', updated_at = NOW()
+           SET plan_id = EXCLUDED.plan_id, api_key = EXCLUDED.api_key, api_key_hash = NULL,
+               kind = 'partner', updated_at = NOW()
          RETURNING id`,
         [wallet, `Integration: ${name}`, plan.rows[0].id, plan.rows[0].quota_daily, apiKey]
       )
@@ -328,7 +330,12 @@ router.post('/integrations/:id/rotate-key', async (req: Request, res: Response) 
       return
     }
     const apiKey = 'actora_' + crypto.randomBytes(16).toString('hex')
-    await pool.query(`UPDATE tenants SET api_key = $1, updated_at = NOW() WHERE id = $2`, [apiKey, tenantId])
+    // Clear api_key_hash as well: auth matches `api_key_hash = $1 OR api_key = $2`,
+    // so leaving the old digest in place would keep the previous key valid.
+    await pool.query(
+      `UPDATE tenants SET api_key = $1, api_key_hash = NULL, updated_at = NOW() WHERE id = $2`,
+      [apiKey, tenantId]
+    )
     res.json({ success: true, api_key: apiKey, warning: 'api_key is shown only on creation/rotation' })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
