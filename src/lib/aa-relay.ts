@@ -44,6 +44,8 @@ interface AaStack {
   kernelImplementation: string
   ecdsaValidator: string
   sessionModule: string
+  /** Kernel v3 实现版本（决定 `initialize` 参数个数；见 AA_KERNEL_VERSION） */
+  kernelVersion: string
 }
 
 /**
@@ -53,7 +55,7 @@ interface AaStack {
  * relay（infraX 侧四链已就绪）+ 智能账户 gas 与 escrow 金库。
  * 权威地址表与配置口径见 docs/aa-multichain-reply-infrax.md §2/§5。
  */
-const AA_STACKS: Record<AaChain, AaStack> = {
+const AA_STACKS: Record<AaChain, Omit<AaStack, 'kernelVersion'>> = {
   oxachain: {
     chainId: config.chainIdOxaChain,
     rpcUrl: config.rpcUrlOxaChain,
@@ -77,6 +79,22 @@ export function aaChainSupported(chain: string): boolean {
   )
 }
 
+/**
+ * 各链的 Kernel v3 实现版本 —— 决定 `initialize` 的参数个数，**错则部署 revert**：
+ *   - OxaChain：链上实现为 **v3.0-beta**（`initialize` 4 参数 `0x12af322c`，eth_call 实证；
+ *     用 0.3.1 的 5 参数编码会 revert）；
+ *   - BSC / ETH / BASE：走缺省 **0.3.1**（5 参数 initData）。infraX 口径明确
+ *     `AA_<CHAIN>_KERNEL_VERSION` **不要设**（三链走缺省）。
+ * 此前该值被写死成 `0.3.0-beta` 传给所有链 —— 三链一旦填了地址就会用错的 initData
+ * 编码算出错的智能账户地址，故必须按链区分。
+ */
+export const AA_KERNEL_VERSION: Record<AaChain, string> = {
+  oxachain: '0.3.0-beta',
+  bsc: '0.3.1',
+  ethereum: '0.3.1',
+  base: '0.3.1',
+}
+
 /** 取该链的 AA 栈；未知链或未部署 AA 栈的链**抛错**（不静默回退到 OxaChain）。 */
 function requireAaStack(chain: string): AaStack {
   if (!isAaChain(chain)) {
@@ -87,7 +105,7 @@ function requireAaStack(chain: string): AaStack {
       `auto-renew is not available on '${chain}': AA infrastructure (EntryPoint / Kernel / validator / session module) is not configured`,
     )
   }
-  return AA_STACKS[chain]
+  return { ...AA_STACKS[chain], kernelVersion: AA_KERNEL_VERSION[chain] }
 }
 
 /**
@@ -220,7 +238,7 @@ export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
     entryPointVersion: '0.7',
     entryPoint: s.entryPoint as Address,
     rpcUrl: s.rpcUrl,
-    kernelVersion: '0.3.0-beta', // 链上实现为 Kernel v3.0-beta（initialize 4 参数 0x12af322c，eth_call 实证；0.3.1 的 5 参数编码会 revert）
+    kernelVersion: s.kernelVersion, // 按链：OxaChain 0.3.0-beta（4 参数），BSC/ETH/BASE 0.3.1（5 参数）
     kernelFactory: s.kernelFactory as Address,
     kernelImplementation: s.kernelImplementation as Address,
     sessionModule: s.sessionModule as Address,
@@ -231,6 +249,29 @@ export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
 
 export function aaPublicClient(chain: AaChain = 'oxachain') {
   return createPublicClient({ transport: http(requireAaStack(chain).rpcUrl) })
+}
+
+/**
+ * aa-relay 返回非 2xx 或 `code !== 0` 时抛出，**携带 HTTP status**。
+ * 区分 402 的意义：relay 是「先预扣后广播」——402 = 该链 escrow 预扣失败
+ * （余额/限额不足，或 gas 高涨使预扣额顶到 perTx 上限，infraX reply2 §3.7），
+ * **此时没有任何 UserOp 被广播**，故退避重试是安全的；其余 4xx/5xx 重试无意义。
+ */
+export class RelayRequestError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    /** relay 业务码（json.code）；成功为 0。用于兼容「HTTP 200 + code=402」的返回形态 */
+    readonly code?: number,
+  ) {
+    super(message)
+    this.name = 'RelayRequestError'
+  }
+
+  /** 是否为「预扣失败」类错误（HTTP 402 或业务码 402）—— 唯一可退避重试的类别 */
+  get isInsufficientFunds(): boolean {
+    return this.status === 402 || this.code === 402
+  }
 }
 
 /** aa-relay 统一调用（X-API-Key 鉴权；code!==0 或非 2xx 抛错）。
@@ -249,7 +290,11 @@ export async function relayRequest(path: string, body?: unknown, timeoutMs = 30_
     })
     const json = (await res.json().catch(() => null)) as { code?: number; message?: string; data?: any } | null
     if (!res.ok || !json || json.code !== 0) {
-      throw new Error(`aa-relay ${path} failed: ${res.status} ${json?.message ?? JSON.stringify(json) ?? res.statusText}`)
+      throw new RelayRequestError(
+        `aa-relay ${path} failed: ${res.status} ${json?.message ?? JSON.stringify(json) ?? res.statusText}`,
+        res.status,
+        typeof json?.code === 'number' ? json.code : undefined,
+      )
     }
     return json.data
   } finally {
@@ -257,17 +302,21 @@ export async function relayRequest(path: string, body?: unknown, timeoutMs = 30_
   }
 }
 
-/** /v1/userops 异步提交 + 轮询收据（infraX REQ-3 正式口径，2026-08-21）：
- *  提交 wait:false → 立即 202 + userOpHash（长连接解耦，避免代理/网关超时）；
- *  随后 GET /v1/userops/:hash 轮询状态机 { status: pending|confirmed|reverted, receipt }。
- *  异步收据后 relay 后台自动结算退差（与同步同口径）。
- *  pollMs 内仍 pending 视为超时返回（预扣保留、仅告警），调用方按非致命处理。 */
+/**
+ * `/v1/userops` 异步提交 + 轮询收据（infraX REQ-3 正式口径，2026-08-21）：
+ * 提交 `wait:false` → 立即 202 + userOpHash（长连接解耦，避免代理/网关超时）；
+ * 随后 GET `/v1/userops/:hash` 轮询状态机。异步收据后 relay 后台自动结算退差
+ * （与同步同口径）。`pollMs` 内仍 pending 视为超时返回（预扣保留、仅告警），
+ * 调用方按非致命处理。
+ */
 export interface UserOpSubmission {
   userOpHash: string
   status: 'pending' | 'confirmed' | 'reverted'
   receipt?: any
 }
-export async function submitUserOp(
+
+/** /v1/userops 提交 + 轮询（单次尝试；retry 逻辑见 submitUserOp）。 */
+async function submitUserOpOnce(
   op: any,
   opts: { pollMs?: number; pollIntervalMs?: number; chain?: AaChain } = {},
 ): Promise<UserOpSubmission> {
@@ -288,16 +337,82 @@ export async function submitUserOp(
   return { userOpHash, status, receipt }
 }
 
-/** EIP-1559 fee 估算（失败用兜底，不阻断流程）—— 按链取 gas 市场。 */
+/** /v1/userops 提交（402 时指数退避重试）。
+ *
+ *  为什么只重试 402：relay 先预扣后广播，402 = 预扣失败且**未广播**（幂等安全）。
+ *  典型场景是 ETH 主网 gas 高涨使预扣额顶到 escrow 的 perTx 限额（infraX reply2 §3.7）——
+ *  退避后 relay 按当时 gas 重算预扣，gas 回落即可通过；仍不通过则由调用方按常规失败处理
+ *  （续订下一轮扫描再试，不会静默成功）。
+ *  重试次数/退避基数见 config.aaRelay402Retries / aaRelay402BackoffSec（指数：1×→2×→4×）。 */
+export async function submitUserOp(
+  op: any,
+  opts: {
+    pollMs?: number
+    pollIntervalMs?: number
+    chain?: AaChain
+    retries?: number
+    backoffSec?: number
+  } = {},
+): Promise<UserOpSubmission> {
+  const { retries = config.aaRelay402Retries, backoffSec = config.aaRelay402BackoffSec } = opts
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await submitUserOpOnce(op, opts)
+    } catch (err) {
+      const retryable = err instanceof RelayRequestError && err.isInsufficientFunds && attempt < retries
+      if (!retryable) throw err
+      await new Promise((r) => setTimeout(r, backoffSec * 1000 * 2 ** attempt))
+    }
+  }
+}
+
+/**
+ * 该链的 `maxFeePerGas` 上限（wei）；未配置返回 null = 不设上限。
+ *
+ * 为什么需要：relay 预扣额 = 固定费 + 预估 gas × maxFeePerGas，而 ETH 主网
+ * `ESCROW_ETHEREUM_PER_TX_LIMIT = 0.05 ETH` —— gas ≥ ~14 gwei 时单次预扣即触顶 → 402
+ * （infraX reply2 §3.7）。收敛上限可把预扣压在限额内；代价是 gas 高涨期间 UserOp 可能
+ * 不被打包，由 `submitUserOp` 的 402 退避重试兜底。
+ * OxaChain 沿用现状（不设上限），需要时再加。
+ */
+export function maxFeePerGasCapWei(chain: string): bigint | null {
+  const gwei =
+    chain === 'bsc'
+      ? config.aaMaxFeePerGasGweiBsc
+      : chain === 'ethereum'
+        ? config.aaMaxFeePerGasGweiEthereum
+        : chain === 'base'
+          ? config.aaMaxFeePerGasGweiBase
+          : ''
+  const n = gwei ? Number.parseFloat(gwei) : Number.NaN
+  return Number.isFinite(n) && n > 0 ? BigInt(Math.round(n * 1e9)) : null
+}
+
+/** 给估算出的 fee 套上限（只降不升；tip 同样不得高于 cap，否则 bundler 拒收） */
+export function applyFeeCap(
+  chain: string,
+  fees: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint },
+): { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint } {
+  const cap = maxFeePerGasCapWei(chain)
+  if (!cap) return fees
+  return {
+    maxFeePerGas: fees.maxFeePerGas > cap ? cap : fees.maxFeePerGas,
+    maxPriorityFeePerGas: fees.maxPriorityFeePerGas > cap ? cap : fees.maxPriorityFeePerGas,
+  }
+}
+
+/** EIP-1559 fee 估算（失败用兜底，不阻断流程）—— 按链取 gas 市场，再套该链上限。 */
 export async function estimateFees(
   chain: AaChain = 'oxachain',
 ): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
+  let fees = { ...DEFAULT_FEE }
   try {
     const aa = await loadAaSdk()
-    return await aa.estimateFeesPerGas(getAaChainConfig(chain))
+    fees = await aa.estimateFeesPerGas(getAaChainConfig(chain))
   } catch {
-    return { ...DEFAULT_FEE }
+    // 保持兜底值（1 gwei tip / 3 gwei cap，避免 0 被 bundler 拒绝）
   }
+  return applyFeeCap(chain, fees)
 }
 
 /** policy_json（bigint 已字符串化）→ 还原为 aa-sdk 需要的 SessionPolicy。

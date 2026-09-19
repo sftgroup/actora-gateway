@@ -265,6 +265,17 @@ export const config = {
   aaRelayServiceFeeBscWei: process.env.AA_RELAY_SERVICE_FEE_BSC_WEI || '',
   aaRelayServiceFeeEthereumWei: process.env.AA_RELAY_SERVICE_FEE_ETHEREUM_WEI || '',
   aaRelayServiceFeeBaseWei: process.env.AA_RELAY_SERVICE_FEE_BASE_WEI || '',
+  // ETH 主网触顶护栏（infraX reply2 §3.7）：relay 预扣 = 固定费 + 预估 gas×maxFeePerGas，
+  // gas ≥ ~14 gwei 时即触 escrow 的 perTx 0.05 ETH → 402。逐链收敛 maxFeePerGas（单位 gwei，
+  // 留空 = 不设上限），把预扣压回限额内；代价是 gas 高涨期 UserOp 可能不被打包，
+  // 由下面的 402 退避重试兜底。取值建议留余量（如 12 = 单次预扣 ~0.04 ETH 以内）。
+  aaMaxFeePerGasGweiBsc: process.env.AA_MAX_FEE_PER_GAS_BSC_GWEI || '',
+  aaMaxFeePerGasGweiEthereum: process.env.AA_MAX_FEE_PER_GAS_ETHEREUM_GWEI || '',
+  aaMaxFeePerGasGweiBase: process.env.AA_MAX_FEE_PER_GAS_BASE_GWEI || '',
+  // relay 402（预扣失败且**未广播**，幂等安全）的退避重试：次数 + 首次退避秒数
+  // （指数 1×→2×→4×）。退避后 relay 按当时 gas 重算预扣，回落即可通过。
+  aaRelay402Retries: parseInt(process.env.AA_RELAY_402_RETRIES || '2', 10),
+  aaRelay402BackoffSec: parseInt(process.env.AA_RELAY_402_BACKOFF_SEC || '30', 10),
   // Kernel 账户部署 gas（平台代付一次性；未配置且账户未部署时 enable 报错）
   aaDeployerPrivateKey: process.env.AA_DEPLOYER_PRIVATE_KEY || '',
   // oxachain Kernel v3 AA 栈（对齐 infraX AA_SDK_TECH_DESIGN §8.3 生产地址，env 可覆盖）

@@ -2,7 +2,7 @@
 // 覆盖续订 cron 的双归属解析 / 指针前移 / 失败护栏暂停 / resume 恢复。
 // 纯 DB 查询逻辑，mock getPool；不触碰链上 / aa-relay（链上路径见
 // docs/test-cases-aa-auto-renew.md 的生产实证）。
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const queryMock = vi.hoisted(() => vi.fn())
 /** 智能账户三类资金 mock（getAccountFunding 链上读取，测试可控；默认全 0 = 资金不足） */
@@ -33,6 +33,11 @@ vi.mock('../src/config', () => ({
     aaEscrowReconcileMaxRatio: 3,
     aaEscrowAddress: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
     aaRelayServiceFeeWei: '2460000000000000',
+    aaMaxFeePerGasGweiBsc: '',
+    aaMaxFeePerGasGweiEthereum: '',
+    aaMaxFeePerGasGweiBase: '',
+    aaRelay402Retries: 2,
+    aaRelay402BackoffSec: 30,
     aaDeployerPrivateKey: '',
     chainIdOxaChain: 19505,
     rpcUrlOxaChain: 'https://rpc-oxa.0xainet.top',
@@ -102,7 +107,13 @@ vi.mock('@0xinfrax/aa-sdk', () => ({
 import { resolveCurrentSubscription, resumeAutoRenew, runAutoRenewScan, watchFunding } from '../src/services/aa-renewal'
 import { resolveExistingSessionId } from '../src/services/aa-account'
 import { revokeAutoRenew, resolveAutoRenewChain } from '../src/services/aa-session'
-import { relayServiceFeeWeiFor } from '../src/lib/aa-relay'
+import {
+  AA_KERNEL_VERSION,
+  applyFeeCap,
+  maxFeePerGasCapWei,
+  relayServiceFeeWeiFor,
+  submitUserOp,
+} from '../src/lib/aa-relay'
 import { config } from '../src/config'
 
 const EOA = '0x1111111111111111111111111111111111111111'
@@ -256,6 +267,107 @@ describe('relayServiceFeeWeiFor — 逐链服务费预检阈值', () => {
     } finally {
       config.aaRelayServiceFeeEthereumWei = ''
     }
+  })
+})
+
+describe('AA_KERNEL_VERSION — 按链 Kernel v3 实现版本', () => {
+  it('OxaChain 链上实现为 v3.0-beta（initialize 4 参数）', () => {
+    expect(AA_KERNEL_VERSION.oxachain).toBe('0.3.0-beta')
+  })
+
+  it('BSC / ETH / BASE 走缺省 0.3.1（initialize 5 参数）', () => {
+    expect(AA_KERNEL_VERSION.bsc).toBe('0.3.1')
+    expect(AA_KERNEL_VERSION.ethereum).toBe('0.3.1')
+    expect(AA_KERNEL_VERSION.base).toBe('0.3.1')
+  })
+})
+
+describe('maxFeePerGasCapWei — 逐链 gas 上限读取', () => {
+  afterEach(() => {
+    config.aaMaxFeePerGasGweiBsc = ''
+    config.aaMaxFeePerGasGweiEthereum = ''
+    config.aaMaxFeePerGasGweiBase = ''
+  })
+
+  it('未配置 → null（不设上限，OxaChain 现状）', () => {
+    expect(maxFeePerGasCapWei('oxachain')).toBeNull()
+    expect(maxFeePerGasCapWei('bsc')).toBeNull()
+    expect(maxFeePerGasCapWei('ethereum')).toBeNull()
+    expect(maxFeePerGasCapWei('base')).toBeNull()
+  })
+
+  it('配置合法 gwei → 转 wei；只影响该链', () => {
+    config.aaMaxFeePerGasGweiEthereum = '12'
+    expect(maxFeePerGasCapWei('ethereum')).toBe(12_000_000_000n)
+    expect(maxFeePerGasCapWei('bsc')).toBeNull()
+  })
+
+  it('非法值（0 / 负数 / 非数字）→ null，绝不把 0 当上限', () => {
+    config.aaMaxFeePerGasGweiBsc = '0'
+    config.aaMaxFeePerGasGweiEthereum = '-1'
+    config.aaMaxFeePerGasGweiBase = 'abc'
+    expect(maxFeePerGasCapWei('bsc')).toBeNull()
+    expect(maxFeePerGasCapWei('ethereum')).toBeNull()
+    expect(maxFeePerGasCapWei('base')).toBeNull()
+  })
+})
+
+describe('applyFeeCap — 只降不升', () => {
+  afterEach(() => {
+    config.aaMaxFeePerGasGweiEthereum = ''
+  })
+
+  it('未配置上限 → 原样返回（含 tip）', () => {
+    const fees = { maxFeePerGas: 100n, maxPriorityFeePerGas: 50n }
+    expect(applyFeeCap('ethereum', fees)).toEqual(fees)
+  })
+
+  it('估算高于上限 → maxFee 与 tip 同时压到上限（tip 高于 cap 会被 bundler 拒收）', () => {
+    config.aaMaxFeePerGasGweiEthereum = '10'
+    const capped = applyFeeCap('ethereum', { maxFeePerGas: 30_000_000_000n, maxPriorityFeePerGas: 12_000_000_000n })
+    expect(capped).toEqual({ maxFeePerGas: 10_000_000_000n, maxPriorityFeePerGas: 10_000_000_000n })
+  })
+
+  it('估算低于上限 → 保持不变（不抬高）', () => {
+    config.aaMaxFeePerGasGweiEthereum = '10'
+    const fees = { maxFeePerGas: 5_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n }
+    expect(applyFeeCap('ethereum', fees)).toEqual(fees)
+  })
+})
+
+describe('submitUserOp — 402 预扣失败退避重试', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  const okBody = { code: 0, data: { userOpHash: '0x' + 'ab'.repeat(32), status: 'confirmed', receipt: { success: true } } }
+  const resp402 = { ok: false, status: 402, json: async () => ({ code: 402, message: 'escrow perTx limit exceeded' }) }
+  const resp500 = { ok: false, status: 500, json: async () => ({ code: 500, message: 'bundler error' }) }
+
+  it('首次 402 → 退避后成功（402 = 预扣失败且未广播，重试安全）', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(resp402)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => okBody })
+    vi.stubGlobal('fetch', fetchMock)
+    const r = await submitUserOp({ sender: ACCOUNT }, { chain: 'ethereum', backoffSec: 0 })
+    expect(r.status).toBe('confirmed')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('重试耗尽仍 402 → 抛出（不静默成功，交下一轮扫描再试）', async () => {
+    const fetchMock = vi.fn(async () => resp402)
+    vi.stubGlobal('fetch', fetchMock)
+    const err = await submitUserOp({ sender: ACCOUNT }, { chain: 'ethereum', retries: 2, backoffSec: 0 })
+      .catch((e: Error & { status?: number }) => e)
+    expect((err as any).status).toBe(402)
+    expect(fetchMock).toHaveBeenCalledTimes(3) // 1 次 + 2 次重试
+  })
+
+  it('非 402（500）→ 不重试直接抛（重试无意义）', async () => {
+    const fetchMock = vi.fn(async () => resp500)
+    vi.stubGlobal('fetch', fetchMock)
+    const err = await submitUserOp({ sender: ACCOUNT }, { chain: 'ethereum', backoffSec: 0 })
+      .catch((e: Error & { status?: number }) => e)
+    expect((err as any).status).toBe(500)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
 
