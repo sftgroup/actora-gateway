@@ -101,7 +101,7 @@ vi.mock('@0xinfrax/aa-sdk', () => ({
 
 import { resolveCurrentSubscription, resumeAutoRenew, runAutoRenewScan, watchFunding } from '../src/services/aa-renewal'
 import { resolveExistingSessionId } from '../src/services/aa-account'
-import { revokeAutoRenew } from '../src/services/aa-session'
+import { revokeAutoRenew, resolveAutoRenewChain } from '../src/services/aa-session'
 
 const EOA = '0x1111111111111111111111111111111111111111'
 const ACCOUNT = '0x2222222222222222222222222222222222222222'
@@ -122,11 +122,18 @@ function mockQueries(branches: { pointer?: any[]; newer?: any[]; fallback?: any[
   queryMock.mockImplementation((sql: unknown) => {
     if (typeof sql !== 'string') return Promise.resolve({ rows: [] })
     if (sql.includes('FROM chain_subscriptions WHERE subscription_id = $1')) return Promise.resolve({ rows: branches.pointer ?? [] })
-    if (sql.includes('subscription_id > $4')) return Promise.resolve({ rows: branches.newer ?? [] })
+    if (sql.includes('subscription_id > $5')) return Promise.resolve({ rows: branches.newer ?? [] })
     if (sql.includes('status IN (1,2)')) return Promise.resolve({ rows: branches.fallback ?? [] })
     if (sql.includes('FROM aa_auto_renew WHERE renew_status')) return Promise.resolve({ rows: branches.enabled ?? [] })
     return Promise.resolve({ rows: [] })
   })
+}
+
+/** 捕获所有 chain_subscriptions 查询（SQL + 参数），供跨链限定断言按序取用 */
+function chainSubsQueries(): Array<{ sql: string; params: unknown[] }> {
+  return queryMock.mock.calls
+    .filter((c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes('FROM chain_subscriptions'))
+    .map((c: unknown[]) => ({ sql: c[0] as string, params: (c[1] ?? []) as unknown[] }))
 }
 
 describe('resolveCurrentSubscription — 双归属解析 + 指针前移', () => {
@@ -165,6 +172,65 @@ describe('resolveCurrentSubscription — 双归属解析 + 指针前移', () => 
     mockQueries()
     const r = await resolveCurrentSubscription(EOA, 1, ACCOUNT, null)
     expect(r).toBeNull()
+  })
+
+  it('跨链同 id 不误判：查询按 chain 限定（指针分支 chain = $2）', async () => {
+    mockQueries({ pointer: [subRow(10, 1)] })
+    await resolveCurrentSubscription(EOA, 1, ACCOUNT, 10, 'chain', 'bsc')
+    const pointerQuery = chainSubsQueries()[0]
+    expect(pointerQuery?.sql).toContain('chain = $2')
+    expect(pointerQuery?.params).toEqual([10, 'bsc'])
+  })
+
+  it('跨链同 id 不误判：回退分支同样按 chain 限定（chain = $4）', async () => {
+    mockQueries({ pointer: [], fallback: [subRow(9, 1)] })
+    const r = await resolveCurrentSubscription(EOA, 1, ACCOUNT, 10, 'chain', 'base')
+    expect(r?.subscription.subscription_id).toBe(9)
+    const fallbackQuery = chainSubsQueries()[chainSubsQueries().length - 1]
+    expect(fallbackQuery?.sql).toContain('chain = $4')
+    expect(fallbackQuery?.params).toEqual([EOA, ACCOUNT, 1, 'base'])
+  })
+
+  it('默认链为 oxachain（既有调用方未传 chain 时行为不变）', async () => {
+    mockQueries({ pointer: [subRow(10, 1)] })
+    await resolveCurrentSubscription(EOA, 1, ACCOUNT, 10)
+    expect(chainSubsQueries()[0]?.params).toEqual([10, 'oxachain'])
+  })
+})
+
+describe('resolveAutoRenewChain — 链能力门禁', () => {
+  it('未传 chain → oxachain（兼容既有客户端）', () => {
+    expect(resolveAutoRenewChain()).toBe('oxachain')
+    expect(resolveAutoRenewChain(undefined)).toBe('oxachain')
+  })
+
+  it('未知链 → 400（不做静默回退）', () => {
+    const err = (() => {
+      try {
+        resolveAutoRenewChain('solana')
+      } catch (e) {
+        return e as Error & { status?: number }
+      }
+      throw new Error('should have thrown')
+    })()
+    expect(err.status).toBe(400)
+  })
+
+  it('未部署 AA 栈的链（base）→ 422，绝不回退 OxaChain', () => {
+    const err = (() => {
+      try {
+        resolveAutoRenewChain('base')
+      } catch (e) {
+        return e as Error & { status?: number }
+      }
+      throw new Error('should have thrown')
+    })()
+    expect(err.status).toBe(422)
+    expect(err.message).toContain('base')
+  })
+
+  it('已部署 AA 栈的链（oxachain）→ 通过', () => {
+    expect(resolveAutoRenewChain('oxachain')).toBe('oxachain')
   })
 })
 
@@ -222,6 +288,35 @@ describe('runAutoRenewScan — 失败护栏', () => {
     expect(r).toEqual({ checked: 0, renewed: 0, failed: 0, alerts: 0 })
     expect(queryMock.mock.calls.filter(c => typeof c[0] === 'string').length).toBe(1) // 仅 SELECT
   })
+
+  it('登记行所在链未部署 AA 栈（base）→ fatal 暂停 + failed 计数，不发起任何链上调用', async () => {
+    mockQueries({
+      enabled: [
+        {
+          subscriber: EOA,
+          agent_id: 1,
+          plan_id: 1,
+          chain: 'base',
+          account_address: ACCOUNT,
+          session_id: '0xdeadbeef',
+          session_key_enc: 'enc',
+          policy_json: '{}',
+          current_subscription_id: 10,
+          last_renew_at: null,
+        },
+      ],
+    })
+    const r = await runAutoRenewScan()
+    expect(r).toEqual({ checked: 1, renewed: 0, failed: 1, alerts: 0 })
+    // 暂停语句按 (subscriber, agent_id, plan_id, chain) 精确定位该行，不误停别的链
+    const pausedCall = queryMock.mock.calls.find(
+      (c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes(`renew_status = 'paused'`),
+    )
+    expect(pausedCall).toBeDefined()
+    const params = (pausedCall as unknown[])[1] as unknown[]
+    expect(params).toContain('base')
+    expect(params[4]).toBe('base')
+  })
 })
 
 describe('watchFunding — e4 余额不足提前告警', () => {
@@ -244,7 +339,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
   it('未进入提前告警窗口（距到期 > aheadSec）→ 不巡检返回 null', async () => {
     // expires_at = now + 10 天 > aheadSec（3 天）→ 未进入窗口
     mockQueries({ pointer: [subRow(10, 1, { expires_at: Math.floor(Date.now() / 1000) + 10 * 86400 })] })
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000))
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
     expect(r).toBeNull()
     expect(queryMock.mock.calls.filter(c => typeof c[0] === 'string' && (c[0] as string).includes('last_funding_alert_at')).length).toBe(0)
   })
@@ -252,7 +347,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
   it('已进入续订窗口（到期前 windowSec 内）→ 跳过巡检交给 renewOne', async () => {
     // expires_at = now + 6 小时 < windowSec（1 天）→ 已进入续订窗口
     mockQueries({ pointer: [subRow(10, 1, { expires_at: Math.floor(Date.now() / 1000) + 6 * 3600 })] })
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000))
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
     expect(r).toBeNull()
   })
 
@@ -261,7 +356,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
     fundingMock.native = BigInt('20000000000000000') // 0.02 OXA > 订阅费 0.001
     fundingMock.epDeposit = BigInt('20000000000000000')
     fundingMock.escrow = BigInt('10000000000000000') // 0.01 OXA > 2×服务费(0.00492)
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000))
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
     expect(r).toEqual({ alerted: false, shortages: [] })
   })
 
@@ -270,7 +365,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
     // funding 全 0：escrow / native 均不足
     const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 })) as any
     vi.stubGlobal('fetch', fetchSpy)
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000))
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
     expect(r?.alerted).toBe(true)
     expect(r?.shortages.length).toBeGreaterThan(0)
     // 未配置 AA_ALERT_WEBHOOK_URL → sendAlert 仅 log.error，不走 fetch
@@ -292,7 +387,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
     })
     const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 })) as any
     vi.stubGlobal('fetch', fetchSpy)
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000))
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
     expect(r?.alerted).toBe(false) // 已节流，不发送
     expect(fetchSpy).not.toHaveBeenCalled()
     vi.unstubAllGlobals()

@@ -10,8 +10,9 @@
 //   - services/aa-renewal  续订 cron + 失败护栏 + daemon（scan / 资金巡检 / 恢复）
 // ---------------------------------------------------------------------------
 
-// 基础设施（enablement 守卫 + AA 链配置）
-export { isAutoRenewEnabled, getAaChainConfig } from '../lib/aa-relay'
+// 基础设施（enablement 守卫 + AA 链配置 + 按链能力判定）
+export { isAutoRenewEnabled, getAaChainConfig, isAaChain, aaChainSupported } from '../lib/aa-relay'
+export type { AaChain } from '../lib/aa-relay'
 export type { AccountFunding } from '../lib/aa-funding'
 
 // 智能账户链上操作
@@ -24,6 +25,7 @@ export {
   disableAutoRenew,
   revokeAutoRenew,
   listAutoRenew,
+  resolveAutoRenewChain,
 } from './aa-session'
 export type {
   CreateAutoRenewParams,

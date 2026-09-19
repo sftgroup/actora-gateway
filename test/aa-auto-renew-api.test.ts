@@ -22,17 +22,26 @@ const state = vi.hoisted(() => ({
   createError: null as (Error & { status?: number }) | null,
   confirmResult: { confirmed: true, receipt: { success: true, txHash: '0x' + 'cc'.repeat(32) } },
   confirmError: null as Error | null,
+  confirmArgs: null as any,
   resumeError: null as (Error & { status?: number }) | null,
+  resumeArgs: null as any,
   revokeResult: { revoked: true },
   revokeError: null as (Error & { status?: number }) | null,
   disableResult: { disabled: true, disableUserOpHash: '0x' + 'bb'.repeat(32) },
   disableError: null as (Error & { status?: number }) | null,
+  disableArgs: null as any,
+  /** 已部署 AA 栈的链（路由的资金视图只对这些链读取） */
+  supportedChains: ['oxachain'] as string[],
 }))
 
 vi.mock('../src/config', () => ({ config: { aaAutoRenewEnabled: true } }))
 vi.mock('../src/services/chain-data-reader', () => ({ log: { error: vi.fn(), warn: vi.fn(), info: vi.fn() } }))
 vi.mock('../src/services/aa-autorenew', () => ({
   isAutoRenewEnabled: () => state.enabled,
+  // 链能力判定（真实实现在 lib/aa-relay）：路由用它决定是否读该行资金视图
+  isAaChain: (v: unknown) =>
+    v === 'oxachain' || v === 'bsc' || v === 'ethereum' || v === 'base',
+  aaChainSupported: (v: unknown) => state.supportedChains.includes(String(v)),
   listAutoRenew: async () => {
     if (state.listError) throw state.listError
     return state.listRows
@@ -46,18 +55,21 @@ vi.mock('../src/services/aa-autorenew', () => ({
     if (state.createError) throw state.createError
     return state.createResult
   },
-  confirmAutoRenew: async () => {
+  confirmAutoRenew: async (args: any) => {
+    state.confirmArgs = args
     if (state.confirmError) throw state.confirmError
     return state.confirmResult
   },
-  resumeAutoRenew: async () => {
+  resumeAutoRenew: async (args: any) => {
+    state.resumeArgs = args
     if (state.resumeError) throw state.resumeError
   },
   revokeAutoRenew: vi.fn(async () => {
     if (state.revokeError) throw state.revokeError
     return state.revokeResult
   }),
-  disableAutoRenew: async () => {
+  disableAutoRenew: async (args: any) => {
+    state.disableArgs = args
     if (state.disableError) throw state.disableError
     return state.disableResult
   },
@@ -96,6 +108,7 @@ beforeEach(() => {
   state.resumeError = null
   state.revokeError = null
   state.disableError = null
+  state.supportedChains = ['oxachain']
   revokeAutoRenew.mockClear()
 })
 
@@ -174,21 +187,30 @@ describe('GET /billing/auto-renew — 列表 + 资金视图', () => {
   })
 
   it('有 account_address 的行 → funding BigInt 转为字符串', async () => {
-    state.listRows = [{ subscription_id: 10, account_address: ACCOUNT, renew_status: 'enabled' }]
+    state.listRows = [{ subscription_id: 10, chain: 'oxachain', account_address: ACCOUNT, renew_status: 'enabled' }]
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.rows[0].funding).toEqual({ nativeWei: '1', epDepositWei: '2', escrowWei: '3' })
+    expect(res.body.rows[0].chain).toBe('oxachain')
   })
 
   it('无 account_address 的行 → funding null（不调 getAccountFunding）', async () => {
-    state.listRows = [{ subscription_id: 10, account_address: null, renew_status: 'paused' }]
+    state.listRows = [{ subscription_id: 10, chain: 'oxachain', account_address: null, renew_status: 'paused' }]
+    const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
+    expect(res.status).toBe(200)
+    expect(res.body.rows[0].funding).toBeNull()
+  })
+
+  it('未部署 AA 栈的链（base）→ 跳过资金读取，funding null，列表仍 200', async () => {
+    state.supportedChains = ['oxachain']
+    state.listRows = [{ subscription_id: 10, chain: 'base', account_address: ACCOUNT, renew_status: 'enabled' }]
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.rows[0].funding).toBeNull()
   })
 
   it('getAccountFunding 抛错（链 RPC 故障）→ 该行 funding null，列表仍 200', async () => {
-    state.listRows = [{ subscription_id: 10, account_address: ACCOUNT }]
+    state.listRows = [{ subscription_id: 10, chain: 'oxachain', account_address: ACCOUNT }]
     state.fundingFail = true
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
@@ -279,6 +301,27 @@ describe('POST /billing/auto-renew/enable — 参数校验与成功', () => {
     const res = await request(app).post('/api/v1/billing/auto-renew/enable').set('X-Api-Key', 'actora_test').send(valid)
     expect(res.status).toBe(500)
   })
+
+  it('chain 透传 → createAutoRenew 收到 chain', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/enable')
+      .set('X-Api-Key', 'actora_test')
+      .send({ ...valid, chain: 'bsc' })
+    expect(res.status).toBe(200)
+    expect(state.createArgs).toMatchObject({ chain: 'bsc' })
+  })
+
+  it('未传 chain → createAutoRenew 收到 chain undefined（由服务层按 OxaChain 兜底）', async () => {
+    const res = await request(app).post('/api/v1/billing/auto-renew/enable').set('X-Api-Key', 'actora_test').send(valid)
+    expect(res.status).toBe(200)
+    expect(state.createArgs.chain).toBeUndefined()
+  })
+
+  it('createAutoRenew 抛 422（该链未部署 AA 栈）→ 映射 422', async () => {
+    state.createError = Object.assign(new Error('auto-renew is not available on this chain'), { status: 422 })
+    const res = await request(app).post('/api/v1/billing/auto-renew/enable').set('X-Api-Key', 'actora_test').send(valid)
+    expect(res.status).toBe(422)
+  })
 })
 
 describe('POST /billing/auto-renew/confirm — 签名格式与成功', () => {
@@ -302,10 +345,25 @@ describe('POST /billing/auto-renew/confirm — 签名格式与成功', () => {
     expect(res.body.receipt.success).toBe(true)
   })
 
-  it('confirmAutoRenew 抛错 → 500（固定 500，不做 status 映射）', async () => {
+  it('confirmAutoRenew 抛错（无 status）→ 500', async () => {
     state.confirmError = new Error('relay broadcast failed')
     const res = await request(app).post('/api/v1/billing/auto-renew/confirm').set('X-Api-Key', 'actora_test').send(valid)
     expect(res.status).toBe(500)
+  })
+
+  it('confirmAutoRenew 抛 422（该链未部署 AA 栈）→ 映射 422', async () => {
+    state.confirmError = Object.assign(new Error('auto-renew is not available on this chain'), { status: 422 })
+    const res = await request(app).post('/api/v1/billing/auto-renew/confirm').set('X-Api-Key', 'actora_test').send(valid)
+    expect(res.status).toBe(422)
+  })
+
+  it('chain 透传 → confirmAutoRenew 收到 chain', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/confirm')
+      .set('X-Api-Key', 'actora_test')
+      .send({ ...valid, chain: 'bsc' })
+    expect(res.status).toBe(200)
+    expect(state.confirmArgs).toMatchObject({ chain: 'bsc' })
   })
 })
 
@@ -332,6 +390,15 @@ describe('POST /billing/auto-renew/resume — 恢复', () => {
     state.resumeError = new Error('db down')
     const res = await request(app).post('/api/v1/billing/auto-renew/resume').set('X-Api-Key', 'actora_test').send({ agentId: 1, planId: 1 })
     expect(res.status).toBe(500)
+  })
+
+  it('chain 透传 → resumeAutoRenew 收到 chain', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/resume')
+      .set('X-Api-Key', 'actora_test')
+      .send({ agentId: 1, planId: 1, chain: 'bsc' })
+    expect(res.status).toBe(200)
+    expect(state.resumeArgs).toMatchObject({ chain: 'bsc' })
   })
 })
 
@@ -391,6 +458,15 @@ describe('POST /billing/auto-renew/revoke — 链上撤销（校验 + 兜底透�
     const res = await request(app).post('/api/v1/billing/auto-renew/revoke').set('X-Api-Key', 'actora_test').send(valid)
     expect(res.status).toBe(500)
   })
+
+  it('chain 透传 → revokeAutoRenew 收到 chain', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/revoke')
+      .set('X-Api-Key', 'actora_test')
+      .send({ ...valid, chain: 'bsc' })
+    expect(res.status).toBe(200)
+    expect(revokeAutoRenew).toHaveBeenCalledWith(expect.objectContaining({ chain: 'bsc' }))
+  })
 })
 
 describe('POST /billing/auto-renew/disable — 本地停用', () => {
@@ -410,5 +486,14 @@ describe('POST /billing/auto-renew/disable — 本地停用', () => {
     state.disableError = new Error('db down')
     const res = await request(app).post('/api/v1/billing/auto-renew/disable').set('X-Api-Key', 'actora_test').send({ agentId: 1, planId: 1 })
     expect(res.status).toBe(500)
+  })
+
+  it('chain 透传 → disableAutoRenew 收到 chain', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/disable')
+      .set('X-Api-Key', 'actora_test')
+      .send({ agentId: 1, planId: 1, chain: 'bsc' })
+    expect(res.status).toBe(200)
+    expect(state.disableArgs).toMatchObject({ chain: 'bsc' })
   })
 })

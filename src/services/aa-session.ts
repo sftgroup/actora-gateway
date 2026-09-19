@@ -38,15 +38,21 @@ import {
   AA_RELAY_PRODUCT,
   ESCROW_DEPOSIT_SELECTOR,
   SUBSCRIBE_SELECTOR,
+  aaChainSupported,
   aaPublicClient,
   estimateFees,
+  escrowFor,
   getAaChainConfig,
+  isAaChain,
   isAutoRenewEnabled,
   loadAaSdk,
   parsePolicy,
+  relayChainFor,
   relayRequest,
   stringifyPolicy,
   submitUserOp,
+  subscriptionManagerFor,
+  type AaChain,
 } from '../lib/aa-relay'
 import {
   ensureAccountDeployed,
@@ -61,14 +67,33 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 /** 续订轨道：chain = 链上 SubscriptionManager；x402 = escrow 充值 + 链下记账 */
 export type AutoRenewRail = 'chain' | 'x402'
 
+/** 默认续订链（既有客户端未传 chain 时的兼容值；行为与历史一致）。 */
+export const DEFAULT_AA_CHAIN: AaChain = 'oxachain'
+
 /**
- * escrow 金库地址（x402 轨道的续订目标）。
- * 与 services/x402.ts 的入账口径同源：优先专用 X402_ESCROW_ADDRESS，回退 AA_ESCROW_ADDRESS。
- * 会话创建（权限白名单 target）与续订引擎（UserOp call target）共用。
+ * 解析并校验目标链：
+ *   ① 必须是已知链（AA_CHAINS）；
+ *   ② 必须已部署 AA 栈（EntryPoint/Kernel/validator/session module 齐全）。
+ * 任一不满足 → 422 明确报错，**绝不回退到 OxaChain** —— 否则会在错误的链上
+ * 发起 UserOp / 按错误的链计费（多链下 subscription_id / plan_id 只在链内唯一）。
  */
-export function escrowAddress(): Address | null {
-  const addr = config.x402EscrowAddress || config.aaEscrowAddress
-  return addr ? (addr as Address) : null
+export function resolveAutoRenewChain(chain?: string): AaChain {
+  const c = chain ?? DEFAULT_AA_CHAIN
+  if (!isAaChain(c)) {
+    const err = new Error(`chain must be one of oxachain/bsc/ethereum/base (got '${c}')`) as Error & {
+      status?: number
+    }
+    err.status = 400
+    throw err
+  }
+  if (!aaChainSupported(c)) {
+    const err = new Error(
+      `auto-renew is not available on '${c}': AA infrastructure (EntryPoint / Kernel / validator / session module) is not configured`,
+    ) as Error & { status?: number }
+    err.status = 422
+    throw err
+  }
+  return c
 }
 
 /**
@@ -108,12 +133,13 @@ const OWNER_SELECTOR: Hex = toFunctionSelector('owner()')
 async function buildDisableUserOpDraft(
   accountAddress: string,
   sessionId: string,
+  chain: AaChain = DEFAULT_AA_CHAIN,
 ): Promise<{ op: any; userOpHash: string }> {
   const aa = await loadAaSdk()
-  const cfg = getAaChainConfig()
-  const fees = await estimateFees()
+  const cfg = getAaChainConfig(chain)
+  const fees = await estimateFees(chain)
   const draft = await aa.buildDisableSessionUserOp({
-    client: aaPublicClient(),
+    client: aaPublicClient(chain),
     chainConfig: cfg,
     account: accountAddress as Address,
     sessionId,
@@ -136,15 +162,18 @@ export async function revokeAutoRenew(p: {
   planId: number
   disableUserOpHash: string
   ownerSignature: string
+  /** 目标链（缺省 oxachain） */
+  chain?: string
   /** L12 残留兜底：登记表行被清空时由调用方回传 enable 响应里的 accountAddress/disableSessionId */
   accountAddress?: string
   sessionId?: string
 }): Promise<{ revoked: boolean; userOpHash: string; txHash: string | null }> {
   if (!isAutoRenewEnabled()) throw new Error('Auto-renew (ERC-4337) not enabled on this gateway')
+  const chain = resolveAutoRenewChain(p.chain)
   const { rows } = await getPool().query(
     `SELECT account_address, session_id FROM aa_auto_renew
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-    [p.subscriber.toLowerCase(), p.agentId, p.planId],
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+    [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   const row = rows[0]
   // DB 优先；登记表行缺失（历史残留场景）时回退到 enable 响应的兜底参数。
@@ -156,7 +185,7 @@ export async function revokeAutoRenew(p: {
     err.status = 404
     throw err
   }
-  const { op, userOpHash } = await buildDisableUserOpDraft(String(accountAddress), String(sessionId))
+  const { op, userOpHash } = await buildDisableUserOpDraft(String(accountAddress), String(sessionId), chain)
   if (userOpHash.toLowerCase() !== p.disableUserOpHash.toLowerCase()) {
     const err = new Error('session state changed since the revoke request was prepared — retry enable') as Error & {
       status?: number
@@ -170,7 +199,7 @@ export async function revokeAutoRenew(p: {
   const result = await relayRequest(
     '/v1/session/revoke',
     {
-      chain: config.aaRelayChain,
+      chain: relayChainFor(chain),
       account: accountAddress,
       owner: p.subscriber,
       sessionId,
@@ -184,10 +213,10 @@ export async function revokeAutoRenew(p: {
   const revoked = Boolean(result?.receipt?.success)
   if (revoked) {
     log.info(
-      `[aa-session] session revoked on-chain: sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${String(sessionId).slice(0, 10)}… op=${result?.userOpHash}`,
+      `[aa-session] session revoked on-chain: chain=${chain} sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${String(sessionId).slice(0, 10)}… op=${result?.userOpHash}`,
     )
   } else {
-    log.warn(`[aa-session] revoke op failed on-chain: sub=${p.subscriber} plan=${p.planId} account=${accountAddress} op=${result?.userOpHash}`)
+    log.warn(`[aa-session] revoke op failed on-chain: chain=${chain} sub=${p.subscriber} plan=${p.planId} account=${accountAddress} op=${result?.userOpHash}`)
   }
   return {
     revoked,
@@ -211,6 +240,11 @@ export interface CreateAutoRenewParams {
   planPriceWei?: string
   /** 续订轨道（缺省 'chain'） */
   rail?: AutoRenewRail
+  /**
+   * 订阅所在的链（缺省 'oxachain'）。**必须与订阅实际所在链一致**：
+   * subscription_id / plan_id 只在链内唯一，传错链会按别的链的价格计费。
+   */
+  chain?: string
 }
 
 /**
@@ -232,13 +266,23 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   if (!isAutoRenewEnabled()) throw new Error('Auto-renew (ERC-4337) not enabled on this gateway')
   const pool = getPool()
   const rail: AutoRenewRail = p.rail === 'x402' ? 'x402' : 'chain'
+  // 目标链：必须已部署 AA 栈（否则 422），且后面的所有查询都按它限定
+  const chain = resolveAutoRenewChain(p.chain)
+  // x402 的链下记账走 @0xinfrax/payments（其 ChainKey 仅 oxachain/sepolia）→
+  // 非 OxaChain 的 x402 会在错误的链上充值、却按另一条链记账，直接拒绝。
+  if (rail === 'x402' && chain !== 'oxachain') {
+    const err = new Error(`x402 rail is only supported on oxachain (got '${chain}')`) as Error & { status?: number }
+    err.status = 422
+    throw err
+  }
 
-  // ① 校验订阅归属 + 计划一致性（两条轨道的锚点表不同）
+  // ① 校验订阅归属 + 计划一致性（两条轨道的锚点表不同，且都**按链**限定 ——
+  //    多链下 subscription_id / plan_id 只在链内唯一）
   let currentFiatSubscriptionId: number | null = null
   if (rail === 'x402') {
     // App 内订阅的付款方是智能账户（escrow 事件的 user），而 JWT 主体是 owner EOA
     // → fiat_subscriptions.subscriber 两个归属都要接受（派生规则与 Agent 放行一致）
-    const predicted = await predictSmartAccount(p.subscriber)
+    const predicted = await predictSmartAccount(p.subscriber, chain)
     const subjects = [p.subscriber.toLowerCase(), ...(predicted ? [predicted] : [])]
     const subRes = await pool.query(
       `SELECT id, subscriber, agent_id, plan_id, status FROM fiat_subscriptions
@@ -256,11 +300,12 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     currentFiatSubscriptionId = Number(sub.id)
   } else {
     const subRes = await pool.query(
-      `SELECT subscription_id, agent_id, subscriber, status, amount_wei FROM chain_subscriptions WHERE subscription_id = $1`,
-      [p.subscriptionId],
+      `SELECT subscription_id, agent_id, subscriber, status, amount_wei
+       FROM chain_subscriptions WHERE subscription_id = $1 AND chain = $2`,
+      [p.subscriptionId, chain],
     )
     const sub = subRes.rows[0]
-    if (!sub) throw new Error(`subscription #${p.subscriptionId} not found`)
+    if (!sub) throw new Error(`subscription #${p.subscriptionId} not found on ${chain}`)
     if (String(sub.subscriber).toLowerCase() !== p.subscriber.toLowerCase()) {
       throw new Error('subscription does not belong to this wallet')
     }
@@ -268,11 +313,12 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     if (p.planPriceWei && sub.amount_wei !== p.planPriceWei) throw new Error('plan price mismatch (subscription vs provided)')
   }
   const planRes = await pool.query(
-    `SELECT plan_id, agent_id, price, active, pay_token FROM subscription_plans WHERE plan_id = $1`,
-    [p.planId],
+    `SELECT plan_id, agent_id, price, active, pay_token FROM subscription_plans
+     WHERE plan_id = $1 AND chain = $2`,
+    [p.planId, chain],
   )
   const plan = planRes.rows[0]
-  if (!plan || Number(plan.agent_id) !== p.agentId) throw new Error('plan not found for agent')
+  if (!plan || Number(plan.agent_id) !== p.agentId) throw new Error(`plan not found for agent on ${chain}`)
   if (!plan.active) throw new Error('plan is inactive')
   if (p.planPriceWei && String(plan.price) !== String(p.planPriceWei)) {
     throw new Error('plan price mismatch (plan vs provided)')
@@ -290,15 +336,15 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   // ② 预测智能账户地址（owner + salt 0 + kernel v3.0-beta，与 aa-relay 一致；
   //    ensureAccountDeployed 后续会复算并校验 relay 返回地址一致）
   const aa = await loadAaSdk()
-  const cfg = getAaChainConfig()
+  const cfg = getAaChainConfig(chain)
   const { factoryData } = aa.encodeKernelFactoryData(cfg, p.subscriber as Address, 0n, cfg.kernelVersion)
   const predictedAccount = (await aa.predictWithFactoryGetAddress(cfg, factoryData)) as string
 
   // ③ L12 自愈：账户链上已绑定旧 session（Kernel v3 单 session，enableSession
   //    覆盖被拒 → FailedOp AA23/AA24）。先返回撤销 draft 由前端签名上链，再重试
   //    enable。disable UserOp 推进 currentNonce，故必须在本次 digest 生成前撤销。
-  if (await hasOnChainSession(predictedAccount)) {
-    const oldSessionId = await resolveExistingSessionId(p.subscriber, p.agentId, p.planId, predictedAccount)
+  if (await hasOnChainSession(predictedAccount, chain)) {
+    const oldSessionId = await resolveExistingSessionId(p.subscriber, p.agentId, p.planId, predictedAccount, chain)
     if (!oldSessionId) {
       const err = new Error(
         'smart account has an existing on-chain session that cannot be auto-revoked — please contact support',
@@ -306,9 +352,9 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
       err.status = 409
       throw err
     }
-    const { userOpHash } = await buildDisableUserOpDraft(predictedAccount, oldSessionId)
+    const { userOpHash } = await buildDisableUserOpDraft(predictedAccount, oldSessionId, chain)
     log.info(
-      `[aa-session] on-chain session residue detected — revoke first: sub=${p.subscriber} account=${predictedAccount} session=${oldSessionId.slice(0, 10)}…`,
+      `[aa-session] on-chain session residue detected — revoke first: chain=${chain} sub=${p.subscriber} account=${predictedAccount} session=${oldSessionId.slice(0, 10)}…`,
     )
     return {
       needsSessionRevoke: true,
@@ -327,13 +373,14 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   // ④ aa-relay 创建 session（生成 session key + 策略落库 + 预测账户地址）
   //    续订调用目标按轨道选择：chain → SubscriptionManager.subscribe(planId)；
   //    x402 → InfraXEscrow.deposit()（充值一期价格，网关按 Deposited 事件记账续期）。
+  //    两者都**按链**解析，不再硬编码 OxaChain（多链下地址与价格都逐链不同）。
   const now = Math.floor(Date.now() / 1000)
   const validUntil = now + config.aaAutoRenewSessionDays * 86400
   const priceWei = BigInt(planPriceWei)
-  const sm = config.subscriptionManagerOxaChain as Address
-  const escrow = escrowAddress()
+  const sm = subscriptionManagerFor(chain)
+  const escrow = escrowFor(chain)
   if (rail === 'x402' && !escrow) {
-    throw new Error('x402 escrow address is not configured (X402_ESCROW_ADDRESS / AA_ESCROW_ADDRESS missing)')
+    throw new Error(`x402 escrow address is not configured on '${chain}' (X402_ESCROW_ADDRESS_<CHAIN> missing)`)
   }
   const renewTarget: Address = rail === 'x402' ? (escrow as Address) : sm
   const renewSelector: Hex = rail === 'x402' ? ESCROW_DEPOSIT_SELECTOR : SUBSCRIBE_SELECTOR
@@ -356,7 +403,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     },
   ]
   const relay = await relayRequest('/v1/session', {
-    chain: config.aaRelayChain,
+    chain: relayChainFor(chain),
     product: AA_RELAY_PRODUCT,
     owner: p.subscriber,
     permissions,
@@ -368,7 +415,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const sessionKey = relay.sessionKey as string
 
   // ⑤ 部署智能账户（digest 依赖已部署账户的 currentNonce）
-  const accountDeployed = await ensureAccountDeployed(accountAddress as Address, p.subscriber as Address)
+  const accountDeployed = await ensureAccountDeployed(accountAddress as Address, p.subscriber as Address, chain)
 
   // ⑥ 重建 policy + 构造 ENABLE draft → digest（owner 需签名）
   const policy = {
@@ -380,25 +427,25 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     permissions,
   }
   const draft = await aa.buildEnableSessionUserOp({
-    client: aaPublicClient(),
+    client: aaPublicClient(chain),
     chainConfig: cfg,
     account: accountAddress as Address,
     policy,
     benignCall: { target: sm, value: 0n, data: OWNER_SELECTOR },
-    gas: { ...AA_GAS, ...(await estimateFees()) },
+    gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
 
-  // ⑦ 登记 aa_auto_renew（pending，待用户签名确认；重复开启时覆盖为最新 session）
+  // ⑦ 登记 aa_auto_renew（pending，待用户签名确认；同一 (链, 套餐) 重复开启时覆盖为最新 session）
   //    current_subscription_id / current_fiat_subscription_id 按轨道二选一（另一个置 NULL，
   //    避免 listAutoRenew 的 LEFT JOIN 命中错误轨道的锚点表）。
   const encKey = encryptApiKey(sessionKey, config.masterEncryptionKey)
   await pool.query(
     `INSERT INTO aa_auto_renew
-       (subscriber, agent_id, plan_id, account_address, current_subscription_id, rail,
+       (subscriber, agent_id, plan_id, chain, account_address, current_subscription_id, rail,
         current_fiat_subscription_id, session_id, session_signer, session_key_enc,
         policy_json, renew_status, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'pending',NOW())
-     ON CONFLICT (subscriber, agent_id, plan_id) DO UPDATE SET
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'pending',NOW())
+     ON CONFLICT (subscriber, agent_id, plan_id, chain) DO UPDATE SET
        account_address = EXCLUDED.account_address,
        current_subscription_id = EXCLUDED.current_subscription_id,
        rail = EXCLUDED.rail,
@@ -415,6 +462,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
       p.subscriber.toLowerCase(),
       p.agentId,
       p.planId,
+      chain,
       accountAddress.toLowerCase(),
       rail === 'chain' ? p.subscriptionId : null,
       rail,
@@ -426,7 +474,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     ],
   )
   log.info(
-    `[aa-session] session created: rail=${rail} sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
+    `[aa-session] session created: rail=${rail} chain=${chain} sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
   )
 
   return {
@@ -445,6 +493,11 @@ export interface ConfirmAutoRenewParams {
   planId: number
   /** 前端对 digest 的裸 ECDSA 签名（eth_sign 语义，65 字节） */
   ownerSignature: string
+  /**
+   * 订阅所在的链（缺省 'oxachain'）。**必须与 enable 时传的 chain 一致**：
+   * 重建 draft 时若链不同，合约地址/链 id 变化 → draft 与用户签名的 digest 失配（409）。
+   */
+  chain?: string
 }
 
 /** confirm：服务端重建 draft + session key 签 userOpHash → aa-relay 上链授权 */
@@ -454,29 +507,31 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   receiptSuccess: boolean
 }> {
   if (!isAutoRenewEnabled()) throw new Error('Auto-renew (ERC-4337) not enabled on this gateway')
+  const chain = resolveAutoRenewChain(p.chain)
   const pool = getPool()
   const { rows } = await pool.query(
     `SELECT account_address, session_id, session_signer, session_key_enc, policy_json
      FROM aa_auto_renew
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND renew_status = 'pending'
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4 AND renew_status = 'pending'
      ORDER BY updated_at DESC LIMIT 1`,
-    [p.subscriber.toLowerCase(), p.agentId, p.planId],
+    [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   if (!rows[0]) throw new Error('no pending auto-renew session (call enable first)')
   const row = rows[0]
 
   const aa = await loadAaSdk()
-  const cfg = getAaChainConfig()
+  const cfg = getAaChainConfig(chain)
   const policy = parsePolicy(row.policy_json)
   const draft = await aa.buildEnableSessionUserOp({
-    client: aaPublicClient(),
+    client: aaPublicClient(chain),
     chainConfig: cfg,
     account: row.account_address as Address,
     policy,
     // 与 createAutoRenew 一致的良性调用（白名单含 owner() 条目），否则重建的
     // UserOp 执行调用不在白名单 → FailedOp AA24；digest 亦因 callData 不同而失配。
-    benignCall: { target: config.subscriptionManagerOxaChain as Address, value: 0n, data: OWNER_SELECTOR },
-    gas: { ...AA_GAS, ...(await estimateFees()) },
+    // target 必须与 enable 时同一链的 SubscriptionManager（链不同地址不同）。
+    benignCall: { target: subscriptionManagerFor(chain), value: 0n, data: OWNER_SELECTOR },
+    gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
   const sessionKey = decryptApiKey(row.session_key_enc, config.masterEncryptionKey)
   const agentSigner = new aa.PrivateKeySigner(sessionKey)
@@ -489,26 +544,26 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   }
   const op = await aa.signEnableUserOp({ chainConfig: cfg, draft, ownerSigner, agentSigner })
   // 异步提交 + 轮询（wait:false → 202 + userOpHash），解耦 enable 长连接（infraX REQ-3 口径）
-  const result = await submitUserOp(op, { pollMs: 150_000 })
+  const result = await submitUserOp(op, { pollMs: 150_000, chain })
 
   const receiptSuccess = result.status === 'confirmed' && Boolean(result.receipt?.success)
   if (receiptSuccess) {
     await pool.query(
       `UPDATE aa_auto_renew SET renew_status = 'enabled', last_renew_err = NULL,
          renew_fail_count = 0, paused_reason = NULL, paused_at = NULL, updated_at = NOW()
-       WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-      [p.subscriber.toLowerCase(), p.agentId, p.planId],
+       WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+      [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
     )
-    log.info(`[aa-session] enabled: sub=${p.subscriber} plan=${p.planId} op=${result?.userOpHash}`)
+    log.info(`[aa-session] enabled: chain=${chain} sub=${p.subscriber} plan=${p.planId} op=${result?.userOpHash}`)
   } else {
     // 链上授权失败：保持 pending 允许用户重签；记录原因便于前端展示
     const reason = `enable UserOp failed on-chain (op=${result?.userOpHash ?? 'n/a'})`
     await pool.query(
       `UPDATE aa_auto_renew SET last_renew_err = $1, updated_at = NOW()
-       WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4`,
-      [reason, p.subscriber.toLowerCase(), p.agentId, p.planId],
+       WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4 AND chain = $5`,
+      [reason, p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
     )
-    log.warn(`[aa-session] enable failed: sub=${p.subscriber} plan=${p.planId} → ${reason}`)
+    log.warn(`[aa-session] enable failed: chain=${chain} sub=${p.subscriber} plan=${p.planId} → ${reason}`)
   }
   return {
     userOpHash: result?.userOpHash as string,
@@ -521,6 +576,8 @@ export interface DisableAutoRenewParams {
   subscriber: string
   agentId: number
   planId: number
+  /** 订阅所在的链（缺省 'oxachain'）；必须与 enable 时一致，否则查不到登记行（404） */
+  chain?: string
 }
 
 /** disable：本地停用（后续不再续订）。同时构造链上撤销 draft（disableUserOpHash），
@@ -531,11 +588,12 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
   accountAddress?: string
   sessionId?: string
 }> {
+  const chain = resolveAutoRenewChain(p.chain)
   const pool = getPool()
   const { rows } = await pool.query(
     `SELECT account_address, session_id FROM aa_auto_renew
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-    [p.subscriber.toLowerCase(), p.agentId, p.planId],
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+    [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   if (!rows[0]) {
     const err = new Error('auto-renew not registered for this plan') as Error & { status?: number }
@@ -545,8 +603,8 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
   await pool.query(
     `UPDATE aa_auto_renew SET renew_status = 'disabled', disabled_at = NOW(), updated_at = NOW(),
        renew_fail_count = 0, paused_reason = NULL, paused_at = NULL
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-    [p.subscriber.toLowerCase(), p.agentId, p.planId],
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+    [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   let disableCallData: string | undefined
   let disableUserOpHash: string | undefined
@@ -554,7 +612,7 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
   const sessionId = rows[0].session_id ? String(rows[0].session_id) : undefined
   try {
     const relay = await relayRequest('/v1/session/disable', {
-      chain: config.aaRelayChain,
+      chain: relayChainFor(chain),
       product: AA_RELAY_PRODUCT,
       account: rows[0].account_address,
       sessionId: rows[0].session_id,
@@ -562,20 +620,20 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
     disableCallData = relay?.disableCallData
     // 链上撤销 draft：owner 签名后调 POST /billing/auto-renew/revoke 上链
     if (accountAddress && sessionId) {
-      const draft = await buildDisableUserOpDraft(accountAddress, sessionId)
+      const draft = await buildDisableUserOpDraft(accountAddress, sessionId, chain)
       disableUserOpHash = draft.userOpHash
     }
   } catch {
     // 本地停用已生效；链上撤销需要 owner 签名上链，可后续处理
   }
-  log.info(`[aa-session] disabled: sub=${p.subscriber} plan=${p.planId}`)
+  log.info(`[aa-session] disabled: chain=${chain} sub=${p.subscriber} plan=${p.planId}`)
   return { disableCallData, disableUserOpHash, accountAddress, sessionId }
 }
 
 /** status：用户的自动续订登记列表（含订阅/计划/资金视图，供前端展示与充值引导） */
 export async function listAutoRenew(subscriber: string): Promise<any[]> {
   const { rows } = await getPool().query(
-    `SELECT ar.agent_id, ar.plan_id, ar.account_address, ar.current_subscription_id, ar.rail,
+    `SELECT ar.agent_id, ar.plan_id, ar.chain, ar.account_address, ar.current_subscription_id, ar.rail,
             ar.current_fiat_subscription_id,
             ar.session_id, ar.session_signer, ar.renew_status, ar.renew_count,
             ar.renew_fail_count, ar.paused_reason, ar.paused_at,
@@ -585,9 +643,11 @@ export async function listAutoRenew(subscriber: string): Promise<any[]> {
             fs.period AS fiat_period,
             sp.price AS plan_price, sp.period AS plan_period
      FROM aa_auto_renew ar
-     LEFT JOIN chain_subscriptions cs ON cs.subscription_id = ar.current_subscription_id
+     LEFT JOIN chain_subscriptions cs
+       ON cs.subscription_id = ar.current_subscription_id AND cs.chain = ar.chain
      LEFT JOIN fiat_subscriptions fs ON fs.id = ar.current_fiat_subscription_id
-     LEFT JOIN subscription_plans sp ON sp.plan_id = ar.plan_id
+     LEFT JOIN subscription_plans sp
+       ON sp.plan_id = ar.plan_id AND sp.chain = ar.chain
      WHERE ar.subscriber = $1
      ORDER BY ar.updated_at DESC`,
     [subscriber.toLowerCase()],

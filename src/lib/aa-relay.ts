@@ -3,19 +3,159 @@
 // ---------------------------------------------------------------------------
 // 自动续订（ERC-4337）所有模块共用的低层能力：
 //   - @0xinfrax/aa-sdk 动态加载（ESM-only，gateway 为 CJS）
-//   - oxachain Kernel v3 AA 链配置（getAaChainConfig）
+//   - **按链**的 Kernel v3 AA 链配置（getAaChainConfig(chain)）+ 能力门禁
+//     （aaChainSupported）—— 未部署 AA 栈的链明确报错，绝不回退到 OxaChain
+//   - **按链**的续订目标解析（subscriptionManagerFor / escrowFor）
 //   - aa-relay HTTP 调用（relayRequest，X-API-Key 鉴权）
 //   - EIP-1559 fee 估算（estimateFees，失败兜底）
 //   - session policy 编解码（parsePolicy / stringifyPolicy）
 // 本模块为纯工具层，不触碰 DB / 不承载业务状态，供 aa-account /
 // aa-session / aa-renewal 复用。
+//
+// ⚠️ 多链背景：subscription_id / plan_id 只在**链内**唯一（migration 035 把
+//   subscription_plans / chain_subscriptions 主键改成 (chain, …)）。生产实测
+//   subscription_id=1 同时存在于 base/bsc/oxachain，plan_id=1 三链价格差 10 倍。
+//   故所有与订阅/套餐相关的解析都必须带链，见 services/aa-session 与 aa-renewal。
 // ---------------------------------------------------------------------------
 
 import { createPublicClient, http, toFunctionSelector, type Address, type Hex } from 'viem'
 import { config } from '../config'
+import { CHAINS } from '../services/chain-config'
 
 /** aa-relay 服务维度标识（session store / 计费按 product 隔离） */
 export const AA_RELAY_PRODUCT = 'actora-auto-renew'
+
+/** 自动续订的目标链集合（= 市场链；sepolia 仅合约测试，不开放自动续订）。 */
+export const AA_CHAINS = ['oxachain', 'bsc', 'ethereum', 'base'] as const
+export type AaChain = (typeof AA_CHAINS)[number]
+
+export function isAaChain(v: unknown): v is AaChain {
+  return typeof v === 'string' && (AA_CHAINS as readonly string[]).includes(v)
+}
+
+const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+
+/** 一条链的 AA 栈（EntryPoint v0.7 + Kernel v3 三件套 + RPC/chainId）。 */
+interface AaStack {
+  chainId: number
+  rpcUrl: string
+  entryPoint: string
+  kernelFactory: string
+  kernelImplementation: string
+  ecdsaValidator: string
+  sessionModule: string
+}
+
+/**
+ * 各链 AA 栈。OxaChain 已部署（生产地址来自 infraX AA_SDK_TECH_DESIGN §8.3）；
+ * bsc/ethereum/base 由 `AA_<CHAIN>_*` 环境变量提供，**留空即该链不可用**。
+ * 要放开一条链：补齐 EntryPoint/Kernel/validator/session module 地址 +
+ * 该链的 relay（AA_RELAY_CHAIN 需支持多链）+ 智能账户 gas 与 escrow 金库。
+ */
+const AA_STACKS: Record<AaChain, AaStack> = {
+  oxachain: {
+    chainId: config.chainIdOxaChain,
+    rpcUrl: config.rpcUrlOxaChain,
+    entryPoint: config.aaEntryPointOxaChain,
+    kernelFactory: config.aaKernelFactoryOxaChain,
+    kernelImplementation: config.aaKernelImplementationOxaChain,
+    ecdsaValidator: config.aaEcdsaValidatorOxaChain,
+    sessionModule: config.aaSessionModuleOxaChain,
+  },
+  bsc: { chainId: config.chainIdBsc, rpcUrl: config.rpcUrlBsc, ...config.aaStackBsc },
+  ethereum: { chainId: config.chainIdEthereum, rpcUrl: config.rpcUrlEthereum, ...config.aaStackEthereum },
+  base: { chainId: config.chainIdBase, rpcUrl: config.rpcUrlBase, ...config.aaStackBase },
+}
+
+/** 该链是否具备 AA 能力（EntryPoint/Kernel/validator/session module 四项齐全）。 */
+export function aaChainSupported(chain: string): boolean {
+  if (!isAaChain(chain)) return false
+  const s = AA_STACKS[chain]
+  return Boolean(
+    s.entryPoint && s.kernelFactory && s.kernelImplementation && s.ecdsaValidator && s.sessionModule,
+  )
+}
+
+/** 取该链的 AA 栈；未知链或未部署 AA 栈的链**抛错**（不静默回退到 OxaChain）。 */
+function requireAaStack(chain: string): AaStack {
+  if (!isAaChain(chain)) {
+    throw new Error(`unknown chain '${chain}' (expected one of ${AA_CHAINS.join('/')})`)
+  }
+  if (!aaChainSupported(chain)) {
+    throw new Error(
+      `auto-renew is not available on '${chain}': AA infrastructure (EntryPoint / Kernel / validator / session module) is not configured`,
+    )
+  }
+  return AA_STACKS[chain]
+}
+
+/**
+ * 该链的 SubscriptionManager —— chain 轨道的会话白名单 target 与续订 UserOp 目标。
+ * 地址取 chain-config 的单一来源（`SUBSCRIPTION_MANAGER_*`）。
+ */
+export function subscriptionManagerFor(chain: string): Address {
+  requireAaStack(chain)
+  const addr = CHAINS[chain as AaChain].subscriptionManager
+  if (!addr || addr.toLowerCase() === ZERO_ADDRESS) {
+    throw new Error(`SubscriptionManager is not configured on '${chain}'`)
+  }
+  return addr as Address
+}
+
+/**
+ * 该链的 escrow 金库 —— x402 轨道的续订目标（充值一期价格，网关按 Deposited
+ * 事件记账续期）。与 services/x402.ts 的入账口径同源：OxaChain 沿用
+ * X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS），其余链需显式配置
+ * X402_ESCROW_ADDRESS_<CHAIN>；未配置返回 null ⇒ 该链不能用 x402 轨道。
+ */
+export function escrowFor(chain: string): Address | null {
+  const addr =
+    chain === 'oxachain'
+      ? config.x402EscrowAddress || config.aaEscrowAddress
+      : chain === 'bsc'
+        ? config.x402EscrowAddressBsc
+        : chain === 'ethereum'
+          ? config.x402EscrowAddressEthereum
+          : chain === 'base'
+            ? config.x402EscrowAddressBase
+            : ''
+  return addr ? (addr as Address) : null
+}
+
+/**
+ * 该链的**AA 服务费金库**（relay A-10 计费，aa-funding 的资金预检项之一）。
+ * OxaChain 用既有 AA_ESCROW_ADDRESS；其余链需显式配置 AA_RELAY_ESCROW_<CHAIN>，
+ * 未配置返回 null（该链的资金预检按不可用处理）。
+ */
+export function relayEscrowFor(chain: string): Address | null {
+  const addr =
+    chain === 'oxachain'
+      ? config.aaEscrowAddress
+      : chain === 'bsc'
+        ? config.aaRelayEscrowBsc
+        : chain === 'ethereum'
+          ? config.aaRelayEscrowEthereum
+          : chain === 'base'
+            ? config.aaRelayEscrowBase
+            : ''
+  return addr ? (addr as Address) : null
+}
+
+/** 各链原生币符号（部署智能账户时的 chain 对象用）。 */
+export const NATIVE_SYMBOL: Record<AaChain, string> = {
+  oxachain: 'OXA',
+  bsc: 'BNB',
+  ethereum: 'ETH',
+  base: 'ETH',
+}
+
+/**
+ * aa-relay 的 chain 标识。既有部署以 AA_RELAY_CHAIN 指定（= oxachain）；
+ * 其余链按链名传参（要求 relay 侧支持该链）。
+ */
+export function relayChainFor(chain: string): string {
+  return chain === 'oxachain' ? config.aaRelayChain : chain
+}
 
 /** SubscriptionManager.subscribe(uint256) selector（会话策略 target 与续订 UserOp 共用） */
 export const SUBSCRIBE_SELECTOR: Hex = toFunctionSelector('subscribe(uint256)')
@@ -48,25 +188,26 @@ export function isAutoRenewEnabled(): boolean {
   return config.aaAutoRenewEnabled && Boolean(config.aaRelayUrl && config.aaRelayApiKey)
 }
 
-/** oxachain Kernel v3 AA 栈（生产地址来自 infraX AA_SDK_TECH_DESIGN §8.3） */
-export function getAaChainConfig(): any {
+/** 按链的 Kernel v3 AA 链配置（默认 OxaChain，保持既有调用点行为不变）。 */
+export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
+  const s = requireAaStack(chain)
   return {
     network: 'evm',
-    chainId: config.chainIdOxaChain,
+    chainId: s.chainId,
     entryPointVersion: '0.7',
-    entryPoint: config.aaEntryPointOxaChain as Address,
-    rpcUrl: config.rpcUrlOxaChain,
+    entryPoint: s.entryPoint as Address,
+    rpcUrl: s.rpcUrl,
     kernelVersion: '0.3.0-beta', // 链上实现为 Kernel v3.0-beta（initialize 4 参数 0x12af322c，eth_call 实证；0.3.1 的 5 参数编码会 revert）
-    kernelFactory: config.aaKernelFactoryOxaChain as Address,
-    kernelImplementation: config.aaKernelImplementationOxaChain as Address,
-    sessionModule: config.aaSessionModuleOxaChain as Address,
-    validatorAddress: config.aaEcdsaValidatorOxaChain as Address,
+    kernelFactory: s.kernelFactory as Address,
+    kernelImplementation: s.kernelImplementation as Address,
+    sessionModule: s.sessionModule as Address,
+    validatorAddress: s.ecdsaValidator as Address,
     bundlers: [],
   }
 }
 
-export function aaPublicClient() {
-  return createPublicClient({ transport: http(config.rpcUrlOxaChain) })
+export function aaPublicClient(chain: AaChain = 'oxachain') {
+  return createPublicClient({ transport: http(requireAaStack(chain).rpcUrl) })
 }
 
 /** aa-relay 统一调用（X-API-Key 鉴权；code!==0 或非 2xx 抛错）。
@@ -105,10 +246,10 @@ export interface UserOpSubmission {
 }
 export async function submitUserOp(
   op: any,
-  opts: { pollMs?: number; pollIntervalMs?: number } = {},
+  opts: { pollMs?: number; pollIntervalMs?: number; chain?: AaChain } = {},
 ): Promise<UserOpSubmission> {
-  const { pollMs = 150_000, pollIntervalMs = 5_000 } = opts
-  const res = await relayRequest('/v1/userops', { chain: config.aaRelayChain, op, wait: false }, 30_000)
+  const { pollMs = 150_000, pollIntervalMs = 5_000, chain = 'oxachain' } = opts
+  const res = await relayRequest('/v1/userops', { chain: relayChainFor(chain), op, wait: false }, 30_000)
   const userOpHash: string = res?.userOpHash ?? res?.opHash
   if (!userOpHash) throw new Error(`aa-relay /v1/userops (wait:false) returned no userOpHash: ${JSON.stringify(res)}`)
   let status: UserOpSubmission['status'] =
@@ -124,11 +265,13 @@ export async function submitUserOp(
   return { userOpHash, status, receipt }
 }
 
-/** EIP-1559 fee 估算（失败用兜底，不阻断流程） */
-export async function estimateFees(): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
+/** EIP-1559 fee 估算（失败用兜底，不阻断流程）—— 按链取 gas 市场。 */
+export async function estimateFees(
+  chain: AaChain = 'oxachain',
+): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
   try {
     const aa = await loadAaSdk()
-    return await aa.estimateFeesPerGas(getAaChainConfig())
+    return await aa.estimateFeesPerGas(getAaChainConfig(chain))
   } catch {
     return { ...DEFAULT_FEE }
   }

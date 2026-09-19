@@ -28,13 +28,16 @@ import {
   SUBSCRIBE_SELECTOR,
   aaPublicClient,
   estimateFees,
+  escrowFor,
   getAaChainConfig,
   isAutoRenewEnabled,
   loadAaSdk,
   parsePolicy,
   submitUserOp,
+  subscriptionManagerFor,
+  type AaChain,
 } from '../lib/aa-relay'
-import { escrowAddress, type AutoRenewRail } from './aa-session'
+import { resolveAutoRenewChain, type AutoRenewRail } from './aa-session'
 import { getAccountFunding } from './aa-account'
 import { paymentsBridge } from './payments-bridge'
 import { verifyAndCredit } from './x402'
@@ -47,6 +50,15 @@ const ESCROW_DEPOSIT_ABI = parseAbi(['function deposit() payable'])
 /** 登记的续订轨道（缺省/未知值一律按链上轨道处理，与 migration 037 默认值一致） */
 function rowRail(row: any): AutoRenewRail {
   return row?.rail === 'x402' ? 'x402' : 'chain'
+}
+
+/**
+ * 登记行所在链（迁移 038 起 `aa_auto_renew.chain` NOT NULL DEFAULT 'oxachain'）。
+ * 用 resolveAutoRenewChain 而非直接取值：未部署 AA 栈的链会让它抛 422 —— 扫描层
+ * 捕获后按 fatal 暂停（绝不回退 OxaChain，否则会在错误的链上扣费）。
+ */
+function rowChain(row: any): AaChain {
+  return resolveAutoRenewChain(row?.chain)
 }
 
 /** 续订提交冷却（ms）：防止收据确认前 / indexer 指针前移前对同一期重复提交 */
@@ -139,6 +151,7 @@ export async function resolveCurrentSubscription(
   accountAddress: string,
   currentSubscriptionId?: number | null,
   rail: AutoRenewRail = 'chain',
+  chain: AaChain = 'oxachain',
 ): Promise<{ subscription: any; pointerMoved?: number } | null> {
   if (rail === 'x402') {
     return resolveCurrentFiatSubscription(subscriber, agentId, accountAddress, currentSubscriptionId)
@@ -146,19 +159,22 @@ export async function resolveCurrentSubscription(
   const pool = getPool()
   const subjects = [subscriber.toLowerCase(), accountAddress.toLowerCase()]
   // ① 指针优先：指针指向的订阅仍 active → 若无更新订阅则直接使用
+  //    **按链限定**：subscription_id 只在链内唯一（035 后 PK 含 chain），
+  //    不带链会把别的链的同号订阅当成自己的 → 错价续订。
   if (currentSubscriptionId) {
     const { rows } = await pool.query(
       `SELECT subscription_id, status, started_at, expires_at, amount_wei
-       FROM chain_subscriptions WHERE subscription_id = $1`,
-      [currentSubscriptionId],
+       FROM chain_subscriptions WHERE subscription_id = $1 AND chain = $2`,
+      [currentSubscriptionId, chain],
     )
     if (rows[0] && Number(rows[0].status) === 1) {
       const newer = await pool.query(
         `SELECT subscription_id, status, started_at, expires_at, amount_wei
          FROM chain_subscriptions
-         WHERE LOWER(subscriber) IN ($1, $2) AND agent_id = $3 AND subscription_id > $4 AND status IN (1,2)
+         WHERE LOWER(subscriber) IN ($1, $2) AND agent_id = $3 AND chain = $4
+           AND subscription_id > $5 AND status IN (1,2)
          ORDER BY subscription_id DESC LIMIT 1`,
-        [...subjects, agentId, currentSubscriptionId],
+        [...subjects, agentId, chain, currentSubscriptionId],
       )
       if (newer.rows[0]) {
         // 已有更新的订阅（自动续订产生，归属智能账户）→ 前移指针
@@ -171,9 +187,9 @@ export async function resolveCurrentSubscription(
   const { rows } = await pool.query(
     `SELECT subscription_id, status, started_at, expires_at, amount_wei
      FROM chain_subscriptions
-     WHERE LOWER(subscriber) IN ($1, $2) AND agent_id = $3 AND status IN (1,2)
+     WHERE LOWER(subscriber) IN ($1, $2) AND agent_id = $3 AND chain = $4 AND status IN (1,2)
      ORDER BY subscription_id DESC LIMIT 1`,
-    [...subjects, agentId],
+    [...subjects, agentId, chain],
   )
   const sub = rows[0] ?? null
   if (!sub) return null
@@ -181,16 +197,24 @@ export async function resolveCurrentSubscription(
   return { subscription: sub, pointerMoved }
 }
 
-/** 暂停续订（失败护栏）：扫描只处理 enabled 行，暂停后不再骚扰重试；用户充值后 resume */
-async function pauseAutoRenew(subscriber: string, agentId: number, planId: number, reason: string): Promise<void> {
+/** 暂停续订（失败护栏）：扫描只处理 enabled 行，暂停后不再骚扰重试；用户充值后 resume。
+ *  chain 此处只是**登记行定位键**（PK 含 chain），故类型为 string —— 未部署 AA 栈的链
+ *  也要能精确暂停自己的那一行，不能因能力门禁而漏停。 */
+async function pauseAutoRenew(
+  subscriber: string,
+  agentId: number,
+  planId: number,
+  chain: string,
+  reason: string,
+): Promise<void> {
   await getPool().query(
     `UPDATE aa_auto_renew SET renew_status = 'paused', paused_reason = $1, paused_at = NOW(), updated_at = NOW()
-     WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4`,
-    [reason, subscriber.toLowerCase(), agentId, planId],
+     WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4 AND chain = $5`,
+    [reason, subscriber.toLowerCase(), agentId, planId, chain],
   )
   autoRenewStats.pausedCount++
-  await sendAlert(`auto-renew paused (${subscriber}:${agentId}:${planId})`, { reason })
-  log.warn(`[aa-renewal] paused ${subscriber}:${agentId}:${planId} → ${reason}`)
+  await sendAlert(`auto-renew paused (${subscriber}:${agentId}:${planId}:${chain})`, { reason })
+  log.warn(`[aa-renewal] paused ${subscriber}:${agentId}:${planId}:${chain} → ${reason}`)
 }
 
 /**
@@ -203,44 +227,52 @@ async function markRenewError(
   subscriber: string,
   agentId: number,
   planId: number,
+  chain: string,
   err: string,
   opts: { fatal?: boolean } = {},
 ): Promise<void> {
   const pool = getPool()
   if (opts.fatal) {
-    await pauseAutoRenew(subscriber, agentId, planId, err)
+    await pauseAutoRenew(subscriber, agentId, planId, chain, err)
     return
   }
   const { rows } = await pool.query(
     `UPDATE aa_auto_renew SET last_renew_err = $1, last_renew_at = NULL,
        renew_fail_count = renew_fail_count + 1, updated_at = NOW()
-     WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4
+     WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4 AND chain = $5
      RETURNING renew_fail_count, renew_status`,
-    [err, subscriber.toLowerCase(), agentId, planId],
+    [err, subscriber.toLowerCase(), agentId, planId, chain],
   )
-  log.warn(`[aa-renewal] ${subscriber}:${agentId}:${planId} → ${err}`)
+  log.warn(`[aa-renewal] ${subscriber}:${agentId}:${planId}:${chain} → ${err}`)
   const row = rows[0]
   if (row && row.renew_status !== 'paused' && Number(row.renew_fail_count) >= config.aaRenewMaxFailCount) {
-    await pauseAutoRenew(subscriber, agentId, planId, `连续失败 ${row.renew_fail_count} 次：${err}`)
+    await pauseAutoRenew(subscriber, agentId, planId, chain, `连续失败 ${row.renew_fail_count} 次：${err}`)
   }
 }
 
 /** resume：用户充值后恢复被暂停的自动续订（重置失败计数） */
-export async function resumeAutoRenew(p: { subscriber: string; agentId: number; planId: number }): Promise<void> {
+export async function resumeAutoRenew(p: {
+  subscriber: string
+  agentId: number
+  planId: number
+  /** 订阅所在的链（缺省 'oxachain'） */
+  chain?: string
+}): Promise<void> {
+  const chain = resolveAutoRenewChain(p.chain)
   const pool = getPool()
   const { rows } = await pool.query(
     `UPDATE aa_auto_renew SET renew_status = 'enabled', paused_reason = NULL, paused_at = NULL,
        renew_fail_count = 0, last_renew_err = NULL, updated_at = NOW()
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND renew_status = 'paused'
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4 AND renew_status = 'paused'
      RETURNING plan_id`,
-    [p.subscriber.toLowerCase(), p.agentId, p.planId],
+    [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   if (!rows[0]) {
     const err = new Error('no paused auto-renew to resume (call enable first)') as Error & { status?: number }
     err.status = 404
     throw err
   }
-  log.info(`[aa-renewal] resumed: sub=${p.subscriber} plan=${p.planId}`)
+  log.info(`[aa-renewal] resumed: chain=${chain} sub=${p.subscriber} plan=${p.planId}`)
 }
 
 /**
@@ -256,6 +288,7 @@ export async function resumeAutoRenew(p: { subscriber: string; agentId: number; 
 export async function watchFunding(
   row: any,
   nowSec: number,
+  chain: AaChain,
 ): Promise<{ alerted: boolean; shortages: string[] } | null> {
   const pool = getPool()
   const { subscriber, agent_id: agentId, plan_id: planId } = row
@@ -266,6 +299,7 @@ export async function watchFunding(
     row.account_address,
     row.current_subscription_id,
     rail,
+    chain,
   )
   if (!resolved) return null
   const expiresAt = Number(resolved.subscription.expires_at ?? 0)
@@ -274,7 +308,7 @@ export async function watchFunding(
   // ② 已进入续订窗口 → 交给 renewOne 的资金预检（此处跳过，避免与失败护栏重复）
   if (expiresAt <= nowSec + config.aaAutoRenewWindowSec) return null
   // ③ 资金检查（统一判定，escrow 留 2× 余量 + 要求 native ≥ 订阅价）
-  const funding = await getAccountFunding(row.account_address)
+  const funding = await getAccountFunding(row.account_address, chain)
   const priceWei = BigInt(resolved.subscription.amount_wei ?? 0)
   const shortages = checkFundingSufficiency(
     funding,
@@ -286,15 +320,15 @@ export async function watchFunding(
   // ④ 告警节流：距上次告警 < 最小间隔 → 跳过
   const { rows } = await pool.query(
     `SELECT last_funding_alert_at FROM aa_auto_renew
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-    [subscriber.toLowerCase(), agentId, planId],
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+    [subscriber.toLowerCase(), agentId, planId, chain],
   )
   const lastAt = rows[0]?.last_funding_alert_at
   if (lastAt && Date.now() - new Date(lastAt).getTime() < config.aaAlertMinIntervalSec * 1000) {
     return { alerted: false, shortages }
   }
   // ⑤ 发送告警 + 记录告警时间
-  await sendAlert(`auto-renew funding low (${subscriber}:${agentId}:${planId})`, {
+  await sendAlert(`auto-renew funding low (${subscriber}:${agentId}:${planId}:${chain})`, {
     reason: shortages.join('; '),
     account: row.account_address,
     subscriptionId: Number(resolved.subscription.subscription_id),
@@ -307,30 +341,33 @@ export async function watchFunding(
   })
   await pool.query(
     `UPDATE aa_auto_renew SET last_funding_alert_at = NOW(), updated_at = NOW()
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-    [subscriber.toLowerCase(), agentId, planId],
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+    [subscriber.toLowerCase(), agentId, planId, chain],
   )
-  log.warn(`[aa-renewal] funding alert sent: ${subscriber}:${agentId}:${planId} → ${shortages.join('; ')}`)
+  log.warn(`[aa-renewal] funding alert sent: ${subscriber}:${agentId}:${planId}:${chain} → ${shortages.join('; ')}`)
   return { alerted: true, shortages }
 }
 
-/** 单行续订处理。返回 true=已续订，false=尝试但失败，null=未到期/不应续订。 */
-async function renewOne(row: any, nowSec: number, windowSec: number): Promise<boolean | null> {
+/** 单行续订处理。返回 true=已续订，false=尝试但失败，null=未到期/不应续订。
+ *  chain = 该登记行所在链（由扫描层用 resolveAutoRenewChain 校验后传入），
+ *  链上地址 / RPC / gas 全部按它解析 —— 绝不隐含 OxaChain。 */
+async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaChain): Promise<boolean | null> {
   const pool = getPool()
   const { subscriber, agent_id: agentId, plan_id: planId } = row
   const rail = rowRail(row)
 
-  // ① 当前应续订的订阅（指针为锚；覆盖 EOA 与智能账户两个归属）
+  // ① 当前应续订的订阅（指针为锚；覆盖 EOA 与智能账户两个归属，按链限定）
   const resolved = await resolveCurrentSubscription(
     subscriber,
     agentId,
     row.account_address,
     row.current_subscription_id,
     rail,
+    chain,
   )
   if (!resolved) {
     // 订阅不存在：重试无意义（fatal 直接暂停）
-    await markRenewError(subscriber, agentId, planId, 'no active subscription to renew', { fatal: true })
+    await markRenewError(subscriber, agentId, planId, chain, 'no active subscription to renew', { fatal: true })
     return null
   }
   const cur = resolved.subscription
@@ -340,8 +377,8 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
     const pointerCol = rail === 'x402' ? 'current_fiat_subscription_id' : 'current_subscription_id'
     await pool.query(
       `UPDATE aa_auto_renew SET ${pointerCol} = $1, updated_at = NOW()
-       WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4`,
-      [resolved.pointerMoved, subscriber.toLowerCase(), agentId, planId],
+       WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4 AND chain = $5`,
+      [resolved.pointerMoved, subscriber.toLowerCase(), agentId, planId, chain],
     )
     row[pointerCol] = resolved.pointerMoved
   }
@@ -351,44 +388,62 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
   if (expiresAt > nowSec + windowSec) return null // 未到窗口
   if (nowSec - expiresAt > windowSec) {
     // 错过续订窗口：重试无意义（fatal 直接暂停）
-    await markRenewError(subscriber, agentId, planId, `subscription expired too long ago (${nowSec - expiresAt}s)`, { fatal: true })
+    await markRenewError(subscriber, agentId, planId, chain, `subscription expired too long ago (${nowSec - expiresAt}s)`, { fatal: true })
     return null
   }
 
   // ④ 冷却期防重：刚提交过（收据确认前 / 指针前移前）不重复提交
   if (row.last_renew_at && Date.now() - new Date(row.last_renew_at).getTime() < RENEW_COOLDOWN_MS) return null
 
-  // ⑤ 计划仍有效（x402 轨道还需 period 用于链下续期记账）
-  const planRes = await pool.query(`SELECT price, period, active FROM subscription_plans WHERE plan_id = $1`, [planId])
+  // ⑤ 计划仍有效（x402 轨道还需 period 用于链下续期记账）。**按链限定**：
+  //    plan_id 只在链内唯一，不带链会取到别的链的价格（实测差 10 倍）。
+  const planRes = await pool.query(
+    `SELECT price, period, active FROM subscription_plans WHERE plan_id = $1 AND chain = $2`,
+    [planId, chain],
+  )
   if (!planRes.rows[0] || !planRes.rows[0].active) {
     // 计划下架：重试无意义（fatal 直接暂停）
-    await markRenewError(subscriber, agentId, planId, 'plan is inactive — renewal stopped', { fatal: true })
+    await markRenewError(subscriber, agentId, planId, chain, 'plan is inactive — renewal stopped', { fatal: true })
     return null
   }
   const priceWei = String(planRes.rows[0].price)
   const planPeriod = String(planRes.rows[0].period ?? 'month')
 
-  // ⑥ 链下策略预检（target/selector/valueLimit/有效期）—— 目标按轨道选择，
+  // ⑥ 链下策略预检（target/selector/valueLimit/有效期）—— 目标按轨道 + 按链解析，
   //    必须与 createAutoRenew 写入 session 策略时的 target/selector 完全一致。
   let renewTarget: Address
   if (rail === 'x402') {
-    const escrow = escrowAddress()
+    // x402 链下记账走 @0xinfrax/payments（其 ChainKey 仅 oxachain/sepolia）→
+    // 非 OxaChain 的 x402 会在错误的链上充值、却按另一条链记账 → 直接暂停。
+    if (chain !== 'oxachain') {
+      await markRenewError(
+        subscriber,
+        agentId,
+        planId,
+        chain,
+        `x402 rail is only supported on oxachain (got '${chain}')`,
+        { fatal: true },
+      )
+      return null
+    }
+    const escrow = escrowFor(chain)
     if (!escrow) {
       await markRenewError(
         subscriber,
         agentId,
         planId,
-        'x402 escrow address is not configured (X402_ESCROW_ADDRESS / AA_ESCROW_ADDRESS missing)',
+        chain,
+        `x402 escrow address is not configured on '${chain}' (X402_ESCROW_ADDRESS_<CHAIN> missing)`,
         { fatal: true },
       )
       return null
     }
     renewTarget = escrow
   } else {
-    renewTarget = config.subscriptionManagerOxaChain as Address
+    renewTarget = subscriptionManagerFor(chain)
   }
   const aa = await loadAaSdk()
-  const cfg = getAaChainConfig()
+  const cfg = getAaChainConfig(chain)
   const policy = parsePolicy(row.policy_json)
   const call = {
     target: renewTarget,
@@ -398,7 +453,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
   const v = aa.validateSessionCall(policy, call, BigInt(nowSec))
   if (!v.ok) {
     // 策略拒绝（白名单/限额/有效期）：配置问题，重试无意义（fatal 直接暂停）
-    await markRenewError(subscriber, agentId, planId, `policy denied: ${v.reason}`, { fatal: true })
+    await markRenewError(subscriber, agentId, planId, chain, `policy denied: ${v.reason}`, { fatal: true })
     return null
   }
 
@@ -409,7 +464,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
   //    - native 余额 → execute value（订阅费 / x402 的 escrow 充值额）。
   // 与 watchFunding（e4）共用 checkFundingSufficiency，此处为续订实际硬门槛：
   //   escrow ≥ 1×固定费、gas 两类资金至少一项非零（不要求 native ≥ 订阅价，历史口径）。
-  const funding = await getAccountFunding(row.account_address)
+  const funding = await getAccountFunding(row.account_address, chain)
   const fundingShortages = checkFundingSufficiency(
     funding,
     BigInt(priceWei ?? 0),
@@ -417,7 +472,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
     { escrowMargin: 1n, requirePrice: false },
   )
   if (fundingShortages.length > 0) {
-    await markRenewError(subscriber, agentId, planId, fundingShortages.join('; '))
+    await markRenewError(subscriber, agentId, planId, chain, fundingShortages.join('; '))
     return null
   }
 
@@ -429,21 +484,21 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
       ? encodeFunctionData({ abi: ESCROW_DEPOSIT_ABI, functionName: 'deposit', args: [] })
       : encodeFunctionData({ abi: SUBSCRIBE_ABI, functionName: 'subscribe', args: [BigInt(planId)] })
   const op = await aa.buildSessionUserOp({
-    client: aaPublicClient(),
+    client: aaPublicClient(chain),
     chainConfig: cfg,
     account: row.account_address as Address,
     sessionId: row.session_id,
     agentSigner,
     call: { target: renewTarget, value: BigInt(priceWei), data },
-    gas: { ...AA_GAS, ...(await estimateFees()) },
+    gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
   await pool.query(
     `UPDATE aa_auto_renew SET last_renew_at = NOW(), updated_at = NOW()
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3`,
-    [subscriber.toLowerCase(), agentId, planId],
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+    [subscriber.toLowerCase(), agentId, planId, chain],
   )
   // 异步提交（wait:false → 202 + userOpHash）后轮询收据，解耦长连接（infraX REQ-3 口径）
-  const result = await submitUserOp(op, { pollMs: 150_000 })
+  const result = await submitUserOp(op, { pollMs: 150_000, chain })
   const success = result.status === 'confirmed' && Boolean(result.receipt?.success)
   if (success) {
     const txHash = (result.receipt?.txHash ?? null) as string | null
@@ -458,11 +513,13 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
           planId,
           period: planPeriod,
           txHash: String(txHash ?? result.userOpHash),
+          // 上面已限定 rail='x402' 只在 oxachain；payments 引擎的 ChainKey 也只有
+          // oxachain/sepolia，故这里必须是字面量而非 row.chain。
           chain: 'oxachain',
           verify: verifyAndCredit,
         })
         .catch((err: any) => {
-          log.warn(`[aa-renewal] x402 renewal registration failed for ${subscriber}:${agentId}:${planId}: ${err.message}`)
+          log.warn(`[aa-renewal] x402 renewal registration failed for ${subscriber}:${agentId}:${planId}:${chain}: ${err.message}`)
           return null
         })
       fiatSubscriptionId = registered?.subscriptionId ?? null
@@ -471,7 +528,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
       `UPDATE aa_auto_renew SET renew_count = renew_count + 1, last_renew_tx = $2, last_renew_err = NULL,
          renew_fail_count = 0, current_fiat_subscription_id = COALESCE($6, current_fiat_subscription_id),
          renew_log = renew_log || $4::jsonb, updated_at = NOW()
-       WHERE subscriber = $1 AND agent_id = $3 AND plan_id = $5`,
+       WHERE subscriber = $1 AND agent_id = $3 AND plan_id = $5 AND chain = $7`,
       [
         subscriber.toLowerCase(),
         result.userOpHash,
@@ -480,6 +537,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
           {
             at: new Date().toISOString(),
             rail,
+            chain,
             subscriptionId: Number(cur.subscription_id),
             planId,
             userOpHash: result.userOpHash,
@@ -489,15 +547,17 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
         ]),
         planId,
         fiatSubscriptionId,
+        chain,
       ],
     )
-    log.info(`[aa-renewal] renewed (${rail}) plan ${planId} for ${subscriber} (op=${result.userOpHash})`)
+    log.info(`[aa-renewal] renewed (${rail}) chain=${chain} plan ${planId} for ${subscriber} (op=${result.userOpHash})`)
     // 充值已上链但链下未续期：**不能重试**（会重复充值）→ 暂停 + 告警等人工对账
     if (rail === 'x402' && fiatSubscriptionId === null) {
       await markRenewError(
         subscriber,
         agentId,
         planId,
+        chain,
         `x402 deposit confirmed on-chain (tx=${txHash ?? result.userOpHash}) but off-chain renewal failed — manual reconciliation required`,
         { fatal: true },
       )
@@ -506,10 +566,10 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
     return true
   }
   if (result.status === 'reverted') {
-    await markRenewError(subscriber, agentId, planId, `renewal op reverted on-chain (op=${result.userOpHash})`)
+    await markRenewError(subscriber, agentId, planId, chain, `renewal op reverted on-chain (op=${result.userOpHash})`)
   } else {
     // pending 超时：预扣保留、非致命；冷却期内不再重提，由下次 scan 复查（op 可能已确认）
-    await markRenewError(subscriber, agentId, planId, `renewal op pending at timeout (op=${result.userOpHash})`)
+    await markRenewError(subscriber, agentId, planId, chain, `renewal op pending at timeout (op=${result.userOpHash})`)
   }
   return false
 }
@@ -518,7 +578,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number): Promise<bo
 export async function runAutoRenewScan(): Promise<{ checked: number; renewed: number; failed: number; alerts: number }> {
   if (!isAutoRenewEnabled()) return { checked: 0, renewed: 0, failed: 0, alerts: 0 }
   const { rows } = await getPool().query(
-    `SELECT subscriber, agent_id, plan_id, account_address, session_id, session_key_enc, policy_json,
+    `SELECT subscriber, agent_id, plan_id, chain, account_address, session_id, session_key_enc, policy_json,
             rail, current_subscription_id, current_fiat_subscription_id, last_renew_at
      FROM aa_auto_renew WHERE renew_status = 'enabled'`,
   )
@@ -528,23 +588,42 @@ export async function runAutoRenewScan(): Promise<{ checked: number; renewed: nu
   let failed = 0
   let alerts = 0
   for (const row of rows) {
-    const key = `${row.subscriber}:${row.agent_id}:${row.plan_id}`
+    // 进程内防重键含 chain（登记唯一性是 (subscriber, agent_id, plan_id, chain)）
+    const key = `${row.subscriber}:${row.agent_id}:${row.plan_id}:${row.chain}`
     if (inFlight.has(key)) continue
     inFlight.add(key)
     try {
+      // 能力门禁：未部署 AA 栈的链 → 直接 fatal 暂停等人工处理（绝不回退 OxaChain，
+      // 否则会在别的链上按别的价格扣费）。
+      let chain: AaChain
+      try {
+        chain = rowChain(row)
+      } catch (chainErr: any) {
+        failed++
+        await markRenewError(
+          row.subscriber,
+          row.agent_id,
+          row.plan_id,
+          String(row.chain),
+          `renewal unavailable on this chain: ${chainErr.message}`,
+          { fatal: true },
+        )
+        continue
+      }
+      const chainKey = `${key}:${chain}`
       // e4 资金巡检（提前告警；失败不阻塞续订主流程）
       try {
-        const w = await watchFunding(row, nowSec)
+        const w = await watchFunding(row, nowSec, chain)
         if (w?.alerted) alerts++
       } catch (wErr: any) {
-        log.warn(`[aa-renewal] funding watch failed for ${key}: ${wErr.message}`)
+        log.warn(`[aa-renewal] funding watch failed for ${chainKey}: ${wErr.message}`)
       }
-      const r = await renewOne(row, nowSec, windowSec)
+      const r = await renewOne(row, nowSec, windowSec, chain)
       if (r === true) renewed++
       else if (r === false) failed++
     } catch (err: any) {
       failed++
-      await markRenewError(row.subscriber, row.agent_id, row.plan_id, `scan error: ${err.message}`)
+      await markRenewError(row.subscriber, row.agent_id, row.plan_id, String(row.chain), `scan error: ${err.message}`)
     } finally {
       inFlight.delete(key)
     }

@@ -9,6 +9,10 @@
 //   POST /billing/auto-renew/resume    恢复被暂停（失败护栏/资金不足）的自动续订
 //   POST /billing/auto-renew/revoke    链上撤销 session（owner 签名 disable UserOp 上链）
 //   POST /billing/auto-renew/disable   停用（本地；返回 disableUserOpHash 供 revoke 上链）
+//
+// 所有写接口接受可选 `chain`（oxachain / bsc / ethereum / base，缺省 oxachain）：
+// subscription_id / plan_id 只在链内唯一，**调用方必须传订阅实际所在链**，否则会
+// 命中别的链的同号订阅（错价）。未部署 AA 栈的链会被拒（422），不会回退 OxaChain。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -21,6 +25,8 @@ import {
   listAutoRenew,
   getAccountFunding,
   isAutoRenewEnabled,
+  isAaChain,
+  aaChainSupported,
 } from '../services/aa-autorenew'
 import { log } from '../services/chain-data-reader'
 
@@ -35,6 +41,15 @@ function requireEnabled(req: Request, res: Response, next: () => void): void {
   next()
 }
 
+/**
+ * 从请求体提取可选 chain。
+ * 不在路由层校验取值 —— 交给 resolveAutoRenewChain（未知链 400 / 未部署 AA 栈 422），
+ * 保证「绝不回退 OxaChain」的判定只有一处。
+ */
+function optionalChain(body: any): { chain?: string } {
+  return body?.chain ? { chain: String(body.chain) } : {}
+}
+
 // GET /billing/auto-renew
 router.get('/auto-renew', async (req: Request, res: Response) => {
   try {
@@ -44,12 +59,15 @@ router.get('/auto-renew', async (req: Request, res: Response) => {
     }
     const subscriber = req.tenant.walletAddress as string
     const rows = await listAutoRenew(subscriber)
-    // 附加智能账户资金视图（充值引导）
+    // 附加智能账户资金视图（充值引导）。资金读取**按登记行所在链**：
+    // 未部署 AA 栈的链无法读取（跳过，绝不拿 OxaChain 的余额冒充）。
     const withFunding = await Promise.all(
       rows.map(async (row) => {
-        const funding = row.account_address
-          ? await getAccountFunding(row.account_address).catch(() => null)
-          : null
+        const chain = row.chain
+        const funding =
+          row.account_address && isAaChain(chain) && aaChainSupported(chain)
+            ? await getAccountFunding(row.account_address, chain).catch(() => null)
+            : null
         // BigInt 需转字符串，否则 res.json 抛序列化错误
         return {
           ...row,
@@ -100,6 +118,7 @@ router.post('/auto-renew/enable', requireEnabled, async (req: Request, res: Resp
       subscriptionId: Number(subscriptionId),
       ...(planPriceWei ? { planPriceWei: String(planPriceWei) } : {}),
       ...(rail ? { rail: rail as 'chain' | 'x402' } : {}),
+      ...optionalChain(req.body),
     })
     res.json(result)
   } catch (err) {
@@ -130,11 +149,13 @@ router.post('/auto-renew/confirm', requireEnabled, async (req: Request, res: Res
       agentId: Number(agentId),
       planId: Number(planId),
       ownerSignature: String(ownerSignature),
+      ...optionalChain(req.body),
     })
     res.json(result)
   } catch (err) {
     log.error(`auto-renew confirm failed: ${(err as Error).message}`)
-    res.status(500).json({ error: (err as Error).message })
+    // 透出 service 的 status（未知链 400 / 未部署 AA 栈 422），其余 500
+    res.status((err as Error & { status?: number }).status ?? 500).json({ error: (err as Error).message })
   }
 })
 
@@ -155,6 +176,7 @@ router.post('/auto-renew/resume', async (req: Request, res: Response) => {
       subscriber,
       agentId: Number(agentId),
       planId: Number(planId),
+      ...optionalChain(req.body),
     })
     res.json({ ok: true })
   } catch (err) {
@@ -201,6 +223,7 @@ router.post('/auto-renew/revoke', requireEnabled, async (req: Request, res: Resp
       ownerSignature: String(ownerSignature),
       ...(accountAddress ? { accountAddress: String(accountAddress) } : {}),
       ...(sessionId ? { sessionId: String(sessionId) } : {}),
+      ...optionalChain(req.body),
     })
     res.json(result)
   } catch (err) {
@@ -226,6 +249,7 @@ router.post('/auto-renew/disable', async (req: Request, res: Response) => {
       subscriber,
       agentId: Number(agentId),
       planId: Number(planId),
+      ...optionalChain(req.body),
     })
     res.json(result)
   } catch (err) {
