@@ -49,8 +49,9 @@ interface AaStack {
 /**
  * 各链 AA 栈。OxaChain 已部署（生产地址来自 infraX AA_SDK_TECH_DESIGN §8.3）；
  * bsc/ethereum/base 由 `AA_<CHAIN>_*` 环境变量提供，**留空即该链不可用**。
- * 要放开一条链：补齐 EntryPoint/Kernel/validator/session module 地址 +
- * 该链的 relay（AA_RELAY_CHAIN 需支持多链）+ 智能账户 gas 与 escrow 金库。
+ * 要放开一条链：补齐 EntryPoint/Kernel/validator/session module 地址 + 该链的
+ * relay（infraX 侧四链已就绪）+ 智能账户 gas 与 escrow 金库。
+ * 权威地址表与配置口径见 docs/aa-multichain-reply-infrax.md §2/§5。
  */
 const AA_STACKS: Record<AaChain, AaStack> = {
   oxachain: {
@@ -106,7 +107,9 @@ export function subscriptionManagerFor(chain: string): Address {
  * 该链的 escrow 金库 —— x402 轨道的续订目标（充值一期价格，网关按 Deposited
  * 事件记账续期）。与 services/x402.ts 的入账口径同源：OxaChain 沿用
  * X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS），其余链需显式配置
- * X402_ESCROW_ADDRESS_<CHAIN>；未配置返回 null ⇒ 该链不能用 x402 轨道。
+ * `X402_<CHAIN>_ESCROW_ADDRESS`（infraX 口径）；未配置返回 null ⇒ 该链不能用
+ * x402 轨道。**该地址必须与 payments 引擎 `tx.to == escrow` 判定所用地址同值**，
+ * 否则充值上链成功但入账静默失败。
  */
 export function escrowFor(chain: string): Address | null {
   const addr =
@@ -124,8 +127,9 @@ export function escrowFor(chain: string): Address | null {
 
 /**
  * 该链的**AA 服务费金库**（relay A-10 计费，aa-funding 的资金预检项之一）。
- * OxaChain 用既有 AA_ESCROW_ADDRESS；其余链需显式配置 AA_RELAY_ESCROW_<CHAIN>，
- * 未配置返回 null（该链的资金预检按不可用处理）。
+ * OxaChain 用 aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS` → `AA_ESCROW_ADDRESS`）；
+ * 其余链需显式配置 `ESCROW_<CHAIN>_ADDRESS`（infraX 口径），未配置返回 null
+ * （该链的资金预检按不可用处理）。
  */
 export function relayEscrowFor(chain: string): Address | null {
   const addr =
@@ -141,6 +145,24 @@ export function relayEscrowFor(chain: string): Address | null {
   return addr ? (addr as Address) : null
 }
 
+/**
+ * 该链的单次 relay 服务费预检阈值（wei，原生币计价）。留空回退全局
+ * `AA_RELAY_SERVICE_FEE_WEI`（2.46e15 = OxaChain 现网实测单次预扣）。
+ * 按链覆盖是必要的：ETH 主网一笔 UserOp 的 gas 远高于 OXA，用全局值会低估。
+ * 待 infraX 给出按链口径后填值（见 docs/aa-multichain-requirements-infrax.md AA-MC-6）。
+ */
+export function relayServiceFeeWeiFor(chain: string): bigint {
+  const perChain =
+    chain === 'bsc'
+      ? config.aaRelayServiceFeeBscWei
+      : chain === 'ethereum'
+        ? config.aaRelayServiceFeeEthereumWei
+        : chain === 'base'
+          ? config.aaRelayServiceFeeBaseWei
+          : ''
+  return BigInt(perChain || config.aaRelayServiceFeeWei)
+}
+
 /** 各链原生币符号（部署智能账户时的 chain 对象用）。 */
 export const NATIVE_SYMBOL: Record<AaChain, string> = {
   oxachain: 'OXA',
@@ -150,8 +172,9 @@ export const NATIVE_SYMBOL: Record<AaChain, string> = {
 }
 
 /**
- * aa-relay 的 chain 标识。既有部署以 AA_RELAY_CHAIN 指定（= oxachain）；
- * 其余链按链名传参（要求 relay 侧支持该链）。
+ * aa-relay 的 chain 标识。`AA_RELAY_CHAIN` 是**我方**的键（把 'oxachain' 映射为
+ * relay 侧使用的链标识），不是 relay 的单链约束 —— infraX 侧 relay 已四链就绪
+ * （回执 E1），其余链按链名原样传参。
  */
 export function relayChainFor(chain: string): string {
   return chain === 'oxachain' ? config.aaRelayChain : chain

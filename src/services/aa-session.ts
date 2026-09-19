@@ -380,7 +380,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const sm = subscriptionManagerFor(chain)
   const escrow = escrowFor(chain)
   if (rail === 'x402' && !escrow) {
-    throw new Error(`x402 escrow address is not configured on '${chain}' (X402_ESCROW_ADDRESS_<CHAIN> missing)`)
+    throw new Error(`x402 escrow address is not configured on '${chain}' (X402_<CHAIN>_ESCROW_ADDRESS missing)`)
   }
   const renewTarget: Address = rail === 'x402' ? (escrow as Address) : sm
   const renewSelector: Hex = rail === 'x402' ? ESCROW_DEPOSIT_SELECTOR : SUBSCRIBE_SELECTOR

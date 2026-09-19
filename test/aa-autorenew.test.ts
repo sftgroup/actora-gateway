@@ -102,6 +102,8 @@ vi.mock('@0xinfrax/aa-sdk', () => ({
 import { resolveCurrentSubscription, resumeAutoRenew, runAutoRenewScan, watchFunding } from '../src/services/aa-renewal'
 import { resolveExistingSessionId } from '../src/services/aa-account'
 import { revokeAutoRenew, resolveAutoRenewChain } from '../src/services/aa-session'
+import { relayServiceFeeWeiFor } from '../src/lib/aa-relay'
+import { config } from '../src/config'
 
 const EOA = '0x1111111111111111111111111111111111111111'
 const ACCOUNT = '0x2222222222222222222222222222222222222222'
@@ -231,6 +233,29 @@ describe('resolveAutoRenewChain — 链能力门禁', () => {
 
   it('已部署 AA 栈的链（oxachain）→ 通过', () => {
     expect(resolveAutoRenewChain('oxachain')).toBe('oxachain')
+  })
+})
+
+describe('relayServiceFeeWeiFor — 逐链服务费预检阈值', () => {
+  /** 全局缺省 = OxaChain 现网实测单次预扣（0.00246 OXA） */
+  const GLOBAL = 2460000000000000n
+
+  it('未配置按链阈值 → 三链均回退全局值', () => {
+    expect(relayServiceFeeWeiFor('oxachain')).toBe(GLOBAL)
+    expect(relayServiceFeeWeiFor('bsc')).toBe(GLOBAL)
+    expect(relayServiceFeeWeiFor('ethereum')).toBe(GLOBAL)
+    expect(relayServiceFeeWeiFor('base')).toBe(GLOBAL)
+  })
+
+  it('配置按链阈值 → 只影响该链（ETH 主网 gas 高，不能沿用 OXA 数值）', () => {
+    config.aaRelayServiceFeeEthereumWei = '20000000000000000'
+    try {
+      expect(relayServiceFeeWeiFor('ethereum')).toBe(20000000000000000n)
+      expect(relayServiceFeeWeiFor('bsc')).toBe(GLOBAL)
+      expect(relayServiceFeeWeiFor('oxachain')).toBe(GLOBAL)
+    } finally {
+      config.aaRelayServiceFeeEthereumWei = ''
+    }
   })
 })
 

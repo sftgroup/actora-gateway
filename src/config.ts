@@ -155,12 +155,14 @@ export const config = {
   // OE-5: InfraXEscrow 托管合约地址（infraX projects/escrow 部署）。
   // 配置后 verify 校验 `tx.to == escrow` + Deposited 事件入账，资金进金库而非 EOA。
   x402EscrowAddress: process.env.X402_ESCROW_ADDRESS || '',
-  // 逐链 escrow 金库（多链）。OxaChain 沿用上面的 X402_ESCROW_ADDRESS（回退
-  // AA_ESCROW_ADDRESS）；其余链需显式配置 X402_ESCROW_ADDRESS_<CHAIN>，未配置
-  // 的链不能用 x402 轨道（判定见 lib/aa-relay 的 escrowFor）。
-  x402EscrowAddressBsc: process.env.X402_ESCROW_ADDRESS_BSC || '',
-  x402EscrowAddressEthereum: process.env.X402_ESCROW_ADDRESS_ETHEREUM || '',
-  x402EscrowAddressBase: process.env.X402_ESCROW_ADDRESS_BASE || '',
+  // 逐链 escrow 金库（多链）。**键名对齐 infraX 口径 `X402_<CHAIN>_ESCROW_ADDRESS`**
+  // （infraX 回执 §4.2；旧写法 `X402_ESCROW_ADDRESS_<CHAIN>` 已废弃，勿再使用 ——
+  // 该地址必须与 payments 引擎做 `tx.to == escrow` 判定时用的地址**同值**）。
+  // OxaChain 沿用上面的 X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS）；未配置的链
+  // 不能用 x402 轨道（判定见 lib/aa-relay 的 escrowFor）。
+  x402EscrowAddressBsc: process.env.X402_BSC_ESCROW_ADDRESS || '',
+  x402EscrowAddressEthereum: process.env.X402_ETHEREUM_ESCROW_ADDRESS || '',
+  x402EscrowAddressBase: process.env.X402_BASE_ESCROW_ADDRESS || '',
 
   // ── Agent Payer（t8，P2）：agent 自主钱包自动代付（InfraX MPC 钱包）─────
   // 需部署 infraX projects/mpc 服务并配置以下两项；未配置时 agent-payer 能力禁用。
@@ -248,12 +250,21 @@ export const config = {
   //   native 余额付订阅费（execute value）、EntryPoint deposit 付 UserOp gas、
   //   InfraXEscrow.balanceOf(account) 付 relay A-10 服务费（预扣固定费+预估 gas，
   //   实测约 0.00246 OXA/次 = 2460000000000000 wei）。续订前逐项预检。
-  aaEscrowAddress: process.env.AA_ESCROW_ADDRESS || '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
-  // 逐链 AA 服务费金库（relay A-10 计费）。OxaChain 沿用 AA_ESCROW_ADDRESS。
-  aaRelayEscrowBsc: process.env.AA_RELAY_ESCROW_BSC || '',
-  aaRelayEscrowEthereum: process.env.AA_RELAY_ESCROW_ETHEREUM || '',
-  aaRelayEscrowBase: process.env.AA_RELAY_ESCROW_BASE || '',
+  aaEscrowAddress:
+    process.env.ESCROW_OXACHAIN_ADDRESS || process.env.AA_ESCROW_ADDRESS || '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
+  // 逐链 AA 服务费金库（relay A-10 计费）。**键名对齐 infraX 口径 `ESCROW_<CHAIN>_ADDRESS`**
+  // （infraX 回执 §4.3；旧写法 `AA_RELAY_ESCROW_<CHAIN>` 已废弃）。OxaChain 走上面的
+  // aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS`，回退生产现行的 `AA_ESCROW_ADDRESS`）。
+  aaRelayEscrowBsc: process.env.ESCROW_BSC_ADDRESS || '',
+  aaRelayEscrowEthereum: process.env.ESCROW_ETHEREUM_ADDRESS || '',
+  aaRelayEscrowBase: process.env.ESCROW_BASE_ADDRESS || '',
   aaRelayServiceFeeWei: process.env.AA_RELAY_SERVICE_FEE_WEI || '2460000000000000',
+  // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局 2.46e15 是 OxaChain
+  // 现网实测的单次预扣（0.00246 OXA），直接套到 ETH 主网会低估 gas。
+  // 取值口径待 infraX 给（按链单次预扣上限，见 docs/aa-multichain-requirements-infrax.md AA-MC-6）。
+  aaRelayServiceFeeBscWei: process.env.AA_RELAY_SERVICE_FEE_BSC_WEI || '',
+  aaRelayServiceFeeEthereumWei: process.env.AA_RELAY_SERVICE_FEE_ETHEREUM_WEI || '',
+  aaRelayServiceFeeBaseWei: process.env.AA_RELAY_SERVICE_FEE_BASE_WEI || '',
   // Kernel 账户部署 gas（平台代付一次性；未配置且账户未部署时 enable 报错）
   aaDeployerPrivateKey: process.env.AA_DEPLOYER_PRIVATE_KEY || '',
   // oxachain Kernel v3 AA 栈（对齐 infraX AA_SDK_TECH_DESIGN §8.3 生产地址，env 可覆盖）

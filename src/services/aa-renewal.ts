@@ -33,6 +33,7 @@ import {
   isAutoRenewEnabled,
   loadAaSdk,
   parsePolicy,
+  relayServiceFeeWeiFor,
   submitUserOp,
   subscriptionManagerFor,
   type AaChain,
@@ -313,7 +314,7 @@ export async function watchFunding(
   const shortages = checkFundingSufficiency(
     funding,
     priceWei,
-    BigInt(config.aaRelayServiceFeeWei),
+    relayServiceFeeWeiFor(chain),
     { escrowMargin: 2n, requirePrice: true },
   )
   if (shortages.length === 0) return { alerted: false, shortages }
@@ -433,7 +434,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
         agentId,
         planId,
         chain,
-        `x402 escrow address is not configured on '${chain}' (X402_ESCROW_ADDRESS_<CHAIN> missing)`,
+        `x402 escrow address is not configured on '${chain}' (X402_<CHAIN>_ESCROW_ADDRESS missing)`,
         { fatal: true },
       )
       return null
@@ -468,7 +469,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   const fundingShortages = checkFundingSufficiency(
     funding,
     BigInt(priceWei ?? 0),
-    BigInt(config.aaRelayServiceFeeWei),
+    relayServiceFeeWeiFor(chain),
     { escrowMargin: 1n, requirePrice: false },
   )
   if (fundingShortages.length > 0) {
