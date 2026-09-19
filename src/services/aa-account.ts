@@ -62,6 +62,35 @@ export async function ensureAccountDeployed(accountAddress: Address, ownerAddres
   return true
 }
 
+/**
+ * 预测 owner（EOA）在 oxachain 上 salt=0 的 Kernel 智能账户地址。
+ *
+ * 纯本地 CREATE2 计算（factory.getAddress），不发任何 RPC；输入与
+ * ensureAccountDeployed 完全一致，也与 App 端派生规则相同（salt=0 + Kernel
+ * cfg.kernelVersion）。用途：把「EOA 用户主体」与其「智能账户」关联起来 —— App
+ * 的付款方是智能账户（escrow 事件的 user = 智能账户），但网关鉴权主体是 owner EOA，
+ * 两者需要能被判定为同一人（见 services/agent-access.ts）。
+ *
+ * 失败（AA 配置缺失 / SDK 不可用）返回 null，调用方按「不可解析」降级。
+ */
+export async function predictSmartAccount(ownerAddress: string): Promise<string | null> {
+  try {
+    const aa = await loadAaSdk()
+    const cfg = getAaChainConfig()
+    const { factoryData } = aa.encodeKernelFactoryData(
+      cfg,
+      ownerAddress as Address,
+      0n,
+      cfg.kernelVersion,
+    )
+    const predicted = await aa.predictWithFactoryGetAddress(cfg, factoryData)
+    return predicted ? String(predicted).toLowerCase() : null
+  } catch (err) {
+    log.warn(`[aa-account] predict smart account failed: ${(err as Error).message}`)
+    return null
+  }
+}
+
 /** 智能账户资金视图（gas 自付预检：native / EntryPoint deposit / InfraXEscrow 三类）。
  *  实证见 docs/infrax-bundler-restore-handoff.md §5：native 付订阅费、EP deposit 付
  *  gas、escrow 付 relay A-10 服务费，三者 per-account 独立记账。 */

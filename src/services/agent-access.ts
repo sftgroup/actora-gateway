@@ -11,6 +11,7 @@
 
 import type { ChainKey } from '@0xinfrax/payments'
 import { hasSubscriptionAccess } from './subscription-access'
+import { predictSmartAccount } from './aa-account'
 import { chainDataReader, log } from './chain-data-reader'
 import { getPool } from '../lib/db'
 
@@ -20,6 +21,23 @@ const accessCache = new Map<string, { ok: boolean; ts: number }>()
 
 function accessKey(subscriber: string, agentId: number, chain: ChainKey): string {
   return `${chain}:${subscriber.toLowerCase()}:${agentId}`
+}
+
+// ── owner EOA → 派生智能账户（进程内缓存；派生失败不缓存，避免误固化） ──────
+const smartAccountCache = new Map<string, string>()
+
+/**
+ * 主体是其 owner EOA，但 App 内付款方是 ERC-4337 智能账户（escrow 事件的 user =
+ * 智能账户），订阅因此记在智能账户名下；而网关鉴权主体是 owner EOA，两个地址
+ * 必须能被判定为同一人。派生与 aa-auto-renew 的 subscriber=EOA / account=派生
+ * 模型同源（salt=0 + oxachain Kernel 配置）。
+ */
+async function resolveSmartAccount(owner: string): Promise<string | null> {
+  const cached = smartAccountCache.get(owner)
+  if (cached) return cached
+  const sa = await predictSmartAccount(owner)
+  if (sa) smartAccountCache.set(owner, sa)
+  return sa
 }
 
 /**
@@ -55,6 +73,12 @@ export async function canAccessAgent(
       }
       // 2. Subscribed (chain OR fiat/x402 — fiat_subscriptions covers central plans)
       if (!ok) ok = await hasSubscriptionAccess(sub, agentId, chain)
+      // 3. 主体是 EOA，但订阅可能记在其派生智能账户名下（App 内 escrow 付款的
+      //    Deposited.user = 智能账户）——派生仅在 oxachain（AA 栈所在链）。
+      if (!ok && chain === 'oxachain') {
+        const sa = await resolveSmartAccount(sub)
+        if (sa) ok = await hasSubscriptionAccess(sa, agentId, chain)
+      }
     }
   } catch (err) {
     log.warn(`canAccessAgent failed: ${(err as Error).message}`)
