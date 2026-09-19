@@ -20,6 +20,13 @@ export const AA_RELAY_PRODUCT = 'actora-auto-renew'
 /** SubscriptionManager.subscribe(uint256) selector（会话策略 target 与续订 UserOp 共用） */
 export const SUBSCRIBE_SELECTOR: Hex = toFunctionSelector('subscribe(uint256)')
 
+/**
+ * InfraXEscrow.deposit() selector —— **x402 轨道**续订 UserOp 的目标选择器。
+ * x402 轨道的订阅由 escrow 充值入账（gateway/src/services/x402.ts 的 Deposited
+ * 事件兜底），故自动续订要重放的是「再充一期价格到金库」，而不是 subscribe()。
+ */
+export const ESCROW_DEPOSIT_SELECTOR: Hex = toFunctionSelector('deposit()')
+
 /** 固定 gas 上限（Kernel v3 ENABLE-mode 验证阶段安装模块，预留余量；EntryPoint 按实际用量结算，未用部分退还） */
 export const AA_GAS = {
   callGasLimit: 1_500_000n,

@@ -1,10 +1,19 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — ERC-4337 自动续订会话生命周期（用户操作）
 // ---------------------------------------------------------------------------
-// 用户对某个链上订阅开启自动续订：网关经 infraX aa-relay 创建 ERC-4337 Session
+// 用户对某个订阅开启自动续订：网关经 infraX aa-relay 创建 ERC-4337 Session
 // Key（Kernel v3 智能账户 + Session Module）。用户 EOA 一次授权（ENABLE-mode
 // UserOp，eth_sign 裸 ECDSA digest）后，服务端在订阅到期前用 session key 签发
-// UserOp 调用 SubscriptionManager.subscribe(planId) 自动续订（见 aa-renewal）。
+// UserOp 自动续订（见 aa-renewal）。
+//
+// 两条轨道（rail，见 migration 037）：
+//   · chain —— 链上订阅：调用 SubscriptionManager.subscribe(planId)，订阅锚点在
+//     chain_subscriptions，price 取自 subscription_plans；
+//   · x402  —— App 内 escrow 托管订阅：调用 InfraXEscrow.deposit() 充一期价格，
+//     网关按 Deposited 事件入账并续期（payments-bridge.subscribeX402），锚点在
+//     fiat_subscriptions。**付款方是智能账户**：JWT 主体是 owner EOA，而
+//     fiat_subscriptions.subscriber 是派生智能账户地址，两者需按同一人判定
+//     （复用 aa-account.predictSmartAccount 的派生规则）。
 //
 // 本模块只承载"会话"生命周期：
 //   enable  创建 session + 部署账户 → 返回 digest（待用户 eth_sign）
@@ -27,6 +36,7 @@ import { log } from './chain-data-reader'
 import {
   AA_GAS,
   AA_RELAY_PRODUCT,
+  ESCROW_DEPOSIT_SELECTOR,
   SUBSCRIBE_SELECTOR,
   aaPublicClient,
   estimateFees,
@@ -38,10 +48,29 @@ import {
   stringifyPolicy,
   submitUserOp,
 } from '../lib/aa-relay'
-import { ensureAccountDeployed, hasOnChainSession, resolveExistingSessionId } from './aa-account'
+import {
+  ensureAccountDeployed,
+  hasOnChainSession,
+  predictSmartAccount,
+  resolveExistingSessionId,
+} from './aa-account'
 
 /** 零地址（ETH 计费计划 pay_token = 0x0 才支持自动续订） */
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
+
+/** 续订轨道：chain = 链上 SubscriptionManager；x402 = escrow 充值 + 链下记账 */
+export type AutoRenewRail = 'chain' | 'x402'
+
+/**
+ * escrow 金库地址（x402 轨道的续订目标）。
+ * 与 services/x402.ts 的入账口径同源：优先专用 X402_ESCROW_ADDRESS，回退 AA_ESCROW_ADDRESS。
+ * 会话创建（权限白名单 target）与续订引擎（UserOp call target）共用。
+ */
+export function escrowAddress(): Address | null {
+  const addr = config.x402EscrowAddress || config.aaEscrowAddress
+  return addr ? (addr as Address) : null
+}
+
 /**
  * SubscriptionManager.owner() selector —— ENABLE-mode 良性调用（无副作用 view）。
  * aa-sdk buildEnableSessionUserOp 默认 benignCall={target:账户自身,data:'0x'}，不在
@@ -172,9 +201,16 @@ export interface CreateAutoRenewParams {
   subscriber: string
   agentId: number
   planId: number
-  /** 当前生效订阅（开启自动续订的对象） */
+  /**
+   * 当前生效订阅（开启自动续订的对象）：
+   * rail='chain' → chain_subscriptions.subscription_id；
+   * rail='x402'  → fiat_subscriptions.id（App 内 escrow 托管订阅）。
+   */
   subscriptionId: number
-  planPriceWei: string
+  /** 一期价格（wei）。rail='x402' 可省略，由网关按 subscription_plans.price 自取 */
+  planPriceWei?: string
+  /** 续订轨道（缺省 'chain'） */
+  rail?: AutoRenewRail
 }
 
 /**
@@ -195,19 +231,42 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
 }> {
   if (!isAutoRenewEnabled()) throw new Error('Auto-renew (ERC-4337) not enabled on this gateway')
   const pool = getPool()
+  const rail: AutoRenewRail = p.rail === 'x402' ? 'x402' : 'chain'
 
-  // ① 校验订阅归属 + 计划一致性
-  const subRes = await pool.query(
-    `SELECT subscription_id, agent_id, subscriber, status, amount_wei FROM chain_subscriptions WHERE subscription_id = $1`,
-    [p.subscriptionId],
-  )
-  const sub = subRes.rows[0]
-  if (!sub) throw new Error(`subscription #${p.subscriptionId} not found`)
-  if (String(sub.subscriber).toLowerCase() !== p.subscriber.toLowerCase()) {
-    throw new Error('subscription does not belong to this wallet')
+  // ① 校验订阅归属 + 计划一致性（两条轨道的锚点表不同）
+  let currentFiatSubscriptionId: number | null = null
+  if (rail === 'x402') {
+    // App 内订阅的付款方是智能账户（escrow 事件的 user），而 JWT 主体是 owner EOA
+    // → fiat_subscriptions.subscriber 两个归属都要接受（派生规则与 Agent 放行一致）
+    const predicted = await predictSmartAccount(p.subscriber)
+    const subjects = [p.subscriber.toLowerCase(), ...(predicted ? [predicted] : [])]
+    const subRes = await pool.query(
+      `SELECT id, subscriber, agent_id, plan_id, status FROM fiat_subscriptions
+       WHERE id = $1 AND provider = 'x402'`,
+      [p.subscriptionId],
+    )
+    const sub = subRes.rows[0]
+    if (!sub) throw new Error(`x402 subscription #${p.subscriptionId} not found`)
+    if (!subjects.includes(String(sub.subscriber).toLowerCase())) {
+      throw new Error('subscription does not belong to this wallet')
+    }
+    if (Number(sub.agent_id) !== p.agentId) throw new Error('subscription does not belong to this agent')
+    if (Number(sub.plan_id) !== p.planId) throw new Error('subscription plan mismatch (sub vs provided)')
+    if (String(sub.status) !== 'active') throw new Error('subscription is not active')
+    currentFiatSubscriptionId = Number(sub.id)
+  } else {
+    const subRes = await pool.query(
+      `SELECT subscription_id, agent_id, subscriber, status, amount_wei FROM chain_subscriptions WHERE subscription_id = $1`,
+      [p.subscriptionId],
+    )
+    const sub = subRes.rows[0]
+    if (!sub) throw new Error(`subscription #${p.subscriptionId} not found`)
+    if (String(sub.subscriber).toLowerCase() !== p.subscriber.toLowerCase()) {
+      throw new Error('subscription does not belong to this wallet')
+    }
+    if (Number(sub.status) !== 1) throw new Error('subscription is not active')
+    if (p.planPriceWei && sub.amount_wei !== p.planPriceWei) throw new Error('plan price mismatch (subscription vs provided)')
   }
-  if (Number(sub.status) !== 1) throw new Error('subscription is not active')
-  if (sub.amount_wei !== p.planPriceWei) throw new Error('plan price mismatch (subscription vs provided)')
   const planRes = await pool.query(
     `SELECT plan_id, agent_id, price, active, pay_token FROM subscription_plans WHERE plan_id = $1`,
     [p.planId],
@@ -215,14 +274,18 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const plan = planRes.rows[0]
   if (!plan || Number(plan.agent_id) !== p.agentId) throw new Error('plan not found for agent')
   if (!plan.active) throw new Error('plan is inactive')
-  if (plan.price !== p.planPriceWei) throw new Error('plan price mismatch (plan vs provided)')
+  if (p.planPriceWei && String(plan.price) !== String(p.planPriceWei)) {
+    throw new Error('plan price mismatch (plan vs provided)')
+  }
   // 自动续订仅支持 ETH 计费：ERC20 计划链上 subscribe() 要求 msg.value==0，
-  // 而 session 策略以 value 支付订阅费，ERC20 续订必然 revert（见测试用例 L2）。
+  // 而 session 策略以 value 支付订阅费，ERC20 续订必然 revert（见测试用例 L2）；
+  // x402 轨道同理（escrow 金库无 ERC-20 入金面）。
   if (plan.pay_token && String(plan.pay_token).toLowerCase() !== ZERO_ADDRESS) {
     const err = new Error('auto-renew only supports ETH plans (pay_token must be zero address)') as Error & { status?: number }
     err.status = 422
     throw err
   }
+  const planPriceWei = String(plan.price)
 
   // ② 预测智能账户地址（owner + salt 0 + kernel v3.0-beta，与 aa-relay 一致；
   //    ensureAccountDeployed 后续会复算并校验 relay 返回地址一致）
@@ -262,14 +325,22 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   }
 
   // ④ aa-relay 创建 session（生成 session key + 策略落库 + 预测账户地址）
+  //    续订调用目标按轨道选择：chain → SubscriptionManager.subscribe(planId)；
+  //    x402 → InfraXEscrow.deposit()（充值一期价格，网关按 Deposited 事件记账续期）。
   const now = Math.floor(Date.now() / 1000)
   const validUntil = now + config.aaAutoRenewSessionDays * 86400
-  const priceWei = BigInt(p.planPriceWei)
+  const priceWei = BigInt(planPriceWei)
   const sm = config.subscriptionManagerOxaChain as Address
+  const escrow = escrowAddress()
+  if (rail === 'x402' && !escrow) {
+    throw new Error('x402 escrow address is not configured (X402_ESCROW_ADDRESS / AA_ESCROW_ADDRESS missing)')
+  }
+  const renewTarget: Address = rail === 'x402' ? (escrow as Address) : sm
+  const renewSelector: Hex = rail === 'x402' ? ESCROW_DEPOSIT_SELECTOR : SUBSCRIBE_SELECTOR
   const permissions = [
     {
-      targets: [sm],
-      selectors: [SUBSCRIBE_SELECTOR],
+      targets: [renewTarget],
+      selectors: [renewSelector],
       valueLimit: priceWei, // 单笔限额 = 订阅价
       countLimit: config.aaAutoRenewMaxCount, // 总调用上限（2 年窗口保护）
       dailyLimit: priceWei, // 每天最多续订一次
@@ -318,15 +389,20 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   })
 
   // ⑦ 登记 aa_auto_renew（pending，待用户签名确认；重复开启时覆盖为最新 session）
+  //    current_subscription_id / current_fiat_subscription_id 按轨道二选一（另一个置 NULL，
+  //    避免 listAutoRenew 的 LEFT JOIN 命中错误轨道的锚点表）。
   const encKey = encryptApiKey(sessionKey, config.masterEncryptionKey)
   await pool.query(
     `INSERT INTO aa_auto_renew
-       (subscriber, agent_id, plan_id, account_address, current_subscription_id,
-        session_id, session_signer, session_key_enc, policy_json, renew_status, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,'pending',NOW())
+       (subscriber, agent_id, plan_id, account_address, current_subscription_id, rail,
+        current_fiat_subscription_id, session_id, session_signer, session_key_enc,
+        policy_json, renew_status, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,'pending',NOW())
      ON CONFLICT (subscriber, agent_id, plan_id) DO UPDATE SET
        account_address = EXCLUDED.account_address,
        current_subscription_id = EXCLUDED.current_subscription_id,
+       rail = EXCLUDED.rail,
+       current_fiat_subscription_id = EXCLUDED.current_fiat_subscription_id,
        session_id = EXCLUDED.session_id,
        session_signer = EXCLUDED.session_signer,
        session_key_enc = EXCLUDED.session_key_enc,
@@ -340,7 +416,9 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
       p.agentId,
       p.planId,
       accountAddress.toLowerCase(),
-      p.subscriptionId,
+      rail === 'chain' ? p.subscriptionId : null,
+      rail,
+      currentFiatSubscriptionId,
       sessionId,
       sessionSigner.toLowerCase(),
       encKey,
@@ -348,7 +426,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     ],
   )
   log.info(
-    `[aa-session] session created: sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
+    `[aa-session] session created: rail=${rail} sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
   )
 
   return {
@@ -497,14 +575,18 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
 /** status：用户的自动续订登记列表（含订阅/计划/资金视图，供前端展示与充值引导） */
 export async function listAutoRenew(subscriber: string): Promise<any[]> {
   const { rows } = await getPool().query(
-    `SELECT ar.agent_id, ar.plan_id, ar.account_address, ar.current_subscription_id,
+    `SELECT ar.agent_id, ar.plan_id, ar.account_address, ar.current_subscription_id, ar.rail,
+            ar.current_fiat_subscription_id,
             ar.session_id, ar.session_signer, ar.renew_status, ar.renew_count,
             ar.renew_fail_count, ar.paused_reason, ar.paused_at,
             ar.last_renew_at, ar.last_renew_tx, ar.last_renew_err, ar.created_at, ar.updated_at,
             cs.status AS sub_status, cs.started_at AS sub_started_at, cs.expires_at AS sub_expires_at, cs.amount_wei,
+            fs.status AS fiat_status, fs.starts_at AS fiat_starts_at, fs.expires_at AS fiat_expires_at,
+            fs.period AS fiat_period,
             sp.price AS plan_price, sp.period AS plan_period
      FROM aa_auto_renew ar
      LEFT JOIN chain_subscriptions cs ON cs.subscription_id = ar.current_subscription_id
+     LEFT JOIN fiat_subscriptions fs ON fs.id = ar.current_fiat_subscription_id
      LEFT JOIN subscription_plans sp ON sp.plan_id = ar.plan_id
      WHERE ar.subscriber = $1
      ORDER BY ar.updated_at DESC`,

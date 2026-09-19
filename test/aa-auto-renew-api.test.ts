@@ -18,6 +18,7 @@ const state = vi.hoisted(() => ({
   fundingFail: false,
   listError: null as Error | null,
   createResult: { digest: '0x' + 'aa'.repeat(32), accountAddress: '0x2222222222222222222222222222222222222222' },
+  createArgs: null as any,
   createError: null as (Error & { status?: number }) | null,
   confirmResult: { confirmed: true, receipt: { success: true, txHash: '0x' + 'cc'.repeat(32) } },
   confirmError: null as Error | null,
@@ -40,7 +41,8 @@ vi.mock('../src/services/aa-autorenew', () => ({
     if (state.fundingFail) throw new Error('rpc down')
     return state.funding
   },
-  createAutoRenew: async () => {
+  createAutoRenew: async (args: any) => {
+    state.createArgs = args
     if (state.createError) throw state.createError
     return state.createResult
   },
@@ -207,7 +209,50 @@ describe('POST /billing/auto-renew/enable — 参数校验与成功', () => {
   it('缺参（agentId 缺失）→ 400', async () => {
     const res = await request(app).post('/api/v1/billing/auto-renew/enable').set('X-Api-Key', 'actora_test').send({ planId: 1, subscriptionId: 10, planPriceWei: '1' })
     expect(res.status).toBe(400)
-    expect(res.body.error).toBe('agentId, planId, subscriptionId, planPriceWei required')
+    expect(res.body.error).toBe('agentId, planId, subscriptionId required')
+  })
+
+  it('rail=chain 缺 planPriceWei → 400（链上轨道必须带一期价格）', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/enable')
+      .set('X-Api-Key', 'actora_test')
+      .send({ agentId: 1, planId: 1, subscriptionId: 10 })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('planPriceWei required for chain rail')
+  })
+
+  it('rail 非法值 → 400', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/enable')
+      .set('X-Api-Key', 'actora_test')
+      .send({ ...valid, rail: 'wallet' })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe("rail must be 'chain' or 'x402'")
+  })
+
+  it('rail=x402 无 planPriceWei → 200（价格由网关自取 subscription_plans.price）', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/enable')
+      .set('X-Api-Key', 'actora_test')
+      .send({ agentId: 1, planId: 1, subscriptionId: 10, rail: 'x402' })
+    expect(res.status).toBe(200)
+    expect(state.createArgs).toMatchObject({
+      subscriber: '0x1111111111111111111111111111111111111111',
+      agentId: 1,
+      planId: 1,
+      subscriptionId: 10,
+      rail: 'x402',
+    })
+    expect(state.createArgs.planPriceWei).toBeUndefined()
+  })
+
+  it('rail=chain → planPriceWei 透传给服务层', async () => {
+    const res = await request(app)
+      .post('/api/v1/billing/auto-renew/enable')
+      .set('X-Api-Key', 'actora_test')
+      .send({ ...valid, rail: 'chain' })
+    expect(res.status).toBe(200)
+    expect(state.createArgs).toMatchObject({ rail: 'chain', planPriceWei: '1000000000000000' })
   })
 
   it('planPriceWei=0（falsy）→ 400（不允许 0 金额开启）', async () => {
