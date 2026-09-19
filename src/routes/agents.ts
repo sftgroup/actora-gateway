@@ -7,6 +7,7 @@
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
+import { ZERO_ADDRESS } from '../lib/constants'
 import { getPool } from '../lib/db'
 
 const router = Router()
@@ -249,7 +250,10 @@ router.get('/:id', async (req: Request, res: Response) => {
         planId: Number(p.plan_id),
         price: p.price,                    // wei, decimal string (avoids JS precision loss)
         period: p.period,
-        payToken: p.pay_token,
+        // pay_token = address(0) 表示原生币：对外统一成 'native'（与 central 路径同形），
+        // 否则同一概念在响应里出现「地址 / 字面量」两种表示，客户端判定易错。
+        payToken:
+          String(p.pay_token ?? '').toLowerCase() === ZERO_ADDRESS ? 'native' : p.pay_token,
         isActive: p.active,
         trialDays: Number(p.trial_days),
         creator: p.creator,
