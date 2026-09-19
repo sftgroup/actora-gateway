@@ -54,16 +54,20 @@ export const paymentsService = new PaymentsService({
     // 配置后 verify 双路径兼容：native 直转 payTo 仍可入账；资金优先经 InfraXEscrow
     // 托管（tx.to==escrow + Deposited 事件）。生产 escrow proxy：0x8Bf8Ff…（oxachain）。
     escrow: config.x402EscrowAddress ? { address: config.x402EscrowAddress } : undefined,
-    stablecoin:
+    // P3 形状变更（payments 0.2.2）：`stablecoin` 单对象 → `stablecoins` **数组**
+    // （一链可多币，各币自带 priceWei / chain）。网关目前只配 OxaChain 单币。
+    stablecoins:
       config.stablecoinEnabled && config.stablecoinAsset
-        ? {
-            enabled: true,
-            asset: config.stablecoinAsset,
-            decimals: config.stablecoinDecimals,
-            priceWei: config.stablecoinPriceWei,
-            domainName: config.stablecoinDomainName,
-            permit2: config.stablecoinPermit2,
-          }
+        ? [
+            {
+              enabled: true,
+              asset: config.stablecoinAsset,
+              decimals: config.stablecoinDecimals,
+              priceWei: config.stablecoinPriceWei,
+              domainName: config.stablecoinDomainName,
+              permit2: config.stablecoinPermit2,
+            },
+          ]
         : undefined,
   },
   // MPP channels use the generic module-owned payment_sessions tables on the

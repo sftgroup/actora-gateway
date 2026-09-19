@@ -46,6 +46,28 @@ vi.mock('../src/config', () => ({
     aaKernelImplementationOxaChain: '0x5131d75af2126eba05edbb6bc24902c42d1b52b4',
     aaEcdsaValidatorOxaChain: '0xb0d4f548e022b8a9d5b454ffb7f327ee2afeb16c',
     aaSessionModuleOxaChain: '0xfbbca78d2d7d08c1163aa57a0056973ef4fd8c74',
+    // BSC / ETHEREUM 已配 AA 栈（BASE 刻意留空 —— 供「未部署链 → 422」用例）
+    aaStackBsc: {
+      entryPoint: '0x0000000071727de22e5e9d8baf0edac6f37da032',
+      kernelFactory: '0xaac5d4240af87249b3f71bc8e4a2cae074a3e419',
+      kernelImplementation: '0xbac849bb641841b44e965fb01a4bf5f074f84b4d',
+      ecdsaValidator: '0x845adb2c711129d4f3966735ed98a9f09fc4ce57',
+      sessionModule: '0x848e31ad136e0dc6d3eecca8ff6367610c52f725',
+    },
+    aaStackEthereum: {
+      entryPoint: '0x0000000071727de22e5e9d8baf0edac6f37da032',
+      kernelFactory: '0xaac5d4240af87249b3f71bc8e4a2cae074a3e419',
+      kernelImplementation: '0xbac849bb641841b44e965fb01a4bf5f074f84b4d',
+      ecdsaValidator: '0x845adb2c711129d4f3966735ed98a9f09fc4ce57',
+      sessionModule: '0x27917c9e6c24477a98706cb70fa608e8e7ad10ae',
+    },
+    aaStackBase: { entryPoint: '', kernelFactory: '', kernelImplementation: '', ecdsaValidator: '', sessionModule: '' },
+    chainIdBsc: 56,
+    rpcUrlBsc: 'https://rpc-bsc.test',
+    chainIdEthereum: 1,
+    rpcUrlEthereum: 'https://rpc-eth.test',
+    chainIdBase: 8453,
+    rpcUrlBase: 'https://rpc-base.test',
     subscriptionManagerOxaChain: '0x1234567890123456789012345678901234567890',
     masterEncryptionKey: 'test-encryption-key-0000000000000000',
   },
@@ -109,7 +131,9 @@ import { resolveExistingSessionId } from '../src/services/aa-account'
 import { revokeAutoRenew, resolveAutoRenewChain } from '../src/services/aa-session'
 import {
   AA_KERNEL_VERSION,
+  AA_SESSION_SIG_MODE,
   applyFeeCap,
+  getAaChainConfig,
   maxFeePerGasCapWei,
   relayServiceFeeWeiFor,
   submitUserOp,
@@ -279,6 +303,39 @@ describe('AA_KERNEL_VERSION — 按链 Kernel v3 实现版本', () => {
     expect(AA_KERNEL_VERSION.bsc).toBe('0.3.1')
     expect(AA_KERNEL_VERSION.ethereum).toBe('0.3.1')
     expect(AA_KERNEL_VERSION.base).toBe('0.3.1')
+  })
+})
+
+describe('AA_SESSION_SIG_MODE — 按链 session 签名契约（配错 → 恒 AA24）', () => {
+  it('OxaChain 链上模块存权限数组 → onchain（既有链行为不变）', () => {
+    expect(AA_SESSION_SIG_MODE.oxachain).toBe('onchain')
+  })
+
+  it('BSC / ETH / BASE 自研模块只存 permissionsHash → payload', () => {
+    expect(AA_SESSION_SIG_MODE.bsc).toBe('payload')
+    expect(AA_SESSION_SIG_MODE.ethereum).toBe('payload')
+    expect(AA_SESSION_SIG_MODE.base).toBe('payload')
+  })
+})
+
+describe('getAaChainConfig — 按链 chainConfig 装配', () => {
+  it('BSC / ETH：0.3.1 + payload（网关自建 chainConfig，必须显式带 sessionSigMode）', () => {
+    for (const chain of ['bsc', 'ethereum'] as const) {
+      const cfg = getAaChainConfig(chain)
+      expect(cfg.kernelVersion).toBe('0.3.1')
+      expect(cfg.sessionSigMode).toBe('payload')
+      expect(cfg.chainId).toBe(chain === 'bsc' ? 56 : 1)
+    }
+  })
+
+  it('OxaChain：0.3.0-beta + onchain', () => {
+    const cfg = getAaChainConfig('oxachain')
+    expect(cfg.kernelVersion).toBe('0.3.0-beta')
+    expect(cfg.sessionSigMode).toBe('onchain')
+  })
+
+  it('未配 AA 栈的链（base）→ 抛错（不静默回退 OxaChain）', () => {
+    expect(() => getAaChainConfig('base')).toThrow(/base/)
   })
 })
 

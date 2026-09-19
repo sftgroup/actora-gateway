@@ -261,6 +261,9 @@ router.get('/info', (_req: Request, res: Response) => {
   const chain = resolveChain()
   const x402 = paymentsService.x402
   const mpp = paymentsService.mpp
+  // payments 0.2.2（P3 形状变更）：单币 `stablecoinAsset()` → 多币 `stablecoinEntries()`。
+  // 响应保留原 `asset`/`chain` 字段（取首币，向后兼容），并新增 `entries` 供多币消费方。
+  const stablecoinEntries = x402?.stablecoinAvailable() ? x402.stablecoinEntries() : []
   res.json({
     rails: {
       fiat: { enabled: Boolean(config.stripeSecretKey) },
@@ -281,8 +284,13 @@ router.get('/info', (_req: Request, res: Response) => {
           chain,
         }
       : { enabled: false },
-    stablecoin: x402?.stablecoinAvailable()
-      ? { enabled: true, asset: x402.stablecoinAsset(), chain: x402.chain() }
+    stablecoin: stablecoinEntries.length
+      ? {
+          enabled: true,
+          asset: stablecoinEntries[0].asset,
+          chain: stablecoinEntries[0].chain,
+          entries: stablecoinEntries,
+        }
       : { enabled: false },
     mpp: mpp?.available() ? { enabled: true, payee: mpp.payeeOf(), chain: mpp.chain() } : { enabled: false },
     chains: { chain, chainId: chain === 'sepolia' ? config.chainId : config.chainIdOxaChain },

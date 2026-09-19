@@ -9,7 +9,7 @@
 // have the main agent delegate to — agents they are entitled to use.
 // ---------------------------------------------------------------------------
 
-import type { ChainKey } from '@0xinfrax/payments'
+import type { ChainKey } from './chain-config'
 import { hasSubscriptionAccess } from './subscription-access'
 import { predictSmartAccount } from './aa-account'
 import { chainDataReader, log } from './chain-data-reader'

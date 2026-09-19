@@ -20,6 +20,9 @@ import type {
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { chainDataReader, log } from './chain-data-reader'
+// payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
+// chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
+import type { ChainKey as LocalChainKey } from './chain-config'
 
 // ── Platform fee (basis points) with a short TTL cache ─────────────────────
 let platformFeeBpsCache: { bps: number; at: number } | null = null
@@ -100,7 +103,7 @@ export class ActoraPaymentStore implements PaymentStore {
     }
 
     try {
-      return await chainDataReader.hasActiveSubscription(chain, subscriber as `0x${string}`, agentId)
+      return await chainDataReader.hasActiveSubscription(chain as LocalChainKey, subscriber as `0x${string}`, agentId)
     } catch (err) {
       log.warn(`resolveAccess onchain check failed: ${(err as Error).message}`)
       return false
@@ -292,7 +295,7 @@ export class PaymentsBridge {
         )
         if (rows.length && credited < BigInt(String(rows[0].price_wei))) return null
       } else {
-        const plan = await chainDataReader.getPlan(input.chain, input.planId)
+        const plan = await chainDataReader.getPlan(input.chain as LocalChainKey, input.planId)
         if (credited < plan.price) return null
       }
     } catch { /* plan lookup is best-effort */ }

@@ -95,6 +95,24 @@ export const AA_KERNEL_VERSION: Record<AaChain, string> = {
   base: '0.3.1',
 }
 
+/**
+ * 各链 session validator 的**签名契约**（链上模块版本决定，**配错则每次 agent 调用恒 AA24**）：
+ *   - OxaChain `0xfbbca78d…`：权限数组存链上，签名 = sessionId(32B) ‖ sig → `onchain`；
+ *   - BSC / ETH / BASE（infraX 自研新模块）：链上只存 `permissionsHash`，签名需携带
+ *     payload → `payload`（缺省 `onchain` 会静默失败，不报配置错）。
+ *
+ * 为什么在网关内置而不是读 env：本网关**自建 chainConfig**（不调 aa-sdk 的
+ * `getChainConfig()`，见 docs/aa-multichain-reply2-infrax.md §4.1），env 版
+ * `AA_<CHAIN>_SESSION_SIG_MODE` 不会流到 builder；显式按链传值可避免「env 没设就静默走
+ * onchain」这一最危险的失败模式。取值与 aa-sdk 内置 `BUILTIN_CHAIN_DEFAULTS`（0.2.0）一致。
+ */
+export const AA_SESSION_SIG_MODE: Record<AaChain, 'onchain' | 'payload'> = {
+  oxachain: 'onchain',
+  bsc: 'payload',
+  ethereum: 'payload',
+  base: 'payload',
+}
+
 /** 取该链的 AA 栈；未知链或未部署 AA 栈的链**抛错**（不静默回退到 OxaChain）。 */
 function requireAaStack(chain: string): AaStack {
   if (!isAaChain(chain)) {
@@ -239,6 +257,9 @@ export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
     entryPoint: s.entryPoint as Address,
     rpcUrl: s.rpcUrl,
     kernelVersion: s.kernelVersion, // 按链：OxaChain 0.3.0-beta（4 参数），BSC/ETH/BASE 0.3.1（5 参数）
+    // 按链：三链 payload（链上只存 permissionsHash）／OxaChain onchain。**必须显式传** ——
+    // 本网关自建 chainConfig，aa-sdk 的 env 读取路径不经此处，缺省会静默走 onchain → 恒 AA24。
+    sessionSigMode: AA_SESSION_SIG_MODE[chain],
     kernelFactory: s.kernelFactory as Address,
     kernelImplementation: s.kernelImplementation as Address,
     sessionModule: s.sessionModule as Address,
