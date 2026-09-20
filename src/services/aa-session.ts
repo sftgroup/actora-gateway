@@ -25,6 +25,8 @@
 // ---------------------------------------------------------------------------
 
 import {
+  encodeFunctionData,
+  parseAbi,
   toFunctionSelector,
   type Address,
   type Hex,
@@ -36,6 +38,7 @@ import { log } from './chain-data-reader'
 import {
   AA_GAS,
   AA_RELAY_PRODUCT,
+  ERC20_APPROVE_SELECTOR,
   ESCROW_DEPOSIT_SELECTOR,
   SUBSCRIBE_SELECTOR,
   aaChainSupported,
@@ -61,7 +64,7 @@ import {
   resolveExistingSessionId,
 } from './aa-account'
 
-/** 零地址（ETH 计费计划 pay_token = 0x0 才支持自动续订） */
+/** 零地址 = 原生币计费（pay_token = 0x0）。非零即 ERC-20 计价（轨 A，见 isTokenPlan） */
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 /** 续订轨道：chain = 链上 SubscriptionManager；x402 = escrow 充值 + 链下记账 */
@@ -104,6 +107,73 @@ export function resolveAutoRenewChain(chain?: string): AaChain {
  * scripts/aa-benignfix-probe.mjs；confirm 纯授权不扣费）。
  */
 const OWNER_SELECTOR: Hex = toFunctionSelector('owner()')
+
+// ============================================================================
+// 轨 A：ERC-20 计价订阅（USDC/USDT）与 session 授权
+// ============================================================================
+// 链路事实（三条叠加，决定了下面唯一可行的形态）：
+//   1. 合约是 pull：SubscriptionManager.subscribe() 对 ERC-20 计划做
+//      `safeTransferFrom(msg.sender, …, plan.price)`（contracts L265），且强制
+//      `msg.value == 0`（L229）⇒ 智能账户必须先给 SubscriptionManager 授信；
+//   2. session key **不能调 transferFrom**（`0x23b872dd` 链上被拒，防绕过）⇒ 授信只能
+//      通过 `approve` 表达，而 approve 必须由某个 UserOp 执行；
+//   3. SDK `buildSessionUserOp` **只接受单笔 call**（无批量）⇒ 无法「同一笔里 approve +
+//      subscribe」。
+// 故采用**方案 1（一次性授信）**：把 approve 放进 ENABLE-mode UserOp 里那**唯一一笔**良性
+// 调用（原生币计划那笔是 SM.owner()），于是「授权 + 开 session」一次完成，续订期退回
+// **单笔 subscribe**（与原生币路径同形、无额外 gas）。逐次 approve（方案 2）需要每次两笔
+// UserOp，relay 服务费与 gas 翻倍，故未采用。
+// ============================================================================
+
+const ERC20_APPROVE_ABI = parseAbi([
+  'function approve(address spender, uint256 amount) returns (bool)',
+])
+
+/** 该计划是否 ERC-20 计价（`pay_token` 非零）。 */
+export function isTokenPlan(payToken: unknown): boolean {
+  const t = String(payToken ?? '').toLowerCase()
+  return t !== '' && t !== ZERO_ADDRESS
+}
+
+/**
+ * ERC-20 计划的一次性授信额度 = 单价 × 会话最大续订次数（`aaAutoRenewMaxCount`）。
+ *
+ * 为何**刻意对齐会话自身的 `countLimit`**：该额度不超过本会话本来就被允许的最坏调用量
+ * （默认 366 次），因此不引入超出会话授权的额外暴露；同时避免「额度先用完 → 后续续订必然
+ * revert」的静默失败 —— 若取更小的倍数，额度耗尽后只能靠 owner 重新签名授权（重新走一遍
+ * enable），而 session key 无权自行 approve。
+ */
+export function erc20ApproveCap(planPriceWei: bigint): bigint {
+  return planPriceWei * BigInt(Math.max(config.aaAutoRenewMaxCount, 1))
+}
+
+/**
+ * ENABLE-mode UserOp 内执行的那一笔调用。**必须命中即将生效的策略白名单**，否则 Session
+ * Module 校验失败 → FailedOp AA24；且 enable 与 confirm 两处必须逐字节一致，否则重建 draft
+ * 的 digest 与用户签名失配（409）。
+ *   · 原生币计划：`SubscriptionManager.owner()`（无副作用，历史口径）
+ *   · ERC-20 计划：`token.approve(SubscriptionManager, cap)` —— 同一次 enable 里顺手完成
+ *     一次性授信（金额受 `tokenLimits` 单笔/日累计链上约束）
+ */
+export function enableCallFor(
+  chain: string,
+  payToken: string | null | undefined,
+  planPriceWei: bigint,
+): { target: Address; value: bigint; data: Hex } {
+  const sm = subscriptionManagerFor(chain)
+  if (!isTokenPlan(payToken)) {
+    return { target: sm, value: 0n, data: OWNER_SELECTOR }
+  }
+  return {
+    target: String(payToken).toLowerCase() as Address,
+    value: 0n,
+    data: encodeFunctionData({
+      abi: ERC20_APPROVE_ABI,
+      functionName: 'approve',
+      args: [sm, erc20ApproveCap(planPriceWei)],
+    }),
+  }
+}
 
 // ============================================================================
 // L12：链上 session 残留检测 + 撤销 UserOp（Kernel v3 单 session 结构自愈）
@@ -323,11 +393,14 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   if (p.planPriceWei && String(plan.price) !== String(p.planPriceWei)) {
     throw new Error('plan price mismatch (plan vs provided)')
   }
-  // 自动续订仅支持 ETH 计费：ERC20 计划链上 subscribe() 要求 msg.value==0，
-  // 而 session 策略以 value 支付订阅费，ERC20 续订必然 revert（见测试用例 L2）；
-  // x402 轨道同理（escrow 金库无 ERC-20 入金面）。
-  if (plan.pay_token && String(plan.pay_token).toLowerCase() !== ZERO_ADDRESS) {
-    const err = new Error('auto-renew only supports ETH plans (pay_token must be zero address)') as Error & { status?: number }
+  // 轨 A（ERC-20 计价订阅）：chain 轨道经「一次性 approve + 合约 pull」扣款，已支持；
+  // x402 轨道是向 escrow 充入**原生币**并按 Deposited 事件记账，ERC-20 计划语义不成立
+  // ⇒ 明确 422，绝不静默按错误的资产扣款。
+  const tokenPlan = isTokenPlan(plan.pay_token)
+  if (tokenPlan && rail === 'x402') {
+    const err = new Error(
+      'ERC-20 priced plans are only supported on the chain rail (the x402 rail tops up the native escrow)',
+    ) as Error & { status?: number }
     err.status = 422
     throw err
   }
@@ -384,24 +457,54 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   }
   const renewTarget: Address = rail === 'x402' ? (escrow as Address) : sm
   const renewSelector: Hex = rail === 'x402' ? ESCROW_DEPOSIT_SELECTOR : SUBSCRIBE_SELECTOR
-  const permissions = [
-    {
-      targets: [renewTarget],
-      selectors: [renewSelector],
-      valueLimit: priceWei, // 单笔限额 = 订阅价
-      countLimit: config.aaAutoRenewMaxCount, // 总调用上限（2 年窗口保护）
-      dailyLimit: priceWei, // 每天最多续订一次
-    },
-    {
-      // ENABLE-mode 良性调用白名单（无副作用）：benignCall 必须命中白名单，
-      // 否则 Session Module 校验失败 → FailedOp AA24（见 aa-session 头注）。
-      targets: [sm],
-      selectors: [OWNER_SELECTOR],
-      valueLimit: 0n,
-      countLimit: 1,
-      dailyLimit: 0n,
-    },
-  ]
+  const approveCap = erc20ApproveCap(priceWei)
+  const permissions = tokenPlan
+    ? [
+        {
+          // 轨 A 一次性授信：enable 时那笔 `token.approve(SM, cap)`（benignCall）。
+          // `valueLimit` 取 1 wei 而非 0 —— SDK 约定 0n = 不限，无法表达「必须为 0」。
+          targets: [String(plan.pay_token).toLowerCase() as Address],
+          selectors: [ERC20_APPROVE_SELECTOR],
+          valueLimit: 1n,
+          countLimit: 1, // 只允许这一笔 approve（session key 无法再自行提额）
+          dailyLimit: 0n,
+          // 金额级链上约束：tokenLimits 仅在「本次 call 的 target == token 合约」时生效，
+          // 故正好卡住这笔 approve 的金额（续订那笔的 target 是 SM，不适用）。
+          tokenLimits: [
+            {
+              token: String(plan.pay_token).toLowerCase() as Address,
+              maxPerTx: approveCap,
+              maxDaily: approveCap,
+            },
+          ],
+        },
+        {
+          // 续订：subscribe(planId)。ERC-20 计划合约强制 msg.value == 0，故 valueLimit 取 1 wei
+          targets: [renewTarget],
+          selectors: [renewSelector],
+          valueLimit: 1n,
+          countLimit: config.aaAutoRenewMaxCount, // 总调用上限（2 年窗口保护）
+          dailyLimit: 0n,
+        },
+      ]
+    : [
+        {
+          targets: [renewTarget],
+          selectors: [renewSelector],
+          valueLimit: priceWei, // 单笔限额 = 订阅价
+          countLimit: config.aaAutoRenewMaxCount, // 总调用上限（2 年窗口保护）
+          dailyLimit: priceWei, // 每天最多续订一次
+        },
+        {
+          // ENABLE-mode 良性调用白名单（无副作用）：benignCall 必须命中白名单，
+          // 否则 Session Module 校验失败 → FailedOp AA24（见 aa-session 头注）。
+          targets: [sm],
+          selectors: [OWNER_SELECTOR],
+          valueLimit: 0n,
+          countLimit: 1,
+          dailyLimit: 0n,
+        },
+      ]
   const relay = await relayRequest('/v1/session', {
     chain: relayChainFor(chain),
     product: AA_RELAY_PRODUCT,
@@ -431,7 +534,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     chainConfig: cfg,
     account: accountAddress as Address,
     policy,
-    benignCall: { target: sm, value: 0n, data: OWNER_SELECTOR },
+    benignCall: enableCallFor(chain, plan.pay_token, BigInt(planPriceWei)),
     gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
 
@@ -519,6 +622,16 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   if (!rows[0]) throw new Error('no pending auto-renew session (call enable first)')
   const row = rows[0]
 
+  // ERC-20 计划（轨 A）的良性调用是 `token.approve(SM, price × N)`，**金额依赖套餐单价** ⇒
+  // 必须与 createAutoRenew 读到同一 (chain, plan_id) 的 pay_token/price，否则重建的 callData
+  // 与用户已签名的 digest 不一致（报 409 失配）。
+  const planRes = await pool.query(
+    `SELECT pay_token, price FROM subscription_plans WHERE plan_id = $1 AND chain = $2`,
+    [p.planId, chain],
+  )
+  if (!planRes.rows[0]) throw new Error(`plan #${p.planId} not found on ${chain}`)
+  const planRow = planRes.rows[0]
+
   const aa = await loadAaSdk()
   const cfg = getAaChainConfig(chain)
   const policy = parsePolicy(row.policy_json)
@@ -527,10 +640,10 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
     chainConfig: cfg,
     account: row.account_address as Address,
     policy,
-    // 与 createAutoRenew 一致的良性调用（白名单含 owner() 条目），否则重建的
-    // UserOp 执行调用不在白名单 → FailedOp AA24；digest 亦因 callData 不同而失配。
-    // target 必须与 enable 时同一链的 SubscriptionManager（链不同地址不同）。
-    benignCall: { target: subscriptionManagerFor(chain), value: 0n, data: OWNER_SELECTOR },
+    // 与 createAutoRenew 一致的良性调用，否则重建的 UserOp 执行调用不在白名单 →
+    // FailedOp AA24；digest 亦因 callData 不同而失配。
+    // 原生币计划 = SM.owner()；ERC-20 计划 = token.approve(SM, cap)（金额 = price × N）。
+    benignCall: enableCallFor(chain, planRow.pay_token, BigInt(String(planRow.price))),
     gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
   const sessionKey = decryptApiKey(row.session_key_enc, config.masterEncryptionKey)

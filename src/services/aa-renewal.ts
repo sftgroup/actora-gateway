@@ -38,7 +38,7 @@ import {
   subscriptionManagerFor,
   type AaChain,
 } from '../lib/aa-relay'
-import { resolveAutoRenewChain, type AutoRenewRail } from './aa-session'
+import { isTokenPlan, resolveAutoRenewChain, type AutoRenewRail } from './aa-session'
 import { getAccountFunding } from './aa-account'
 import { paymentsBridge } from './payments-bridge'
 import { verifyAndCredit } from './x402'
@@ -399,7 +399,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   // ⑤ 计划仍有效（x402 轨道还需 period 用于链下续期记账）。**按链限定**：
   //    plan_id 只在链内唯一，不带链会取到别的链的价格（实测差 10 倍）。
   const planRes = await pool.query(
-    `SELECT price, period, active FROM subscription_plans WHERE plan_id = $1 AND chain = $2`,
+    `SELECT price, period, active, pay_token FROM subscription_plans WHERE plan_id = $1 AND chain = $2`,
     [planId, chain],
   )
   if (!planRes.rows[0] || !planRes.rows[0].active) {
@@ -409,11 +409,29 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   }
   const priceWei = String(planRes.rows[0].price)
   const planPeriod = String(planRes.rows[0].period ?? 'month')
+  // 轨 A（ERC-20 计价，pay_token 非零）：合约对 ERC-20 计划强制 msg.value == 0 并走
+  // `safeTransferFrom` pull（SubscriptionManager L229/L265）⇒ 续订的 execute value 必须为
+  // 0（只有 enable 时那次一次性 approve 授过信）。原生币计划仍带 price。
+  const tokenPlan = isTokenPlan(planRes.rows[0].pay_token)
+  const callValue = tokenPlan ? 0n : BigInt(priceWei)
 
   // ⑥ 链下策略预检（target/selector/valueLimit/有效期）—— 目标按轨道 + 按链解析，
   //    必须与 createAutoRenew 写入 session 策略时的 target/selector 完全一致。
   let renewTarget: Address
   if (rail === 'x402') {
+    // 轨 A × x402 不成立：x402 是向 escrow 充入**原生币**并按 Deposited 事件记账，
+    // ERC-20 计划在此语义下无从扣款（与 aa-session 的 422 同口径，防御性拒绝 + 暂停）。
+    if (tokenPlan) {
+      await markRenewError(
+        subscriber,
+        agentId,
+        planId,
+        chain,
+        'ERC-20 priced plans are only supported on the chain rail (the x402 rail tops up the native escrow)',
+        { fatal: true },
+      )
+      return null
+    }
     // x402 链下记账走 @0xinfrax/payments（其 ChainKey 仅 oxachain/sepolia）→
     // 非 OxaChain 的 x402 会在错误的链上充值、却按另一条链记账 → 直接暂停。
     if (chain !== 'oxachain') {
@@ -449,7 +467,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   const call = {
     target: renewTarget,
     selector: rail === 'x402' ? ESCROW_DEPOSIT_SELECTOR : SUBSCRIBE_SELECTOR,
-    value: BigInt(priceWei),
+    value: callValue,
   }
   const v = aa.validateSessionCall(policy, call, BigInt(nowSec))
   if (!v.ok) {
@@ -468,7 +486,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   const funding = await getAccountFunding(row.account_address, chain)
   const fundingShortages = checkFundingSufficiency(
     funding,
-    BigInt(priceWei ?? 0),
+    callValue, // token 计划不消耗原生币（ERC-20 由合约 pull），故为 0n
     relayServiceFeeWeiFor(chain),
     { escrowMargin: 1n, requirePrice: false },
   )
@@ -490,7 +508,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
     account: row.account_address as Address,
     sessionId: row.session_id,
     agentSigner,
-    call: { target: renewTarget, value: BigInt(priceWei), data },
+    call: { target: renewTarget, value: callValue, data },
     gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
   await pool.query(

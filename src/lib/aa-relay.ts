@@ -220,6 +220,22 @@ export function relayChainFor(chain: string): string {
 export const SUBSCRIBE_SELECTOR: Hex = toFunctionSelector('subscribe(uint256)')
 
 /**
+ * ERC-20 `approve(address,uint256)` selector —— **ERC-20 计价订阅**（轨 A）的一次性授信。
+ *
+ * 为什么必须落在 approve 上（两条链上/协议约束叠加的结果）：
+ *   1. 合约侧是 pull：SubscriptionManager.subscribe() 对 ERC-20 计划走
+ *      `safeTransferFrom(msg.sender, address(this), plan.price)`（合约 L265），故智能账户
+ *      必须先给 SubscriptionManager 授信；
+ *   2. session key **不能调 `transferFrom`**（`0x23b872dd` 链上被拒，防绕过，见 infraX
+ *      reply4 §1.1 边界 1）⇒ 授信只能由 session/owner 通过 `approve` 表达；
+ *   3. `tokenLimits` 只对「本次调用的 target == token 合约」生效（SDK `session-validate`：
+ *      `find(t => t.token === call.target)`），而 approve 正是该形态（金额取末位 uint256）。
+ * 即：**ERC-20 订阅的金额级链上限额只作用在 approve 这一笔上**，subscribe 内部那次
+ * pull 拿不到 token 金额约束（由 `targets`/`selectors`/`countLimit` 兜底）。
+ */
+export const ERC20_APPROVE_SELECTOR: Hex = toFunctionSelector('approve(address,uint256)')
+
+/**
  * InfraXEscrow.deposit() selector —— **x402 轨道**续订 UserOp 的目标选择器。
  * x402 轨道的订阅由 escrow 充值入账（gateway/src/services/x402.ts 的 Deposited
  * 事件兜底），故自动续订要重放的是「再充一期价格到金库」，而不是 subscribe()。

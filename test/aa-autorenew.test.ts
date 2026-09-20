@@ -7,9 +7,21 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 const queryMock = vi.hoisted(() => vi.fn())
 /** 智能账户三类资金 mock（getAccountFunding 链上读取，测试可控；默认全 0 = 资金不足） */
 const fundingMock = vi.hoisted(() => ({ native: 0n, epDeposit: 0n, escrow: 0n }))
+/** 轨 A（ERC-20 计价）用例的 SDK 抓取点 + 预测账户地址（hoisted 供 mock 工厂安全引用） */
+const aaState = vi.hoisted(() => ({
+  benignCall: null as any,
+  sessionCall: null as any,
+  account: '0x2222222222222222222222222222222222222222',
+}))
 
 vi.mock('../src/lib/db', () => ({
   getPool: () => ({ query: queryMock }),
+}))
+
+// session key 的加密/解密在单测里按恒等处理（真实实现见 lib/crypto；此处只验证接线）
+vi.mock('../src/lib/crypto', () => ({
+  encryptApiKey: (v: string) => v,
+  decryptApiKey: (v: string) => v,
 }))
 
 vi.mock('../src/config', () => ({
@@ -103,6 +115,25 @@ vi.mock('@0xinfrax/aa-sdk', () => ({
   MODULE_TYPE_VALIDATOR: 1n,
   getUserOpHash: vi.fn(() => '0x' + 'ab'.repeat(32)),
   estimateFeesPerGas: vi.fn(async () => ({ maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })),
+  // ── 轨 A / enable / 续订路径（抓取入参供断言；不实现真实编码） ──
+  PrivateKeySigner: class {
+    constructor(public readonly key: string) {}
+  },
+  encodeKernelFactoryData: vi.fn(() => ({
+    factory: '0x' + 'fa'.repeat(20),
+    factoryData: '0x' + 'fd'.repeat(32),
+  })),
+  predictWithFactoryGetAddress: vi.fn(async () => aaState.account),
+  isAccountDeployed: vi.fn(async () => true),
+  validateSessionCall: vi.fn(() => ({ ok: true })),
+  buildEnableSessionUserOp: vi.fn(async ({ benignCall }) => {
+    aaState.benignCall = benignCall
+    return { digest: '0x' + 'ee'.repeat(32) }
+  }),
+  buildSessionUserOp: vi.fn(async ({ call }) => {
+    aaState.sessionCall = call
+    return { sender: '0x' + '00'.repeat(20), nonce: 0n, callData: '0x', signature: '0x' }
+  }),
   buildDisableSessionUserOp: vi.fn(async ({ account, sessionId, gas }) => ({
     op: {
       sender: account,
@@ -126,12 +157,22 @@ vi.mock('@0xinfrax/aa-sdk', () => ({
   })),
 }))
 
+import { decodeFunctionData, parseAbi } from 'viem'
 import { resolveCurrentSubscription, resumeAutoRenew, runAutoRenewScan, watchFunding } from '../src/services/aa-renewal'
 import { resolveExistingSessionId } from '../src/services/aa-account'
-import { revokeAutoRenew, resolveAutoRenewChain } from '../src/services/aa-session'
+import {
+  createAutoRenew,
+  enableCallFor,
+  erc20ApproveCap,
+  isTokenPlan,
+  revokeAutoRenew,
+  resolveAutoRenewChain,
+} from '../src/services/aa-session'
 import {
   AA_KERNEL_VERSION,
   AA_SESSION_SIG_MODE,
+  ERC20_APPROVE_SELECTOR,
+  SUBSCRIBE_SELECTOR,
   applyFeeCap,
   getAaChainConfig,
   maxFeePerGasCapWei,
@@ -155,13 +196,31 @@ const subRow = (id: number, status: number, over: Record<string, unknown> = {}) 
 /** 按 SQL 分支路由的 pool.query 模拟（未命中分支 → 空 rows）。
  *  注意：vitest 在测试后 cleanup 阶段会 flush 未消费的 mock 调用（参数 undefined），
  *  必须容忍非字符串入参并返回空 rows，避免未捕获异常导致测试误判失败。 */
-function mockQueries(branches: { pointer?: any[]; newer?: any[]; fallback?: any[]; enabled?: any[] } = {}) {
+function mockQueries(
+  branches: {
+    pointer?: any[]
+    newer?: any[]
+    fallback?: any[]
+    enabled?: any[]
+    /** subscription_plans 行（轨 A 用例：带 pay_token 定价资产） */
+    plan?: any[]
+    /** fiat_subscriptions 指针查询（x402 轨道的订阅锚点） */
+    fiatPointer?: any[]
+  } = {},
+) {
   queryMock.mockImplementation((sql: unknown) => {
     if (typeof sql !== 'string') return Promise.resolve({ rows: [] })
     if (sql.includes('FROM chain_subscriptions WHERE subscription_id = $1')) return Promise.resolve({ rows: branches.pointer ?? [] })
     if (sql.includes('subscription_id > $5')) return Promise.resolve({ rows: branches.newer ?? [] })
     if (sql.includes('status IN (1,2)')) return Promise.resolve({ rows: branches.fallback ?? [] })
     if (sql.includes('FROM aa_auto_renew WHERE renew_status')) return Promise.resolve({ rows: branches.enabled ?? [] })
+    if (sql.includes('FROM fiat_subscriptions')) {
+      // 更新订阅探测（fs.id > $4）→ 空；指针/按 id 查询 → fiatPointer；回退分支 → 空
+      if (sql.includes('fs.id > $4')) return Promise.resolve({ rows: [] })
+      if (sql.includes('id = $1')) return Promise.resolve({ rows: branches.fiatPointer ?? [] })
+      return Promise.resolve({ rows: [] })
+    }
+    if (sql.includes('FROM subscription_plans')) return Promise.resolve({ rows: branches.plan ?? [] })
     return Promise.resolve({ rows: [] })
   })
 }
@@ -683,5 +742,269 @@ describe('revokeAutoRenew — 链上撤销守卫', () => {
     expect(body.op.callData).toContain('1f1b92e3') // invalidateNonce selector
     expect(body.op.callData).toContain('0000000000000000000000000000000000000000000000000000000000000001') // currentNonce(0)+1
     vi.unstubAllGlobals()
+  })
+})
+
+// ===========================================================================
+// 轨 A — ERC-20 计价订阅（USDC/USDT）：一次性授信 approve + 合约 pull 续订
+// ===========================================================================
+// 三条链路事实（见 aa-session 头注）：合约是 pull（先授信才能 subscribe）、session key
+// 不能调 transferFrom（只能 approve）、SDK 只支持单笔 call（无法同笔 approve+subscribe）
+// ⇒ 形态只能是「enable 时一次性 approve(price × N)，续订期单笔 subscribe 且 value = 0」。
+const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000'
+/** config.subscriptionManagerOxaChain */
+const SM = '0x1234567890123456789012345678901234567890'
+const APPROVE_ABI = parseAbi(['function approve(address spender, uint256 amount) returns (bool)'])
+const SUBSCRIBE_ABI_T = parseAbi(['function subscribe(uint256 planId) payable'])
+
+describe('轨 A — isTokenPlan / erc20ApproveCap', () => {
+  afterEach(() => {
+    config.aaAutoRenewMaxCount = 366
+  })
+
+  it('零地址 / 空值 = 原生币计划（pay_token = 0x0）', () => {
+    expect(isTokenPlan(ZERO_ADDR)).toBe(false)
+    expect(isTokenPlan(null)).toBe(false)
+    expect(isTokenPlan(undefined)).toBe(false)
+    expect(isTokenPlan('')).toBe(false)
+  })
+
+  it('非零地址 = ERC-20 计划（大小写无关）', () => {
+    expect(isTokenPlan(USDC)).toBe(true)
+    expect(isTokenPlan(USDC.toLowerCase())).toBe(true)
+  })
+
+  it('授信额度 = 单价 × 会话最大续订次数（对齐 countLimit，避免额度先耗尽）', () => {
+    expect(erc20ApproveCap(1_000_000n)).toBe(366_000_000n)
+  })
+
+  it('maxCount 非正时按 1 兜底（绝不授信 0 额度）', () => {
+    config.aaAutoRenewMaxCount = 0
+    expect(erc20ApproveCap(7n)).toBe(7n)
+  })
+})
+
+describe('轨 A — enableCallFor：ENABLE-mode 那笔唯一调用', () => {
+  it('原生币计划 → SubscriptionManager.owner()（历史口径不变）', () => {
+    const c = enableCallFor('oxachain', ZERO_ADDR, 1_000_000n)
+    expect(c.target.toLowerCase()).toBe(SM)
+    expect(c.value).toBe(0n)
+    expect(c.data).toBe('0x8da5cb5b') // owner() selector
+  })
+
+  it('ERC-20 计划 → token.approve(SM, price × N)（一次性授信）', () => {
+    const c = enableCallFor('oxachain', USDC, 1_000_000n)
+    expect(c.target).toBe(USDC.toLowerCase()) // 调用目标必须是 token 合约本身，否则 tokenLimits 不生效
+    expect(c.value).toBe(0n)
+    const { functionName, args } = decodeFunctionData({ abi: APPROVE_ABI, data: c.data })
+    expect(functionName).toBe('approve')
+    expect(String(args[0]).toLowerCase()).toBe(SM)
+    expect(args[1]).toBe(366_000_000n)
+  })
+
+  it('同一入参 → 同一 callData（enable 与 confirm 必须逐字节一致，否则 digest 409）', () => {
+    expect(enableCallFor('oxachain', USDC, 5n).data).toBe(enableCallFor('oxachain', USDC, 5n).data)
+  })
+})
+
+describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
+  beforeEach(() => {
+    queryMock.mockReset()
+    aaState.benignCall = null
+    // hasOnChainSession 走 readContract（viem mock 返回 epDeposit）→ 0n 表示链上无残留
+    fundingMock.native = 0n
+    fundingMock.epDeposit = 0n
+    fundingMock.escrow = 0n
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  const sessionFetch = () => {
+    const spy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 0,
+        data: {
+          accountAddress: ACCOUNT,
+          sessionId: '0x' + 'dd'.repeat(32),
+          signer: '0x' + 'cc'.repeat(20),
+          sessionKey: '0x' + '11'.repeat(32),
+        },
+      }),
+    }))
+    vi.stubGlobal('fetch', spy)
+    return spy
+  }
+
+  it('chain 轨道 ERC-20 计划 → approve 权限（含 tokenLimits）+ subscribe 权限；benignCall = approve', async () => {
+    mockQueries({
+      pointer: [subRow(10, 1, { amount_wei: '1000000', subscriber: EOA })],
+      plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+    })
+    const fetchSpy = sessionFetch()
+    const r = await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 1,
+      subscriptionId: 10,
+      planPriceWei: '1000000',
+      chain: 'oxachain',
+    })
+    expect(r.digest).toBe('0x' + 'ee'.repeat(32))
+    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
+    // ① 一次性授信：approve 一笔，金额受 tokenLimits 卡住
+    expect(permissions[0].targets).toEqual([USDC.toLowerCase()])
+    expect(permissions[0].selectors).toEqual([ERC20_APPROVE_SELECTOR])
+    expect(permissions[0].countLimit).toBe(1)
+    expect(permissions[0].tokenLimits).toEqual([
+      { token: USDC.toLowerCase(), maxPerTx: '366000000', maxDaily: '366000000' },
+    ])
+    // ② 续订：subscribe(planId)，不得带原生币（合约 require(msg.value == 0)）
+    expect(permissions[1].targets).toEqual([SM])
+    expect(permissions[1].selectors).toEqual([SUBSCRIBE_SELECTOR])
+    expect(permissions[1].valueLimit).toBe('1')
+    expect(permissions[1].countLimit).toBe(366)
+    // ENABLE-mode 执行的那一笔 = approve(SM, price × N)
+    expect(aaState.benignCall.target).toBe(USDC.toLowerCase())
+    expect(decodeFunctionData({ abi: APPROVE_ABI, data: aaState.benignCall.data }).args[1]).toBe(366_000_000n)
+  })
+
+  it('chain 轨道原生币计划 → 策略保持历史两条权限（owner() 良性调用）', async () => {
+    mockQueries({
+      pointer: [subRow(10, 1, { subscriber: EOA })],
+      plan: [{ plan_id: 1, agent_id: 1, price: '1000000000000000', active: true, pay_token: ZERO_ADDR }],
+    })
+    const fetchSpy = sessionFetch()
+    await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 1,
+      subscriptionId: 10,
+      planPriceWei: '1000000000000000',
+      chain: 'oxachain',
+    })
+    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
+    expect(permissions[0].selectors).toEqual([SUBSCRIBE_SELECTOR])
+    expect(permissions[0].valueLimit).toBe('1000000000000000')
+    expect(permissions[0].tokenLimits).toBeUndefined()
+    expect(permissions[1].selectors).toEqual(['0x8da5cb5b'])
+    expect(aaState.benignCall.data).toBe('0x8da5cb5b')
+  })
+
+  it('x402 轨道 + ERC-20 计划 → 422（escrow 只收原生币，绝不按错误资产扣款）', async () => {
+    mockQueries({
+      fiatPointer: [{ id: 10, subscriber: EOA, agent_id: 1, plan_id: 1, status: 'active' }],
+      plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+    })
+    const fetchSpy = sessionFetch()
+    const err = await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 1,
+      subscriptionId: 10,
+      rail: 'x402',
+      chain: 'oxachain',
+    }).catch((e: Error & { status?: number }) => e)
+    expect(err.status).toBe(422)
+    expect(err.message).toContain('only supported on the chain rail')
+    expect(fetchSpy).not.toHaveBeenCalled() // 未创建 session、未产生任何链上副作用
+  })
+})
+
+describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pull）', () => {
+  const POLICY_JSON = JSON.stringify({
+    network: 'evm',
+    sessionId: '0x' + 'dd'.repeat(32),
+    signer: '0x' + 'cc'.repeat(20),
+    validAfter: '0',
+    validUntil: '9999999999',
+    permissions: [],
+  })
+  const expiresSoon = () => Math.floor(Date.now() / 1000) + 6 * 3600 // 已进入续订窗口
+  const enabledRow = (rail: string) => ({
+    subscriber: EOA,
+    agent_id: 1,
+    plan_id: 1,
+    chain: 'oxachain',
+    rail,
+    account_address: ACCOUNT,
+    session_id: '0x' + 'dd'.repeat(32),
+    session_key_enc: 'enc',
+    policy_json: POLICY_JSON,
+    current_subscription_id: 10,
+    current_fiat_subscription_id: 10,
+    last_renew_at: null,
+  })
+  const confirmedFetch = () => {
+    const spy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 0,
+        data: {
+          userOpHash: '0x' + 'ab'.repeat(32),
+          status: 'confirmed',
+          receipt: { success: true, txHash: '0x' + 'cd'.repeat(32) },
+        },
+      }),
+    }))
+    vi.stubGlobal('fetch', spy)
+    return spy
+  }
+
+  beforeEach(() => {
+    queryMock.mockReset()
+    aaState.sessionCall = null
+    fundingMock.native = 10n ** 16n
+    fundingMock.epDeposit = 10n ** 16n
+    fundingMock.escrow = 10n ** 16n
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('ERC-20 计划 → call.value = 0n（带原生币会被合约 revert），data = subscribe(planId)', async () => {
+    mockQueries({
+      enabled: [enabledRow('chain')],
+      pointer: [subRow(10, 1, { expires_at: expiresSoon(), amount_wei: '1000000' })],
+      plan: [{ price: '1000000', period: 'month', active: true, pay_token: USDC }],
+    })
+    confirmedFetch()
+    const r = await runAutoRenewScan()
+    expect(r).toEqual({ checked: 1, renewed: 1, failed: 0, alerts: 0 })
+    expect(aaState.sessionCall.target.toLowerCase()).toBe(SM)
+    expect(aaState.sessionCall.value).toBe(0n) // 关键：不是一期价格
+    expect(decodeFunctionData({ abi: SUBSCRIBE_ABI_T, data: aaState.sessionCall.data }).args[0]).toBe(1n)
+  })
+
+  it('原生币计划 → call.value = 一期价格（回归：行为不变）', async () => {
+    mockQueries({
+      enabled: [enabledRow('chain')],
+      pointer: [subRow(10, 1, { expires_at: expiresSoon() })],
+      plan: [{ price: '1000000000000000', period: 'month', active: true, pay_token: ZERO_ADDR }],
+    })
+    confirmedFetch()
+    const r = await runAutoRenewScan()
+    expect(r.renewed).toBe(1)
+    expect(aaState.sessionCall.value).toBe(1_000_000_000_000_000n)
+  })
+
+  it('x402 轨道 + ERC-20 计划 → 防御性 fatal 暂停，不发起任何 UserOp', async () => {
+    mockQueries({
+      enabled: [enabledRow('x402')],
+      fiatPointer: [
+        { subscription_id: 10, status: 'active', expires_at: expiresSoon(), amount_wei: '1000000' },
+      ],
+      plan: [{ price: '1000000', period: 'month', active: true, pay_token: USDC }],
+    })
+    confirmedFetch()
+    const r = await runAutoRenewScan()
+    expect(r).toEqual({ checked: 1, renewed: 0, failed: 0, alerts: 0 })
+    expect(aaState.sessionCall).toBeNull() // 未构造/提交 UserOp
+    const paused = queryMock.mock.calls.find(
+      (c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes(`renew_status = 'paused'`),
+    )
+    expect(paused).toBeDefined()
+    const params = (paused as unknown[])[1] as string[]
+    expect(params.some((v) => String(v).includes('ERC-20 priced plans are only supported on the chain rail'))).toBe(true)
   })
 })
