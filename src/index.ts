@@ -38,6 +38,7 @@ import billingRouter from './routes/billing'
 import agentWalletsRouter from './routes/agent-wallets'
 import agentsCentralRouter from './routes/agents-central'
 import autoRenewRouter from './routes/auto-renew'
+import { startBackgroundJobs, stopBackgroundJobs } from './services/background-jobs'
 
 const app = express()
 
@@ -241,10 +242,7 @@ app.use(globalErrorHandler)
 function shutdown(signal: string): void {
   console.log(`[Actora Gateway] ${signal} received — shutting down`)
   Promise.allSettled([
-    import('./services/a2a-worker').then(({ stopA2AWorker }) => stopA2AWorker()),
-    import('./services/schedule-daemon').then(({ stopScheduleDaemon }) => stopScheduleDaemon()),
-    import('./services/reconcile-x402').then(({ stopX402Reconciler }) => stopX402Reconciler()),
-    import('./services/aa-autorenew').then(({ stopAutoRenewDaemon }) => stopAutoRenewDaemon()),
+    stopBackgroundJobs(),
     closePool(),
   ]).finally(() => process.exit(0))
 }
@@ -257,70 +255,6 @@ app.listen(config.port, () => {
   console.log(`[Actora Gateway] Running on port ${config.port}`)
   console.log(`[Actora Gateway] Mode: ${config.nodeEnv}`)
 
-  // Start A2A background worker for multi-agent task processing
-  import('./services/a2a-worker').then(({ startA2AWorker }) => {
-    startA2AWorker()
-    console.log('[Actora Gateway] A2A Worker started')
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start A2A Worker:', err.message)
-  })
-
-  // Start schedule daemon (R10): poll due user schedules → create chat tasks
-  import('./services/schedule-daemon').then(({ startScheduleDaemon }) => {
-    startScheduleDaemon()
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start schedule daemon:', err.message)
-  })
-
-  // Start x402 ledger ↔ on-chain reconciliation job (t3)
-  import('./services/reconcile-x402').then(({ startX402Reconciler }) => {
-    startX402Reconciler()
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start x402 reconciler:', err.message)
-  })
-
-  // Start ERC-4337 auto-renew daemon (t9): due-subscription scan → session-key UserOps
-  import('./services/aa-autorenew').then(({ startAutoRenewDaemon }) => {
-    startAutoRenewDaemon()
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start auto-renew daemon:', err.message)
-  })
-
-  // Start escrow billing reconciliation (e5): sync Charged/Refunded → reconcile renew_log
-  import('./services/reconcile-escrow').then(({ startEscrowReconciler }) => {
-    startEscrowReconciler()
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start escrow reconciler:', err.message)
-  })
-
-  // Start agent sync event watcher (incremental on-chain updates)
-  import('./services/agent-indexer').then(({ startAgentSyncWatchers, startPlanSyncWatchers, startSubscriptionSyncWatchers, syncPlanHistory, syncSubscriptionHistory, syncAgents }) => {
-    startAgentSyncWatchers()
-    startPlanSyncWatchers()
-    startSubscriptionSyncWatchers()
-
-    // Backfill plans table from PlanCreated history (non-blocking)
-    syncPlanHistory().catch(err =>
-      console.error('[Actora Gateway] Plan history sync failed:', err.message)
-    )
-
-    // Backfill chain_subscriptions from Subscribed history (non-blocking)
-    syncSubscriptionHistory().catch(err =>
-      console.error('[Actora Gateway] Subscription history sync failed:', err.message)
-    )
-
-    // Full-sync fallback timer (keeps agents table consistent if events are missed)
-    if (config.agentsSyncIntervalSec > 0) {
-      setInterval(() => {
-        syncAgents().then(({ synced, total }) => {
-          if (synced > 0) console.log(`[agent-indexer] Fallback full sync: ${synced}/${total}`)
-        }).catch(err =>
-          console.error('[agent-indexer] Fallback full sync failed:', err.message)
-        )
-      }, config.agentsSyncIntervalSec * 1000)
-      console.log(`[Actora Gateway] Agent full-sync fallback every ${config.agentsSyncIntervalSec}s`)
-    }
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start agent sync watcher:', err.message)
-  })
+  // Start all process-lifetime background workers/timers (see services/background-jobs.ts)
+  startBackgroundJobs()
 })
