@@ -10,14 +10,21 @@ import { Router, Request, Response } from 'express'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import type { ChainKey } from '../services/chain-data-reader'
 import { hasSubscriptionAccess } from '../services/subscription-access'
+import { normalizeChain } from '../services/chain-config'
+import { BadRequestError } from '../middleware/error-handler'
 
 const router = Router()
 
+/**
+ * 链归一化（#12）：省略 → oxachain（历史默认）；非空但未注册 → 400。
+ * 此前未识别的链会被静默当成 oxachain 查询，调用方拿到错链数据而不自知。
+ */
 function resolveChain(req: Request): ChainKey {
-  const c = String(req.query.chain ?? 'oxachain').toLowerCase()
-  // 多链：sepolia（测试）/ oxachain（默认）/ bsc（BSC 主网市场）/ ethereum、base（预留，合约未部署）
-  if (c === 'sepolia' || c === 'bsc' || c === 'ethereum' || c === 'base') return c
-  return 'oxachain'
+  const chain = normalizeChain(req.query.chain, 'oxachain')
+  if (!chain) {
+    throw new BadRequestError(`Unsupported chain "${String(req.query.chain)}" (use sepolia | oxachain | bsc | ethereum | base)`)
+  }
+  return chain
 }
 
 /** 未部署链（预留）→ 503，避免对 0x0 合约发起查询。 */

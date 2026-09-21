@@ -6,7 +6,9 @@ import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { encryptApiKey, decryptApiKey } from '../lib/crypto'
 import { generateApiKey, hashApiKey } from '../middleware/auth'
+import { isUuid } from '../services/tenant-keys'
 import { config } from '../config'
+import { usdToWei } from '../lib/money'
 
 const router = Router()
 
@@ -44,7 +46,7 @@ router.get('/plans', async (_req: Request, res: Response) => {
     const plans = result.rows.map((p) => {
       const usd = parseFloat(String(p.price_monthly))
       const priceWei = Number.isFinite(usd) && usd > 0
-        ? BigInt(Math.round((usd / config.fiatTokenUsdPrice) * 1e18)).toString()
+        ? usdToWei(usd).toString()
         : '0'
       return { ...p, price_wei: priceWei }
     })
@@ -157,7 +159,7 @@ router.delete('/keys/:keyId', async (req: Request, res: Response) => {
   // (unhandled → request hangs → leaks the tenant's concurrency slot), so treat
   // malformed ids as "not found".
   const keyId = String(req.params.keyId)
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(keyId)) {
+  if (!isUuid(keyId)) {
     res.status(404).json({ error: 'Key not found' })
     return
   }
@@ -176,7 +178,7 @@ router.delete('/keys/:keyId', async (req: Request, res: Response) => {
 router.post('/keys/:keyId/validate', async (req: Request, res: Response) => {
   const pool = getPool()
   const keyId = String(req.params.keyId)
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(keyId)) {
+  if (!isUuid(keyId)) {
     res.status(404).json({ error: 'Key not found' })
     return
   }

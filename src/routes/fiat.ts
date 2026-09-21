@@ -11,9 +11,11 @@
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { isEvmAddress } from '../lib/address'
 import { config } from '../config'
 import { log } from '../services/chain-data-reader'
 import { paymentsService } from '../services/payments'
+import { PAYMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
 import { isPaymentError } from '@0xinfrax/payments'
 
 const router = Router()
@@ -37,7 +39,13 @@ router.post('/checkout', async (req: Request, res: Response, next) => {
       res.status(400).json({ error: 'subscriber, agentId and amountCents (or planId for auto-pricing) are required' })
       return
     }
-    const chainSlot: 'oxachain' | 'sepolia' = String(chain ?? config.x402Chain).toLowerCase() === 'sepolia' ? 'sepolia' : 'oxachain'
+    // 链归一化（#12）：非法/未开通链显式 400，不静默降级成 oxachain（否则会拿
+    // 错链的 SubscriptionManager 去自动定价）。
+    const chainSlot = normalizeChainIn(chain, PAYMENT_CHAINS, x402ChainKey())
+    if (!chainSlot) {
+      res.status(400).json({ error: `Unsupported chain "${String(chain)}" (use ${PAYMENT_CHAINS.join(' | ')})` })
+      return
+    }
     const result = await paymentsService.createPayment({
       method: 'fiat',
       subscriber,
@@ -111,7 +119,7 @@ router.post('/webhook', async (req: Request, res: Response, next) => {
 router.get('/subscriptions', async (req: Request, res: Response, next) => {
   try {
     const subscriber = String(req.query.subscriber ?? '').toLowerCase()
-    if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
+    if (!isEvmAddress(subscriber)) {
       res.status(400).json({ error: 'subscriber (0x wallet address) is required' })
       return
     }

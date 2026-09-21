@@ -7,14 +7,10 @@
 // ---------------------------------------------------------------------------
 
 import { PaymentsService, PgAuthorizationStore, PgMPPSessionStore } from '@0xinfrax/payments'
-import type { ChainKey } from '@0xinfrax/payments'
 import { config } from '../config'
 import { getPool } from '../lib/db'
+import { x402ChainKey, mppChainKey } from './chain-config'
 import { actoraPaymentStore, paymentsBridge } from './payments-bridge'
-
-function resolveX402Chain(): ChainKey {
-  return config.x402Chain === 'sepolia' ? 'sepolia' : 'oxachain'
-}
 
 export const paymentsService = new PaymentsService({
   store: actoraPaymentStore,
@@ -49,7 +45,7 @@ export const paymentsService = new PaymentsService({
     enabled: config.x402Enabled,
     payTo: config.x402PayTo,
     priceWei: config.x402PriceWei,
-    chain: resolveX402Chain(),
+    chain: x402ChainKey(),
     // OE-5 escrow（金库托管）：@0xinfrax/payments ≥0.1.4（AX-1 服务层透传已修复）。
     // 配置后 verify 双路径兼容：native 直转 payTo 仍可入账；资金优先经 InfraXEscrow
     // 托管（tx.to==escrow + Deposited 事件）。生产 escrow proxy：0x8Bf8Ff…（oxachain）。
@@ -82,7 +78,7 @@ export const paymentsService = new PaymentsService({
           enabled: true,
           domain: config.mppDomain,
           payee: config.mppPayee,
-          chain: (config.mppChain === 'sepolia' ? 'sepolia' : 'oxachain') as ChainKey,
+          chain: mppChainKey(),
           settleThresholdWei: config.mppSettleThresholdWei,
           settleIntervalSec: config.mppSettleIntervalSec,
         }

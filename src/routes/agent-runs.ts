@@ -5,9 +5,7 @@ import { Router, Request, Response } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
 import { x402Available, x402Satisfied } from '../services/x402'
 import { canAccessAgent, resolveAccessSubject } from '../services/agent-access'
-import { getPool } from '../lib/db'
-import { decryptApiKey } from '../lib/crypto'
-import { config } from '../config'
+import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
 import { updateQuota } from '../middleware/rate-limiter'
 import { recordUsage } from '../services/usage'
@@ -39,20 +37,13 @@ router.post('/runs', async (req: Request, res: Response) => {
   // BYOK via stored tenant key: resolve the tenant's own key server-side so the
   // plaintext key never leaves the gateway. Takes precedence over X-Llm-* headers.
   if (tenantKeyId) {
-    const pool = getPool()
-    const keyRow = req.tenant
-      ? await pool.query(
-          `SELECT * FROM tenant_api_keys WHERE id = $1 AND tenant_id = $2 AND is_active = true`,
-          [tenantKeyId, req.tenant.id]
-        )
-      : { rows: [] }
-    if (keyRow.rows.length === 0) {
+    const tk = await resolveTenantKey(tenantKeyId, req.tenant?.id)
+    if (!tk) {
       return res.status(400).json({ error: 'Tenant API key not found or inactive' })
     }
-    const tk = keyRow.rows[0]
-    headerApiKey = decryptApiKey(tk.api_key, config.masterEncryptionKey)
+    headerApiKey = tk.key
     llmEndpoint = tk.endpoint
-    llmModel = tk.model
+    llmModel = tk.model ?? undefined
   }
 
   // Access boundary: chat only with agents the caller owns or is subscribed to.

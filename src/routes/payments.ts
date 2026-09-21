@@ -20,6 +20,7 @@
 
 import { Router, Request, Response } from 'express'
 import { config } from '../config'
+import { isEvmAddress } from '../lib/address'
 import { decodeHeader, isPaymentError } from '@0xinfrax/payments'
 import type { X402PaymentRequired } from '@0xinfrax/payments'
 import { paymentsService } from '../services/payments'
@@ -28,15 +29,29 @@ import { x402Available } from '../services/x402'
 import { createPaymentIntent, PaymentIntentError } from '../services/payment-intents'
 import { getPool } from '../lib/db'
 import { log } from '../services/chain-data-reader'
+import { CHAINS, PAYMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
 import type { ChainKey } from '@0xinfrax/payments'
 
 const router = Router()
 
+/**
+ * 支付 rail 的链归一化（#12）：用户传来的 chain 必须落在引擎已注册的链白名单内；
+ * 未识别/未开通 → 抛 400，**不再**静默降级成 oxachain（曾把 ?chain=bsc 当成
+ * OxaChain 去校验与结算）。省略 chain 时用 x402ChainKey()（配置默认链）。
+ */
 function resolveChain(slot?: string): ChainKey {
-  return String(slot ?? config.x402Chain).toLowerCase() === 'sepolia' ? 'sepolia' : 'oxachain'
+  const chain = normalizeChainIn(slot, PAYMENT_CHAINS, x402ChainKey())
+  if (!chain) {
+    throw new PaymentIntentError(400, `Unsupported chain "${String(slot)}" (use ${PAYMENT_CHAINS.join(' | ')})`)
+  }
+  return chain
 }
 
 function sendPaymentError(res: Response, err: unknown): boolean {
+  if (err instanceof PaymentIntentError) {
+    res.status(err.status).json({ error: err.message })
+    return true
+  }
   if (isPaymentError(err)) {
     switch (err.code) {
       case 'PROVIDER_ERROR':
@@ -156,10 +171,6 @@ router.post('/', async (req: Request, res: Response, next) => {
         return
     }
   } catch (err) {
-    if (err instanceof PaymentIntentError) {
-      res.status(err.status).json({ error: err.message })
-      return
-    }
     if (sendPaymentError(res, err)) return
     log.error(`payments create failed: ${(err as Error).message}`)
     next(err)
@@ -209,6 +220,7 @@ router.get('/access', async (req: Request, res: Response, next) => {
     const active = await paymentsService.resolveAccess(subscriber, { agentId }, { chain })
     res.json({ subscriber, agentId, chain, active })
   } catch (err) {
+    if (sendPaymentError(res, err)) return
     log.error(`payments access failed: ${(err as Error).message}`)
     next(err)
   }
@@ -221,7 +233,7 @@ router.get('/access', async (req: Request, res: Response, next) => {
 router.get('/subscriptions', async (req: Request, res: Response, next) => {
   try {
     const subscriber = String(req.query.subscriber ?? '').toLowerCase()
-    if (!/^0x[0-9a-f]{40}$/.test(subscriber)) {
+    if (!isEvmAddress(subscriber)) {
       res.status(400).json({ error: 'subscriber must be a 0x address' })
       return
     }
@@ -251,6 +263,7 @@ router.get('/subscriptions', async (req: Request, res: Response, next) => {
       })),
     })
   } catch (err) {
+    if (sendPaymentError(res, err)) return
     log.error(`payments subscriptions failed: ${(err as Error).message}`)
     next(err)
   }
@@ -258,7 +271,8 @@ router.get('/subscriptions', async (req: Request, res: Response, next) => {
 
 // GET /api/v1/payments/info — rails discovery / pricing
 router.get('/info', (_req: Request, res: Response) => {
-  const chain = resolveChain()
+  // 发现端点不因单条配置写错而 500：配置级归一化（非法值告警 + 回退生产链）。
+  const chain = x402ChainKey()
   const x402 = paymentsService.x402
   const mpp = paymentsService.mpp
   // payments 0.2.2（P3 形状变更）：单币 `stablecoinAsset()` → 多币 `stablecoinEntries()`。
@@ -293,7 +307,7 @@ router.get('/info', (_req: Request, res: Response) => {
         }
       : { enabled: false },
     mpp: mpp?.available() ? { enabled: true, payee: mpp.payeeOf(), chain: mpp.chain() } : { enabled: false },
-    chains: { chain, chainId: chain === 'sepolia' ? config.chainId : config.chainIdOxaChain },
+    chains: { chain, chainId: CHAINS[chain].chainId },
   })
 })
 

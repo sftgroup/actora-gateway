@@ -11,6 +11,7 @@
 
 import { Request, Response, NextFunction } from 'express'
 import { apiKeyAuth } from './auth'
+import { isAdminRequest } from '../lib/admin-key'
 
 export interface AgentPayerAuth {
   /** 'admin'（平台主密钥）| 'tenant'（租户 API Key） */
@@ -26,19 +27,8 @@ declare global {
 }
 
 export function agentPayerAuth(req: Request, res: Response, next: NextFunction): void {
-  const adminKey = process.env.ADMIN_KEY
-  const authHeader = req.headers.authorization
-  const xAdminKey = req.headers['x-admin-key'] as string | undefined
-
-  let token: string | undefined
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7)
-  } else if (xAdminKey) {
-    token = xAdminKey
-  }
-
   // 平台主密钥 → 全量 scope
-  if (token && adminKey && token === adminKey) {
+  if (isAdminRequest(req)) {
     req.agentPayerAuth = { scope: 'admin' }
     next()
     return

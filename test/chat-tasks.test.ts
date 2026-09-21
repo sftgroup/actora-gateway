@@ -276,7 +276,9 @@ describe('B-end platform-key mode — partner tasks without BYOK are metered', (
     proxyMock.createTask.mockResolvedValue(ok({ id: 't1', status: 'queued' }, 201))
     const res = await request(app)
       .post('/api/v1/sessions/s1/tasks')
-      .send({ ...inlineBody, tenantKeyId: 'key-1' })
+      // tenant_api_keys.id is a uuid column — the id must be UUID-shaped to pass
+      // the shape guard in services/tenant-keys.ts and reach the (mocked) lookup.
+      .send({ ...inlineBody, tenantKeyId: '3f1c9b7e-5a4d-4c2f-9e81-6b0d7a2c4f10' })
     expect(res.status).toBe(201)
     expect(proxyMock.createTask).toHaveBeenCalledTimes(1)
   })

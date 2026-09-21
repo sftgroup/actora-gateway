@@ -22,6 +22,7 @@ import { getPool } from '../lib/db'
 import { config } from '../config'
 import { encryptApiKey, decryptApiKey } from '../lib/crypto'
 import { verifyAndCredit } from './x402'
+import { WEI_PER_TOKEN } from '../lib/money'
 import { escrowDepositFunctionAbi } from '../lib/escrow-abi'
 import { log } from './chain-data-reader'
 
@@ -134,7 +135,7 @@ async function getSessionToken(wallet: AgentPayerWallet): Promise<string | null>
 }
 
 function weiToToken(wei: bigint): string {
-  const n = Number(wei) / 1e18
+  const n = Number(wei) / Number(WEI_PER_TOKEN)
   return n >= 1000 ? n.toFixed(2) : n.toFixed(6)
 }
 

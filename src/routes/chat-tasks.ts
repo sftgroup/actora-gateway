@@ -10,9 +10,7 @@
 import { Router, type Request, type Response as ExpressResponse } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
 import { canAccessAgent, resolveAccessSubject } from '../services/agent-access'
-import { getPool } from '../lib/db'
-import { decryptApiKey } from '../lib/crypto'
-import { config } from '../config'
+import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
 import { updateQuota } from '../middleware/rate-limiter'
 import { markTaskBilled } from '../services/task-billing'
@@ -42,24 +40,23 @@ function parallelTaskGate(req: Request, res: ExpressResponse, next: () => void):
 
 router.use(parallelTaskGate)
 
-/** Resolve stored BYOK (tenantKeyId) → plaintext key/endpoint/model. */
+/**
+ * Resolve stored BYOK (tenantKeyId) → plaintext key/endpoint/model.
+ * Anonymous callers (no tenant on the request) fall through to the platform /
+ * header key even if a stale tenantKeyId is present.
+ */
 async function resolveStoredKey(
   req: Request,
   tenantKeyId: string | undefined,
 ): Promise<{ key?: string; endpoint?: string; model?: string }> {
   if (!tenantKeyId || !req.tenant) return {}
-  const pool = getPool()
-  const { rows } = await pool.query(
-    `SELECT * FROM tenant_api_keys WHERE id = $1 AND tenant_id = $2 AND is_active = true`,
-    [tenantKeyId, req.tenant.id],
-  )
-  if (rows.length === 0) {
+  const tk = await resolveTenantKey(tenantKeyId, req.tenant.id)
+  if (!tk) {
     const err = new Error('Tenant API key not found or inactive') as Error & { status?: number }
     err.status = 400
     throw err
   }
-  const tk = rows[0]
-  return { key: decryptApiKey(tk.api_key, config.masterEncryptionKey), endpoint: tk.endpoint, model: tk.model }
+  return { key: tk.key, endpoint: tk.endpoint, model: tk.model ?? undefined }
 }
 
 /**

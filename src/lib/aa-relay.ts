@@ -21,6 +21,7 @@
 import { createPublicClient, http, toFunctionSelector, type Address, type Hex } from 'viem'
 import { config } from '../config'
 import { CHAINS } from '../services/chain-config'
+import { ZERO_ADDRESS } from './constants'
 
 /** aa-relay 服务维度标识（session store / 计费按 product 隔离） */
 export const AA_RELAY_PRODUCT = 'actora-auto-renew'
@@ -32,8 +33,6 @@ export type AaChain = (typeof AA_CHAINS)[number]
 export function isAaChain(v: unknown): v is AaChain {
   return typeof v === 'string' && (AA_CHAINS as readonly string[]).includes(v)
 }
-
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 /** 一条链的 AA 栈（EntryPoint v0.7 + Kernel v3 三件套 + RPC/chainId）。 */
 interface AaStack {

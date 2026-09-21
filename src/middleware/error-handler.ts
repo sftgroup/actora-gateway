@@ -6,6 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { Request, Response, NextFunction } from 'express'
+import { config } from '../config'
 
 // ── Error Classes ────────────────────────────────────────────────────────
 
@@ -80,7 +81,7 @@ export function globalErrorHandler(
       code: err.code,
     }
     // Attach details only in development
-    if (process.env.NODE_ENV === 'development' && !err.expose) {
+    if (config.nodeEnv === 'development' && !err.expose) {
       body.detail = err.message
     }
     res.status(err.statusCode).json(body)
@@ -92,7 +93,7 @@ export function globalErrorHandler(
   res.status(500).json({
     error: 'Internal server error',
     code: 'INTERNAL_ERROR',
-    ...(process.env.NODE_ENV === 'development' ? { detail: err.message } : {}),
+    ...(config.nodeEnv === 'development' ? { detail: err.message } : {}),
   })
 }
 

@@ -17,7 +17,7 @@ import { getPool } from '../lib/db'
 import { config } from '../config'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { x402Available, priceWei } from '../services/x402'
-import { KNOWN_ERC20_SYMBOLS } from '../lib/constants'
+import { KNOWN_ERC20_SYMBOLS, ZERO_ADDRESS } from '../lib/constants'
 
 const router = Router()
 
@@ -58,7 +58,8 @@ router.get('/revenue', async (req: Request, res: Response) => {
       pool.query(
         `SELECT DISTINCT pay_token FROM subscription_plans
          WHERE pay_token IS NOT NULL AND pay_token <> ''
-           AND lower(pay_token) <> '0x0000000000000000000000000000000000000000'`
+           AND lower(pay_token) <> $1`,
+        [ZERO_ADDRESS]
       ),
     ])
 

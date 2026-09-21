@@ -9,6 +9,8 @@
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { isAdminRequest } from '../lib/admin-key'
+import { isEvmAddress } from '../lib/address'
 import { config } from '../config'
 import { paymentsService } from '../services/payments'
 import { getWorkerStatus } from '../services/a2a-worker'
@@ -31,8 +33,7 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
     }
 
     const caller = (String(req.headers['x-end-user-id'] ?? '')).toLowerCase()
-    const adminKey = String(req.headers['x-admin-key'] ?? '').replace(/^Bearer\s+/i, '')
-    const isAdmin = Boolean(adminKey && process.env.ADMIN_KEY && adminKey === process.env.ADMIN_KEY)
+    const isAdmin = isAdminRequest(req)
 
     const pool = getPool()
     const { rows } = await pool.query(
@@ -115,8 +116,7 @@ router.post('/tasks/:id/retry', async (req: Request, res: Response) => {
     }
 
     const caller = (String(req.headers['x-end-user-id'] ?? '')).toLowerCase()
-    const adminKey = String(req.headers['x-admin-key'] ?? '').replace(/^Bearer\s+/i, '')
-    const isAdmin = Boolean(adminKey && process.env.ADMIN_KEY && adminKey === process.env.ADMIN_KEY)
+    const isAdmin = isAdminRequest(req)
 
     const pool = getPool()
     const { rows } = await pool.query(
@@ -227,7 +227,7 @@ router.post('/session-key/revoke', async (req: Request, res: Response) => {
       return
     }
     const userAddress = String(req.body?.userAddress ?? '').toLowerCase()
-    if (!/^0x[0-9a-f]{40}$/.test(userAddress)) {
+    if (!isEvmAddress(userAddress)) {
       res.status(400).json({ error: 'Invalid userAddress' })
       return
     }

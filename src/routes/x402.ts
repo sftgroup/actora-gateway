@@ -10,13 +10,14 @@ import { decodeHeader } from '@0xinfrax/payments'
 import type { X402PaymentRequired } from '@0xinfrax/payments'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
-import type { ChainKey } from '@0xinfrax/payments'
+import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
+import { PERIOD_SECONDS } from '../lib/constants'
 
 const router = Router()
 
 // GET /api/v1/x402/info — protocol discovery (price / pay-to / network / escrow)
 router.get('/info', (_req: Request, res: Response) => {
-  const chain: ChainKey = config.x402Chain === 'sepolia' ? 'sepolia' : 'oxachain'
+  const chain = x402ChainKey()
   res.json({
     enabled: x402Available(),
     priceWei: priceWei().toString(),
@@ -24,7 +25,7 @@ router.get('/info', (_req: Request, res: Response) => {
     // OE-5: escrow 金库地址（配置时存在）。前端充值应调 escrow.deposit()（emit
     // Deposited 事件，verify 走金库判定入账）；未配置时直转 payTo（EOA）。
     escrowAddress: config.x402EscrowAddress || undefined,
-    network: `eip155:${chain === 'sepolia' ? config.chainId : config.chainIdOxaChain}`,
+    network: `eip155:${CHAINS[chain].chainId}`,
     chain,
   })
 })
@@ -38,7 +39,11 @@ router.post('/verify', async (req: Request, res: Response, next) => {
       res.status(400).json({ error: 'txHash is required' })
       return
     }
-    const chain = (String(req.body?.chain ?? config.x402Chain).toLowerCase() === 'sepolia' ? 'sepolia' : 'oxachain') as ChainKey
+    const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
+    if (!chain) {
+      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use sepolia | oxachain)` })
+      return
+    }
     const credited = await verifyAndCredit(String(txHash), chain)
     if (credited === null) {
       res.status(422).json({ error: 'Transaction is not a valid x402 payment to the platform wallet' })
@@ -71,7 +76,7 @@ router.get('/balance', async (req: Request, res: Response, next) => {
 
 // Standalone helper: respond with HTTP 402 payment-required headers.
 router.get('/paywall', (_req: Request, res: Response) => {
-  const chain: ChainKey = config.x402Chain === 'sepolia' ? 'sepolia' : 'oxachain'
+  const chain = x402ChainKey()
   paymentRequired(res, chain)
   res.json({ error: 'Payment required', payWith: `Send ${priceWei().toString()} wei to ${config.x402PayTo}, then retry with X-PAYMENT header or top up via /api/v1/x402/verify` })
 })
@@ -124,13 +129,6 @@ router.get('/quote', async (req: Request, res: Response, next) => {
 // fiat_subscriptions (provider='x402') so the unified access-control layer
 // (chain OR fiat/x402) accepts it. Mirrors the Stripe rail, no new table.
 
-const PERIOD_SECONDS: Record<string, number> = {
-  day: 86_400,
-  week: 604_800,
-  month: 2_592_000,   // 30 days (matches on-chain _periodToSeconds)
-  year: 31_536_000,   // 365 days
-}
-
 // POST /api/v1/x402/subscribe
 // body: { subscriber, agentId, planId, period?, txHash, chain? }
 // Thin transport — verification + access registration live in the payments
@@ -150,7 +148,11 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       res.status(400).json({ error: 'period must be one of: day | week | month | year' })
       return
     }
-    const chain = (String(req.body?.chain ?? config.x402Chain).toLowerCase() === 'sepolia' ? 'sepolia' : 'oxachain') as ChainKey
+    const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
+    if (!chain) {
+      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use sepolia | oxachain)` })
+      return
+    }
 
     const registered = await paymentsBridge.subscribeX402({
       subscriber: String(subscriber),

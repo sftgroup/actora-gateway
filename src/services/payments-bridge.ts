@@ -18,7 +18,8 @@ import type {
   WebhookEvent,
 } from '@0xinfrax/payments'
 import { getPool } from '../lib/db'
-import { config } from '../config'
+import { PERIOD_SECONDS } from '../lib/constants'
+import { usdToWei } from '../lib/money'
 import { chainDataReader, log } from './chain-data-reader'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
@@ -148,13 +149,6 @@ export class ActoraPaymentStore implements PaymentStore {
 export const actoraPaymentStore = new ActoraPaymentStore()
 
 // ── Payments bridge: business callbacks from the generic engine ────────────
-
-const PERIOD_SECONDS: Record<string, number> = {
-  day: 86_400,
-  week: 604_800,
-  month: 2_592_000, // 30 days (matches on-chain _periodToSeconds)
-  year: 31_536_000, // 365 days
-}
 
 export class PaymentsBridge {
   /** Normalized provider webhook event → Actora fiat_subscriptions state. */
@@ -325,7 +319,7 @@ export class PaymentsBridge {
     if (!rows.length) return null
     const usd = parseFloat(String(rows[0].price_monthly))
     if (!Number.isFinite(usd) || usd <= 0) return null
-    const priceWei = BigInt(Math.round((usd / config.fiatTokenUsdPrice) * 1e18))
+    const priceWei = usdToWei(usd)
     return { priceWei, slug: rows[0].slug }
   }
 

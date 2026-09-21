@@ -3,10 +3,8 @@
 // ---------------------------------------------------------------------------
 
 import dotenv from 'dotenv'
+import { ZERO_ADDRESS } from './lib/constants'
 dotenv.config()
-
-/** 未部署链（ETH/Base 预留）的占位合约地址。 */
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 /**
  * 按链前缀读取 AA 栈（`AA_<PREFIX>_*`）。
@@ -78,8 +76,6 @@ export const config = {
   // Off-chain orchestration: shared token used by the Conversation Service to
   // call gateway internal endpoints (list/check) for sub-agent delegation.
   orchestrateToken: process.env.ORCHESTRATE_TOKEN || '',
-  // Maximum nested delegation depth for off-chain orchestration.
-  orchestrateMaxDepth: parseInt(process.env.ORCHESTRATE_MAX_DEPTH || '4', 10),
 
   // Public-facing Gateway URL — recorded on auto-approved developer integrations
   // so callers know which ACTORA_GATEWAY_URL to configure.

@@ -22,16 +22,13 @@ import { createPublicClient, http } from 'viem'
 import type { Address } from 'viem'
 import { getPool } from '../lib/db'
 import { config } from '../config'
+import { CHAINS, x402ChainKey } from './chain-config'
 import { escrowReadAbi } from '../lib/escrow-abi'
 
 const DEFAULT_TOLERANCE_WEI = '100000000000000000' // 0.1 native
 const MAX_ESCROW_USERS_PER_RUN = 200 // 单轮 escrow 逐用户查询上限，防 RPC 打爆
 
 let timer: ReturnType<typeof setInterval> | null = null
-
-function getChainRpc(chain: string): string {
-  return chain === 'sepolia' ? config.rpcUrl : config.rpcUrlOxaChain
-}
 
 export interface ReconcileResult {
   mode: 'eoa' | 'escrow' | 'disabled'
@@ -75,7 +72,7 @@ export async function runX402Reconciliation(): Promise<ReconcileResult> {
   result.ledgerTotalWei = ledgerTotal.toString()
   result.holders = Number(rows[0].holders)
 
-  const publicClient = createPublicClient({ transport: http(getChainRpc(config.x402Chain)) })
+  const publicClient = createPublicClient({ transport: http(CHAINS[x402ChainKey()].rpcUrl) })
 
   // 2. 链上资产侧（资产锚）。
   const escrow = config.x402EscrowAddress.toLowerCase()

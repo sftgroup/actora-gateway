@@ -10,7 +10,7 @@
 
 import type { ChainKey } from '@0xinfrax/payments'
 import { getPool } from '../lib/db'
-import { config } from '../config'
+import { usdToWei } from '../lib/money'
 import { log } from './chain-data-reader'
 
 export interface TokenPackSpec {
@@ -37,7 +37,7 @@ export function getTokenPackSpec(packId: string): TokenPackSpec | null {
 export async function resolveTokenPackAmountWei(packId: string): Promise<bigint | null> {
   const spec = getTokenPackSpec(packId)
   if (!spec) return null
-  return BigInt(Math.round((spec.priceUsd / config.fiatTokenUsdPrice) * 1e18))
+  return usdToWei(spec.priceUsd)
 }
 
 /**

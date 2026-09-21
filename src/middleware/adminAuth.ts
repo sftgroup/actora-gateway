@@ -6,6 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { Request, Response, NextFunction } from 'express'
+import { adminTokenFrom } from '../lib/admin-key'
 
 export function adminAuth(req: Request, res: Response, next: NextFunction): void {
   const adminKey = process.env.ADMIN_KEY
@@ -15,17 +16,7 @@ export function adminAuth(req: Request, res: Response, next: NextFunction): void
     return
   }
 
-  const authHeader = req.headers.authorization
-  const xAdminKey = req.headers['x-admin-key'] as string | undefined
-
-  let token: string | undefined
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice(7)
-  } else if (xAdminKey) {
-    token = xAdminKey
-  }
-
-  if (!token || token !== adminKey) {
+  if (adminTokenFrom(req) !== adminKey) {
     res.status(401).json({ error: 'Unauthorized: invalid admin key' })
     return
   }

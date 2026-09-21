@@ -16,6 +16,7 @@
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
+import { isEvmAddress } from '../lib/address'
 import {
   createAutoRenew,
   confirmAutoRenew,
@@ -207,7 +208,7 @@ router.post('/auto-renew/revoke', requireEnabled, async (req: Request, res: Resp
       return
     }
     // L12 残留兜底：登记表行被清空时，enable 响应回传 accountAddress/disableSessionId
-    if (accountAddress && !/^0x[0-9a-fA-F]{40}$/.test(String(accountAddress))) {
+    if (accountAddress && !isEvmAddress(String(accountAddress))) {
       res.status(400).json({ error: 'accountAddress must be a 20-byte hex address' })
       return
     }

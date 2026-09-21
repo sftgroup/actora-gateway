@@ -34,6 +34,7 @@ import {
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { encryptApiKey, decryptApiKey } from '../lib/crypto'
+import { ZERO_ADDRESS } from '../lib/constants'
 import { log } from './chain-data-reader'
 import {
   AA_GAS,
@@ -63,9 +64,6 @@ import {
   predictSmartAccount,
   resolveExistingSessionId,
 } from './aa-account'
-
-/** 零地址 = 原生币计费（pay_token = 0x0）。非零即 ERC-20 计价（轨 A，见 isTokenPlan） */
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000'
 
 /** 续订轨道：chain = 链上 SubscriptionManager；x402 = escrow 充值 + 链下记账 */
 export type AutoRenewRail = 'chain' | 'x402'

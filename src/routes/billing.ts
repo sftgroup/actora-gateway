@@ -16,17 +16,16 @@ import { resolveAccessSubject } from '../services/agent-access'
 import { isUserSessionPayerEnabled, resolveUserX402PaySession } from '../services/user-session-payer'
 import { getActiveTokenPackBalance, listTokenPacks, TOKEN_PACK_SPECS, resolveTokenPackAmountWei } from '../services/token-packs'
 import { log } from '../services/chain-data-reader'
+import { TOKEN_DECIMALS, WEI_PER_TOKEN } from '../lib/money'
 
 const router = Router()
-
-const WEI_PER_TOKEN = 10n ** 18n
 
 /** wei string → OXA decimal string (high precision, never float). '0' → "0". */
 function formatWeiToToken(wei: string): string {
   const n = BigInt(wei || '0')
   if (n === 0n) return '0'
   const whole = n / WEI_PER_TOKEN
-  const frac = (n % WEI_PER_TOKEN).toString().padStart(18, '0')
+  const frac = (n % WEI_PER_TOKEN).toString().padStart(TOKEN_DECIMALS, '0')
   return `${whole}.${frac}`
 }
 

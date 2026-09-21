@@ -9,20 +9,24 @@ import { ethers } from 'ethers'
 import type { Address } from 'viem'
 import { config } from '../config'
 import { chainDataReader } from '../services/chain-data-reader'
-import { CHAINS } from '../services/chain-config'
-import type { ChainKey, ChainInfo } from '../services/chain-config'
+import { CHAINS, normalizeChainIn } from '../services/chain-config'
+import type { ChainKey } from '../services/chain-config'
 import { hasSubscriptionAccess } from '../services/subscription-access'
 import { MCP_TOOLS } from './mcp-tools'
 import { ZERO_ADDRESS } from '../lib/constants'
+import { isEvmAddress } from '../lib/address'
 import { getPool } from '../lib/db'
 
-function resolveChain(args: Record<string, unknown>): ChainInfo {
-  const key = (args.chain as string)?.toLowerCase() === 'oxachain' ? 'oxachain' : 'sepolia'
-  return CHAINS[key]
-}
+/** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 oxachain）。 */
+const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
 
-function chainKeyOf(args: Record<string, unknown>): ChainKey {
-  return (args.chain as string)?.toLowerCase() === 'oxachain' ? 'oxachain' : 'sepolia'
+/**
+ * 归一化 MCP 链参数（#12）：省略 → sepolia（工具 schema 声明的默认值，保持不变）；
+ * 传了但不在声明域内 → null，由 executeToolCall 显式返回错误——此前会静默当成
+ * sepolia 去读链上数据，调用方收到「另一个链」的结果却毫不知情。
+ */
+function resolveMcpChain(args: Record<string, unknown>): ChainKey | null {
+  return normalizeChainIn(args.chain, MCP_CHAINS, 'sepolia')
 }
 
 // ── Cached Providers ───────────────────────────────────────────────────────
@@ -174,10 +178,13 @@ async function collectChat(auth: Record<string, string>, body: Record<string, un
 // ── Tool Executor ───────────────────────────────────────────────────────────
 
 async function executeToolCall(name: string, args: Record<string, unknown>): Promise<unknown> {
-  const chain = resolveChain(args) as ChainInfo
-  const ck: ChainKey = chainKeyOf(args)
+  const ck = resolveMcpChain(args)
+  if (!ck) {
+    return { error: `unsupported chain "${String(args.chain)}" (use ${MCP_CHAINS.join(' | ')})`, tool: name, chain: String(args.chain) }
+  }
+  const chain = CHAINS[ck]
   const chainLabel = ck === 'oxachain' ? 'OxaChain L1' : 'Sepolia'
-  const chainId = ck === 'oxachain' ? config.chainIdOxaChain : config.chainId
+  const chainId = CHAINS[ck].chainId
 
   try {
     switch (name) {
@@ -362,7 +369,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       }
       case 'actora_central_subscription_check': {
         const subscriber = String(args.subscriber ?? '')
-        if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
+        if (!isEvmAddress(subscriber)) {
           return { error: 'subscriber must be a valid 0x wallet address' }
         }
         const agentId = Number(args.agentId)
@@ -396,7 +403,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         const agentId = Number(args.agentId)
         const subscriber = String(args.subscriber ?? '')
         if (!Number.isInteger(agentId)) return { error: 'agentId is required' }
-        if (!/^0x[0-9a-fA-F]{40}$/.test(subscriber)) {
+        if (!isEvmAddress(subscriber)) {
           return { error: 'subscriber must be a valid 0x wallet address' }
         }
         const period = String(args.period ?? 'month')

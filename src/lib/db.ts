@@ -3,13 +3,14 @@
 // ---------------------------------------------------------------------------
 
 import { Pool } from 'pg'
+import { config } from '../config'
 
 let pool: Pool | null = null
 
 export function getPool(): Pool {
   if (!pool) {
     pool = new Pool({
-      connectionString: process.env.DATABASE_URL,
+      connectionString: config.databaseUrl,
       max: 20,
       idleTimeoutMillis: 30_000,
     })

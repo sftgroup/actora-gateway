@@ -13,6 +13,58 @@ export type ChainKey = 'sepolia' | 'oxachain' | 'bsc' | 'ethereum' | 'base'
 /** 市场索引链（sepolia 测试网不进市场索引；ethereum/base 为预留，合约未部署时自动跳过）。 */
 export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc', 'ethereum', 'base']
 
+/**
+ * 通用支付引擎（@0xinfrax/payments）已注册 chains 映射的链 —— 必须与
+ * services/payments.ts 的 `chains` 字段保持一致（订阅访问解析需读该链的
+ * SubscriptionManager）。ethereum/base 未在此列：合约未部署，不能校验/结算。
+ */
+export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain', 'bsc']
+
+/** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 OxaChain）。 */
+export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
+
+/**
+ * 链名归一化 —— 全网关唯一入口（审查 #12）。
+ *
+ * 语义：空输入（undefined / null / ''）→ fallback；非空但未注册 → **null**。
+ * 返回 null 表示「无法识别的链」，调用方必须显式拒绝（400/503）——禁止再出现
+ * 「非 sepolia 即 oxachain」的三元表达式：那会让 `?chain=bsc` 被静默当成
+ * OxaChain 去校验与结算（资金路径错链）。
+ */
+export function normalizeChain(input: unknown, fallback: ChainKey = 'oxachain'): ChainKey | null {
+  const raw = String(input ?? '').trim().toLowerCase()
+  if (!raw) return fallback
+  return CHAIN_KEYS.includes(raw as ChainKey) ? (raw as ChainKey) : null
+}
+
+/**
+ * 归一化并做 rail 能力白名单校验。结果不落在 allowed 内（含未注册链）→ null。
+ * 用于「该 rail 只在特定链开通」的场景（如 x402 只在 sepolia/oxachain）。
+ */
+export function normalizeChainIn(input: unknown, allowed: readonly ChainKey[], fallback?: ChainKey): ChainKey | null {
+  const chain = normalizeChain(input, fallback ?? allowed[0])
+  return chain !== null && allowed.includes(chain) ? chain : null
+}
+
+/**
+ * x402 收款链（配置值 X402_CHAIN，非用户输入）。非法配置 → 回退 OxaChain 生产链
+ * 并留下告警日志（配置信任边界，不因单个配置项写错而拒绝全部请求）。
+ */
+export function x402ChainKey(): ChainKey {
+  const chain = normalizeChainIn(config.x402Chain, SETTLEMENT_CHAINS)
+  if (chain) return chain
+  console.warn(`[chain-config] X402_CHAIN="${config.x402Chain}" 不是已开通的 x402 链，回退 "oxachain"`)
+  return 'oxachain'
+}
+
+/** MPP 渠道结算链（配置值 MPP_CHAIN，同上：非法配置回退 OxaChain 并告警）。 */
+export function mppChainKey(): ChainKey {
+  const chain = normalizeChainIn(config.mppChain, SETTLEMENT_CHAINS)
+  if (chain) return chain
+  console.warn(`[chain-config] MPP_CHAIN="${config.mppChain}" 不是已开通的 mpp 链，回退 "oxachain"`)
+  return 'oxachain'
+}
+
 export interface ChainInfo {
   rpcUrl: string
   chainId: number
@@ -91,3 +143,6 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBase,
   },
 }
+
+/** 已注册链名的运行时集合（normalizeChain 的白名单来源，即 CHAINS 的键）。 */
+const CHAIN_KEYS = Object.keys(CHAINS) as ChainKey[]

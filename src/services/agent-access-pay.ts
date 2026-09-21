@@ -19,6 +19,7 @@ import { getPool } from '../lib/db'
 import { canAccessAgent } from './agent-access'
 import { config } from '../config'
 import { paymentsService } from './payments'
+import { priceWei } from './x402'
 import { log } from './chain-data-reader'
 import type { PaymentRail } from './a2a-pay-log'
 
@@ -33,10 +34,6 @@ export interface A2AAccessResult {
   /** 待付款信息（insufficient=true 时携带，供前端渲染付款按钮）。 */
   payment?: { payTo: string; priceWei: string }
   reason?: string
-}
-
-function x402PriceWei(): bigint {
-  return paymentsService.x402?.priceWei() ?? 0n
 }
 
 function x402Enabled(): boolean {
@@ -87,7 +84,7 @@ export async function canAccessAgentOrPay(
     return { allowed: false, mode: 'denied', amountWei: '0', reason: 'No subscription access to this agent' }
   }
 
-  const price = x402PriceWei()
+  const price = priceWei()
   if (price <= 0n) {
     return { allowed: false, mode: 'denied', amountWei: '0', reason: 'x402 price misconfigured' }
   }

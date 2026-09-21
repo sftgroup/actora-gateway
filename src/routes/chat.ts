@@ -9,6 +9,7 @@ import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { decryptApiKey } from '../lib/crypto'
 import { config } from '../config'
+import { resolveTenantKey } from '../services/tenant-keys'
 import { updateQuota } from '../middleware/rate-limiter'
 import { recordUsage } from '../services/usage'
 
@@ -44,26 +45,17 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
   try {
     if (key_source === 'tenant_owned' && tenant_key_id) {
       // ── BYOK Mode ──
-      // tenant_api_keys.id is a UUID column — guard malformed ids so a non-UUID
-      // input returns the intended 400 instead of a PG "invalid input syntax"
-      // error surfacing as a 500.
-      const tenantKeyUuid = String(tenant_key_id)
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tenantKeyUuid)) {
+      // tenant_api_keys.id is a UUID column — resolveTenantKey shape-guards it so
+      // a malformed id returns the intended 400 instead of a PG "invalid input
+      // syntax" error surfacing as a 500.
+      const tk = await resolveTenantKey(tenant_key_id, tenant.id)
+      if (!tk) {
         res.status(400).json({ error: 'Tenant API key not found or inactive' })
         return
       }
-      const keyRow = await pool.query(
-        `SELECT * FROM tenant_api_keys WHERE id = $1 AND tenant_id = $2 AND is_active = true`,
-        [tenantKeyUuid, tenant.id]
-      )
-      if (keyRow.rows.length === 0) {
-        res.status(400).json({ error: 'Tenant API key not found or inactive' })
-        return
-      }
-      const tk = keyRow.rows[0]
-      apiKey = decryptApiKey(tk.api_key, config.masterEncryptionKey)
+      apiKey = tk.key
       endpoint = tk.endpoint
-      resolvedModel = model || tk.model
+      resolvedModel = model || tk.model || resolvedModel
       keySource = 'tenant_owned'
       tenantKeyId = tk.id
     } else if (tenant.quotaDaily > 0) {

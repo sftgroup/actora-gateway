@@ -13,6 +13,7 @@
 import { PaymentError, isPaymentError } from '@0xinfrax/payments'
 import type { ChainKey } from '@0xinfrax/payments'
 import { getPool } from '../lib/db'
+import { ZERO_ADDRESS } from '../lib/constants'
 import { config } from '../config'
 import { paymentsService } from './payments'
 
@@ -145,7 +146,7 @@ export class A2APeriodService {
     const amountWei = String(input.amountWei ?? '')
     const periodPriceWei = String(input.periodPriceWei ?? config.periodPriceWei ?? '')
     const periods = Number(input.periods ?? config.periodMaxPeriods ?? 0)
-    const asset = String(input.asset ?? '0x0000000000000000000000000000000000000000').toLowerCase()
+    const asset = String(input.asset ?? ZERO_ADDRESS).toLowerCase()
     const chain = input.chain ?? 'oxachain'
     if (!payer || !txHash || !amountWei) {
       throw new PaymentError('INVALID_INPUT', 'period: payer, txHash and amountWei are required', 400)

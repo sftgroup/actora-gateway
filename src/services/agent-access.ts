@@ -14,6 +14,7 @@ import { hasSubscriptionAccess } from './subscription-access'
 import { predictSmartAccount } from './aa-account'
 import { chainDataReader, log } from './chain-data-reader'
 import { getPool } from '../lib/db'
+import { isEvmAddress } from '../lib/address'
 
 // ── Short-TTL cache (avoid per-message on-chain round-trips) ───────────────
 const ACCESS_TTL_MS = 30_000
@@ -102,7 +103,7 @@ export function resolveAccessSubject(
   kind: string | undefined,
   endUserId?: string,
 ): string {
-  if (kind === 'partner' && endUserId && /^0x[0-9a-fA-F]{40}$/.test(endUserId)) {
+  if (kind === 'partner' && endUserId && isEvmAddress(endUserId)) {
     return endUserId.toLowerCase()
   }
   return walletAddress || 'unknown'
