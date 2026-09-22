@@ -84,6 +84,52 @@ export function extractMetadata(parsed: Record<string, unknown> | null, agentId:
   }
 }
 
+// ── On-chain `skills` attribute ─────────────────────────────────────────────
+// Publishers may declare skills as an on-chain attribute (set at registration via
+// registerWithMetadata, or later via IdentityRegistry.setMetadata). The indexer
+// hex-decodes the attribute to UTF-8 text, so the value is expected to be JSON.
+// Two shapes are supported, so a publisher chooses display vs. runtime:
+//   - SkillDef[] — [{ name, description, inputSchema, execution? }, …] → hosted runs
+//     (merged into metadata_json.attributes.skills, which the Conversation Service
+//     turns into callable tools for agentId-mode runs)
+//   - string[]   — skill names → marketplace display (the `skills` column)
+// Anything else (malformed JSON, non-array, empty, mixed array) is ignored.
+
+export type ParsedSkillsAttribute =
+  | { kind: 'defs'; defs: Record<string, unknown>[] }
+  | { kind: 'names'; names: string[] }
+
+/** A skill def is any object carrying a non-empty string `name`. */
+function isSkillDef(v: unknown): v is Record<string, unknown> {
+  return (
+    typeof v === 'object' && v !== null && !Array.isArray(v) &&
+    typeof (v as Record<string, unknown>).name === 'string' &&
+    Boolean((v as Record<string, unknown>).name)
+  )
+}
+
+/** Parse the UTF-8 `skills` attribute value (see the shape notes above). */
+export function parseSkillsAttribute(raw: string | null | undefined): ParsedSkillsAttribute | null {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (!text) return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null
+
+  if (parsed.every((v) => typeof v === 'string' && v)) {
+    return { kind: 'names', names: parsed as string[] }
+  }
+  if (parsed.every(isSkillDef)) {
+    return { kind: 'defs', defs: parsed as Record<string, unknown>[] }
+  }
+  return null
+}
+
 // ── Upsert ──────────────────────────────────────────────────────────────────
 
 /** Fetch one agent from chain and upsert it into the agents table. */
@@ -132,8 +178,24 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
     const v = attrs[k]
     if (v && !mergedParsed[k]) mergedParsed[k] = k === 'tags' ? v.split(',').filter(Boolean) : v
   }
+  // On-chain skill *names* feed the display column (tokenURI JSON still wins if it has skills).
+  const skillsAttr = parseSkillsAttribute(attrs.skills)
+  if (skillsAttr?.kind === 'names' && !mergedParsed.skills) mergedParsed.skills = skillsAttr.names
   const { name, description, tags, capabilities, skills, isActive, agentCreatedAt } =
     extractMetadata(mergedParsed, agentId)
+
+  // Runnable skill defs live in metadata_json.attributes.skills — the Conversation
+  // Service's agentId mode reads metadata_json (top-level `skills`, then
+  // `attributes.skills`) when building callable tools. The on-chain attribute is the
+  // update path (setMetadata), so it overrides a def list embedded in the tokenURI JSON.
+  const metadataJson: Record<string, unknown> = { ...(parsed ?? {}) }
+  if (skillsAttr?.kind === 'defs') {
+    const prev = metadataJson.attributes
+    const prevAttrs = prev && typeof prev === 'object' && !Array.isArray(prev)
+      ? (prev as Record<string, unknown>)
+      : {}
+    metadataJson.attributes = { ...prevAttrs, skills: skillsAttr.defs }
+  }
 
   await pool.query(
     `INSERT INTO agents (chain, id, owner, name, description, tags, capabilities, skills, category, is_active, agent_created_at, token_uri, metadata_json, synced_at, updated_at)
@@ -154,7 +216,7 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
        updated_at = NOW()`,
     [
       chain, agentId, owner, name, description, tags, capabilities, skills,
-      category, isActive, agentCreatedAt, tokenURI, JSON.stringify(parsed || {}),
+      category, isActive, agentCreatedAt, tokenURI, JSON.stringify(metadataJson),
     ]
   )
   return true
