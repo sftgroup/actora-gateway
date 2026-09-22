@@ -9,7 +9,7 @@
 
 import { getPool } from '../lib/db'
 import { getConversationProxy } from './conversation-proxy'
-import { canAccessAgent } from './agent-access'
+import { resolveAgentAccess } from './agent-access'
 
 const POLL_INTERVAL_MS = 30_000
 const MAX_DUE_PER_TICK = 20
@@ -72,7 +72,9 @@ async function processDue(s: any): Promise<void> {
     // Trigger-time subscription re-check (C174): schedules may be created
     // without a subscription (C83), but the daemon must not fire for agents
     // the tenant no longer owns or subscribes to — record failed and skip.
-    if (!(await canAccessAgent(s.tenant, s.agent_id))) {
+    // 多链：判权返回所用链，随任务落库，取上下文时按同链精确命中。
+    const access = await resolveAgentAccess(s.tenant, s.agent_id)
+    if (!access.granted) {
       await recordRun(s.id, null, 'failed', 'AGENT_ACCESS_DENIED')
       return
     }
@@ -89,6 +91,7 @@ async function processDue(s: any): Promise<void> {
       agentId: s.agent_id ?? undefined,
       message: s.message,
       endUserId: 'scheduler',
+      chain: access.chain,
     })
     const body = await res.json().catch(() => null)
     if (!res.ok) {

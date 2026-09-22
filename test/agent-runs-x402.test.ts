@@ -21,6 +21,7 @@ vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: async () => ({ rows: 
 vi.mock('../src/lib/crypto', () => ({ decryptApiKey: (k: string) => k }))
 vi.mock('../src/services/agent-access', () => ({
   canAccessAgent: state.canAccessAgent,
+  resolveAgentAccess: async () => ({ chain: 'oxachain', granted: state.canAccess }),
   resolveAccessSubject: (wallet: string, _kind?: string, endUserId?: string) =>
     endUserId && /^0x[0-9a-fA-F]{40}$/.test(endUserId) ? endUserId.toLowerCase() : wallet || 'unknown',
 }))

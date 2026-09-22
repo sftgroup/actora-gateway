@@ -10,6 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import type { ChainKey } from './chain-config'
+import { CHAINS } from './chain-config'
 import { hasSubscriptionAccess } from './subscription-access'
 import { predictSmartAccount } from './aa-account'
 import { chainDataReader, log } from './chain-data-reader'
@@ -22,6 +23,52 @@ const accessCache = new Map<string, { ok: boolean; ts: number }>()
 
 function accessKey(subscriber: string, agentId: number, chain: ChainKey): string {
   return `${chain}:${subscriber.toLowerCase()}:${agentId}`
+}
+
+// ── 缺省链解析（多链） ─────────────────────────────────────────────────────
+// 对话 / A2A 调用方只知道 agentId，拿不到链。历史实现把缺省链写死 'oxachain'，
+// BSC / Base 的 agent 因而被判成「无归属、无订阅」而 403（以及详情 404）。
+// 但也不能简单按固定优先序取第一条：oxachain / central / bsc / base 各自独立
+// 编号，同一数字 ID 可同时存在于多条链，优先序会静默取到别的链的同名 agent。
+// 做法：列出该 agentId 存在的全部候选链（按 CHAIN_PRIORITY 排序），逐链判定
+// 调用方是否有权，返回第一条放行的链；都不放行时返回首条候选链（保持旧行为）。
+const CHAIN_PRIORITY = ['oxachain', 'central', 'bsc', 'ethereum', 'base']
+const CHAIN_TTL_MS = 60_000
+const chainsCache = new Map<number, { chains: ChainKey[]; ts: number }>()
+
+/** 一次访问判定的结果：判定所用链 + 是否放行。 */
+export interface AgentAccessResolution {
+  /** 放行时为其链；未放行时为优先序首条候选链（供取上下文时保持一致）。 */
+  chain: ChainKey
+  /** 调用方在该链上是否拥有 / 已订阅该 agent。 */
+  granted: boolean
+}
+
+/** agentId 存在的候选链（按 CHAIN_PRIORITY 排序）；解析不到时回退 ['oxachain']。 */
+async function resolveAgentChains(agentId: number): Promise<ChainKey[]> {
+  // 中心化 agent（负 ID）没有链上 token：归属在 agents 表、订阅走 fiat，链参数不参与判定。
+  if (agentId < 0) return ['oxachain']
+
+  const cached = chainsCache.get(agentId)
+  if (cached && Date.now() - cached.ts < CHAIN_TTL_MS) return cached.chains
+
+  let chains: ChainKey[] = ['oxachain']
+  try {
+    const { rows } = await getPool().query(
+      `SELECT chain FROM agents WHERE id = $1
+       GROUP BY chain
+       ORDER BY array_position($2::text[], chain) NULLS LAST, chain`,
+      [agentId, CHAIN_PRIORITY]
+    )
+    const found = rows
+      .map((r) => r.chain)
+      .filter((c): c is ChainKey => typeof c === 'string' && c in CHAINS)
+    if (found.length > 0) chains = found
+  } catch (err) {
+    log.warn(`resolveAgentChains failed (agentId=${agentId}): ${(err as Error).message}`)
+  }
+  chainsCache.set(agentId, { chains, ts: Date.now() })
+  return chains
 }
 
 // ── owner EOA → 派生智能账户（进程内缓存；派生失败不缓存，避免误固化） ──────
@@ -42,17 +89,11 @@ async function resolveSmartAccount(owner: string): Promise<string | null> {
 }
 
 /**
- * Whether a caller may interact with an agent: they own it OR they have
- * subscription access (chain OR fiat/x402). Results are cached for 30s.
+ * Whether a caller may interact with an agent **on one given chain**:
+ * they own it OR they have subscription access (chain OR fiat/x402).
+ * Results are cached for 30s.
  */
-export async function canAccessAgent(
-  subscriber: string,
-  agentId: number,
-  chain: ChainKey = 'oxachain',
-): Promise<boolean> {
-  const sub = (subscriber || '').toLowerCase()
-  if (!sub || sub === 'unknown') return false
-
+async function hasAccess(sub: string, agentId: number, chain: ChainKey): Promise<boolean> {
   const key = accessKey(sub, agentId, chain)
   const cached = accessCache.get(key)
   if (cached && Date.now() - cached.ts < ACCESS_TTL_MS) return cached.ok
@@ -82,11 +123,47 @@ export async function canAccessAgent(
       }
     }
   } catch (err) {
-    log.warn(`canAccessAgent failed: ${(err as Error).message}`)
+    log.warn(`hasAccess failed: ${(err as Error).message}`)
   }
 
   accessCache.set(key, { ok, ts: Date.now() })
   return ok
+}
+
+/**
+ * 解析「该用哪条链」并判定访问权（多链）。
+ * - 显式传 `chain` ⇒ 只判该链；
+ * - 缺省 ⇒ 按 agents 表候选链逐链判定，返回**第一条放行**的链（同 ID 跨链冲突时
+ *   不会取到调用方无权的那条链）；都不放行时返回首条候选链。
+ * 调用方拿到 `chain` 后应把它一并下传给取上下文的路径，保证判权与取上下文同链。
+ */
+export async function resolveAgentAccess(
+  subscriber: string,
+  agentId: number,
+  chain?: ChainKey,
+): Promise<AgentAccessResolution> {
+  const candidates = chain ? [chain] : await resolveAgentChains(agentId)
+
+  const sub = (subscriber || '').toLowerCase()
+  if (!sub || sub === 'unknown') return { chain: candidates[0], granted: false }
+
+  for (const c of candidates) {
+    if (await hasAccess(sub, agentId, c)) return { chain: c, granted: true }
+  }
+  return { chain: candidates[0], granted: false }
+}
+
+/**
+ * Whether a caller may interact with an agent: they own it OR they have
+ * subscription access (chain OR fiat/x402). Results are cached for 30s.
+ * `chain` 缺省时按 agents 表候选链解析（多链），拿不到则回退 oxachain。
+ */
+export async function canAccessAgent(
+  subscriber: string,
+  agentId: number,
+  chain?: ChainKey,
+): Promise<boolean> {
+  return (await resolveAgentAccess(subscriber, agentId, chain)).granted
 }
 
 /**
@@ -113,21 +190,25 @@ export function resolveAccessSubject(
  * Filter candidate agents down to those the caller may interact with
  * (owned or subscribed). Used by the orchestrator's `actora_list_agents`
  * tool and the A2A page agent selector.
+ * `chain` 缺省时不预设链：逐候选按所属链判定（多链），仅当显式传 chain 时
+ * 才走「单链一次读回全部归属 ID」的快路径。
  */
 export async function filterAccessibleAgents<T extends { id: number; owner?: string | null }>(
   subscriber: string,
   candidates: T[],
-  chain: ChainKey = 'oxachain',
+  chain?: ChainKey,
 ): Promise<T[]> {
   const sub = (subscriber || '').toLowerCase()
   if (!sub || sub === 'unknown') return []
 
-  // Fast path: on-chain owned IDs in one read, then per-agent subscription checks
+  // Fast path: on-chain owned IDs in one read (仅显式链), then per-agent checks
   let owned = new Set<number>()
-  try {
-    owned = new Set(await chainDataReader.getAgentsByOwner(chain, sub as `0x${string}`))
-  } catch {
-    // fall through to per-agent checks below
+  if (chain) {
+    try {
+      owned = new Set(await chainDataReader.getAgentsByOwner(chain, sub as `0x${string}`))
+    } catch {
+      // fall through to per-agent checks below
+    }
   }
 
   const out: T[] = []

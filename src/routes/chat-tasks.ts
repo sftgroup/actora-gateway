@@ -9,7 +9,7 @@
 
 import { Router, type Request, type Response as ExpressResponse } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
-import { canAccessAgent, resolveAccessSubject } from '../services/agent-access'
+import { canAccessAgent, resolveAgentAccess, resolveAccessSubject } from '../services/agent-access'
 import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
 import { updateQuota } from '../middleware/rate-limiter'
@@ -168,10 +168,13 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
     // Access boundary: tasks may only run for agents the caller owns or is
     // subscribed to. Inline mode (no agentId) is unaffected. B-end (partner)
     // callers may proxy an end-user's subscription via X-End-User-Id (0x wallet).
-    if (hasAgentId && !hasInline) {
+    // 多链：判权返回所用链，随任务落库，取上下文时按同链精确命中。
+    let chain: string | undefined
+    if (hasAgentId) {
       const subject = resolveAccessSubject(req.tenant?.walletAddress || 'unknown', req.tenant?.kind, endUserId)
-      const ok = await canAccessAgent(subject, Number(agentId))
-      if (!ok) {
+      const access = await resolveAgentAccess(subject, Number(agentId))
+      chain = access.chain
+      if (!hasInline && !access.granted) {
         return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
       }
     }
@@ -193,6 +196,7 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
       endUserId,
       prompt: typeof prompt === 'string' ? prompt : undefined,
       skills,
+      chain,
       headerApiKey: headerApiKey || (req.headers['x-llm-api-key'] as string | undefined),
       headerEndpoint: endpoint || (req.headers['x-llm-endpoint'] as string | undefined),
       headerModel: model || (req.headers['x-llm-model'] as string | undefined),

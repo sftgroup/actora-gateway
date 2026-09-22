@@ -17,6 +17,7 @@ const proxyMock = vi.hoisted(() => ({
 
 const accessMock = vi.hoisted(() => ({
   canAccessAgent: vi.fn(async () => true),
+  resolveAgentAccess: vi.fn(async () => ({ chain: 'oxachain', granted: true })),
   filterAccessibleAgents: vi.fn(async (candidates: unknown[]) => candidates),
   // Mirror the real pure function so the route's subject resolution is exercised
   resolveAccessSubject: (wallet: string, kind?: string, endUserId?: string) =>
@@ -68,6 +69,8 @@ beforeEach(() => {
   for (const fn of Object.values(proxyMock)) fn.mockReset()
   accessMock.canAccessAgent.mockReset()
   accessMock.canAccessAgent.mockResolvedValue(true)
+  accessMock.resolveAgentAccess.mockReset()
+  accessMock.resolveAgentAccess.mockResolvedValue({ chain: 'oxachain', granted: true })
 })
 
 // ── P9 capability gate ────────────────────────────────────────────────────
@@ -203,7 +206,7 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-Llm-Api-Key', 'sk-test') // BYOK header — task runs on partner's own key
       .send({ agentId: 2, message: 'hi', endUserId: endUserWallet })
     expect(res.status).toBe(201)
-    expect(accessMock.canAccessAgent).toHaveBeenCalledWith(endUserWallet, 2)
+    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith(endUserWallet, 2)
   })
 
   it('falls back to the partner tenant wallet when X-End-User-Id is not a 0x address', async () => {

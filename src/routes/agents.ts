@@ -28,6 +28,9 @@ function parseIntOptional(value: unknown): number | null {
 /** DB chain 白名单（ethereum/base 为预留链，DB 暂无数据时返回空列表）。 */
 const CHAIN_VALUES = new Set(['oxachain', 'bsc', 'central', 'ethereum', 'base'])
 
+/** 未显式传 chain 时的跨链查找优先级（未知链排在最后）。 */
+const CHAIN_PRIORITY = ['oxachain', 'central', 'bsc', 'ethereum', 'base']
+
 /** 解析 chain 查询参数；非法/缺省返回 fallback。 */
 function resolveChainParam(raw: unknown, fallback: string): string {
   const v = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
@@ -198,20 +201,24 @@ router.get('/:id', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
-    // 多链：显式 chain 参数（oxachain/bsc/central）精确命中；缺省时向后兼容
-    // 旧行为——正 ID 命中 oxachain、负 ID（中心化）命中 central，避免 BSC 与
-    // oxachain ID 空间冲突造成的歧义（BSC agent 必须传 ?chain=bsc）。
+    // 多链：显式 chain 参数（oxachain/bsc/central）精确命中；缺省时跨链查找，按
+    // CHAIN_PRIORITY 取首个命中（oxachain → central → bsc → ethereum → base）。
+    // 历史缺省只查 oxachain/central ⇒ conversation-service 取上下文（agentId 模式
+    // 不带 chain）时，BSC / Ethereum / Base 的 agent 一律 404。优先序把
+    // oxachain/central 放在最前，与旧行为一致 ⇒ 同 ID 冲突时结果不变（向后兼容）。
     const chain = resolveChainParam(req.query.chain, '')
-    const chainClause = chain
-      ? 'chain = $2'
-      : `chain IN ('oxachain', 'central')`
     const { rows } = await pool.query(
-      `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
-              source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
-       FROM agents WHERE id = $1 AND ${chainClause}
-       ORDER BY chain = 'oxachain' DESC
-       LIMIT 1`,
-      chain ? [id, chain] : [id]
+      chain
+        ? `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
+                  source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
+           FROM agents WHERE id = $1 AND chain = $2
+           LIMIT 1`
+        : `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
+                  source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
+           FROM agents WHERE id = $1
+           ORDER BY array_position($2::text[], chain) NULLS LAST, chain
+           LIMIT 1`,
+      chain ? [id, chain] : [id, CHAIN_PRIORITY]
     )
 
     if (rows.length === 0) {

@@ -4,7 +4,7 @@
 import { Router, Request, Response } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
 import { x402Available, x402Satisfied } from '../services/x402'
-import { canAccessAgent, resolveAccessSubject } from '../services/agent-access'
+import { resolveAgentAccess, resolveAccessSubject } from '../services/agent-access'
 import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
 import { updateQuota } from '../middleware/rate-limiter'
@@ -55,9 +55,11 @@ router.post('/runs', async (req: Request, res: Response) => {
   // subscription via X-End-User-Id.
   const isPaidThrough = (req as any).x402Access === true
   const accessSubject = resolveAccessSubject(tenantAddress, req.tenant?.kind, endUserId)
+  // 多链：判权返回所用链，继续下传给 conversation-service，保证判权与取上下文同链
+  // （同 ID 跨链冲突时不会取到别的链的同名 agent）。
+  const access = hasAgentId ? await resolveAgentAccess(accessSubject, Number(agentId)) : undefined
   if (hasAgentId && !hasInline && !isPaidThrough && accessSubject && accessSubject !== 'unknown') {
-    const ok = await canAccessAgent(accessSubject, Number(agentId))
-    if (!ok) {
+    if (!access!.granted) {
       // Not subscribed: allow pay-per-request only when x402 is enabled.
       // x402Satisfied replies HTTP 402 itself when the caller can't pay.
       if (!x402Available() || !(await x402Satisfied(req, res))) {
@@ -84,6 +86,7 @@ router.post('/runs', async (req: Request, res: Response) => {
       headerModel: llmModel,
       prompt: typeof prompt === 'string' ? prompt : undefined,
       skills,
+      chain: access?.chain,
     })
     if (!upstream.ok) {
       return res.status(upstream.status).json({ error: 'Conversation service error' })

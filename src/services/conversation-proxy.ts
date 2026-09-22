@@ -49,6 +49,8 @@ export class ConversationProxy {
     endUserId?: string
     prompt?: string
     skills?: unknown[]
+    /** 多链：判权所用链，随任务落库，取上下文时按同链精确命中 */
+    chain?: string
     headerApiKey?: string
     headerEndpoint?: string
     headerModel?: string
@@ -68,6 +70,7 @@ export class ConversationProxy {
         history: params.history,
         prompt: params.prompt,
         skills: params.skills,
+        chain: params.chain,
       }),
     })
   }
@@ -120,6 +123,8 @@ export class ConversationProxy {
     headerModel?: string
     prompt?: string
     skills?: unknown[]
+    /** 多链：判权所用链，取上下文时按同链精确命中（缺省由网关详情接口跨链解析） */
+    chain?: string
   }): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -149,6 +154,7 @@ export class ConversationProxy {
         history: params.history,
         prompt: params.prompt,
         skills: params.skills,
+        chain: params.chain,
       }),
     })
   }
