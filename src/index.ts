@@ -37,6 +37,7 @@ import schedulesRouter from './routes/schedules'
 import billingRouter from './routes/billing'
 import agentWalletsRouter from './routes/agent-wallets'
 import agentsCentralRouter from './routes/agents-central'
+import agentPayloadKeysRouter from './routes/agent-payload-keys'
 import autoRenewRouter from './routes/auto-renew'
 import { startBackgroundJobs, stopBackgroundJobs } from './services/background-jobs'
 
@@ -130,6 +131,10 @@ app.post('/api/v1/auth/verify', verifyChallenge)
 // 中心化 Agent 管理（JWT）必须先于公共 agentsRouter 挂载，避免 /:id 吞掉 /central。
 
 app.use('/api/v1/agents/central', apiKeyAuth, authMiddleware, agentsCentralRouter)
+
+// 平台托管 payload 密钥（每 Agent 一把；发放/读公钥/导出+审计）。同 central，须先于
+// 公共 agentsRouter 挂载，避免 /:id 吞掉 /payload-keys。
+app.use('/api/v1/agents/payload-keys', apiKeyAuth, authMiddleware, agentPayloadKeysRouter)
 
 app.use('/api/v1/agents', agentsRouter)
 

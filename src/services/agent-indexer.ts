@@ -219,6 +219,19 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
       category, isActive, agentCreatedAt, tokenURI, JSON.stringify(metadataJson),
     ]
   )
+
+  // 托管 payload 密钥回填：发布时作者把网关发放的 keyId 写进链上属性
+  // `payload_key_id`，这里按该属性把托管密钥关联到真实 agentId（best-effort：
+  // 迁移未执行 / 属性非法都不应影响 agent 索引本身，故吞掉这里的错误）。
+  const payloadKeyId = attrs.payload_key_id
+  if (payloadKeyId) {
+    await pool.query(
+      `UPDATE agent_payload_keys SET chain = $2, agent_id = $3
+       WHERE key_id = $1 AND agent_id IS NULL`,
+      [payloadKeyId, chain, agentId]
+    ).catch(() => {})
+  }
+
   return true
 }
 

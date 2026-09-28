@@ -32,6 +32,11 @@ export const config = {
   jwtSecret: process.env.JWT_SECRET || 'dev-secret-change-me',
   masterEncryptionKey: process.env.MASTER_ENCRYPTION_KEY || '',
 
+  // 平台托管 payload 私钥的主密钥（KEK）：每个 Agent 的托管私钥都用它经
+  // AES-256-GCM 封装后落库（见 db/migrations/039_agent_payload_keys.sql）。
+  // 留空 → 托管密钥能力禁用（发放/导出端点返回 503），已有密文仍可解封。
+  payloadKeyKek: process.env.PAYLOAD_KEY_KEK || '',
+
   sessionTtlSec: parseInt(process.env.SESSION_TTL_SEC || '86400', 10),
 
   // 平台 LLM 默认模型——BYOK / 平台 key 未显式指定 model 时的统一兜底
