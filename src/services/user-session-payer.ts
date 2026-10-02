@@ -61,7 +61,7 @@ async function engineRequest<T>(method: string, path: string, body?: unknown, ti
 }
 
 /**
- * 解析用户当前 active 的 x402-pay Session Key：链=配置链（oxachain）、status=active、
+ * 解析用户当前 active 的 x402-pay Session Key：链=配置链（内部测试链）、status=active、
  * 合约白名单覆盖 payTo、无 calldata 权限（纯 value 转账）、未过期。任一不满足返回 null。
  */
 export async function resolveUserX402PaySession(userAddress: string): Promise<UserX402PaySession | null> {

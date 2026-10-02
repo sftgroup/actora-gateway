@@ -20,7 +20,7 @@ import { TOKEN_DECIMALS, WEI_PER_TOKEN } from '../lib/money'
 
 const router = Router()
 
-/** wei string → OXA decimal string (high precision, never float). '0' → "0". */
+/** wei string → 内部测试币 decimal string (high precision, never float). '0' → "0". */
 function formatWeiToToken(wei: string): string {
   const n = BigInt(wei || '0')
   if (n === 0n) return '0'
@@ -50,7 +50,7 @@ router.get('/balance', async (req: Request, res: Response) => {
     const updatedAt = rows[0]?.updated_at ?? null
 
     const body: Record<string, unknown> = {
-      balance: formatWeiToToken(balanceWei), // OXA decimal string (high precision)
+      balance: formatWeiToToken(balanceWei), // 内部测试币 decimal string (high precision)
       balanceWei,                            // raw wei string for exact comparison
       currency: 'OXA',
       updatedAt,

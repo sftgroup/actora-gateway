@@ -4,7 +4,7 @@
 
 import { config } from '../config'
 
-/** Native token (OXA) decimals — 1 token = 10^18 wei. */
+/** Native token (内部测试币) decimals — 1 token = 10^18 wei. */
 export const TOKEN_DECIMALS = 18
 export const WEI_PER_TOKEN = 10n ** 18n
 

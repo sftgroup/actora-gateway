@@ -10,9 +10,9 @@
 //   POST /billing/auto-renew/revoke    链上撤销 session（owner 签名 disable UserOp 上链）
 //   POST /billing/auto-renew/disable   停用（本地；返回 disableUserOpHash 供 revoke 上链）
 //
-// 所有写接口接受可选 `chain`（oxachain / bsc / ethereum / base，缺省 oxachain）：
+// 所有写接口接受可选 `chain`（内部测试链 / bsc / ethereum / base，缺省 内部测试链）：
 // subscription_id / plan_id 只在链内唯一，**调用方必须传订阅实际所在链**，否则会
-// 命中别的链的同号订阅（错价）。未部署 AA 栈的链会被拒（422），不会回退 OxaChain。
+// 命中别的链的同号订阅（错价）。未部署 AA 栈的链会被拒（422），不会回退 内部测试链。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -45,7 +45,7 @@ function requireEnabled(req: Request, res: Response, next: () => void): void {
 /**
  * 从请求体提取可选 chain。
  * 不在路由层校验取值 —— 交给 resolveAutoRenewChain（未知链 400 / 未部署 AA 栈 422），
- * 保证「绝不回退 OxaChain」的判定只有一处。
+ * 保证「绝不回退 内部测试链」的判定只有一处。
  */
 function optionalChain(body: any): { chain?: string } {
   return body?.chain ? { chain: String(body.chain) } : {}
@@ -61,7 +61,7 @@ router.get('/auto-renew', async (req: Request, res: Response) => {
     const subscriber = req.tenant.walletAddress as string
     const rows = await listAutoRenew(subscriber)
     // 附加智能账户资金视图（充值引导）。资金读取**按登记行所在链**：
-    // 未部署 AA 栈的链无法读取（跳过，绝不拿 OxaChain 的余额冒充）。
+    // 未部署 AA 栈的链无法读取（跳过，绝不拿 内部测试链 的余额冒充）。
     const withFunding = await Promise.all(
       rows.map(async (row) => {
         const chain = row.chain

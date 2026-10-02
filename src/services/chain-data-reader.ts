@@ -4,7 +4,7 @@
 // Independent, reusable on-chain read utility for the Gateway. Wraps the
 // @actora/sdk `AgentRegistry` / `SubscriptionManager` / `subscribeToEvents`
 // primitives (the same logic validated end-to-end against production in
-// examples/sdk-chain-read.ts) behind a dual-chain (Sepolia + OxaChain L1)
+// examples/sdk-chain-read.ts) behind a dual-chain (Sepolia + 内部测试链 L1)
 // read-only service. Also re-exports the underlying viem public client so
 // callers can do arbitrary contract reads when needed.
 //
@@ -231,7 +231,7 @@ export class ChainDataReader {
 
   /**
    * Cumulative platform fees held by the protocol for a token
-   * (address(0) = native ETH/OXA). Raw viem read — the SDK does not wrap
+   * (address(0) = native ETH/内部测试币). Raw viem read — the SDK does not wrap
    * `platformFeesCollected` yet.
    */
   async platformFeesCollected(chain: ChainKey, token: Address = ZERO_ADDRESS): Promise<bigint> {

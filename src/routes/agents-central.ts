@@ -171,7 +171,7 @@ router.post('/', async (req: Request, res: Response) => {
         `INSERT INTO central_plans (agent_id, price_wei, period)
          VALUES ($1, $2, 'month')
          ON CONFLICT DO NOTHING`,
-        [agent.id, '1000000000000000000'] // 默认 1 OXA/月
+        [agent.id, '1000000000000000000'] // 默认 1 内部测试币/月
       )
     }
     res.status(201).json({ agent: { ...agent, subscriptionPlans: [] } })

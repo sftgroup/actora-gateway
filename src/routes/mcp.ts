@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — MCP Server (Model Context Protocol)
 // ---------------------------------------------------------------------------
-// Standard MCP JSON-RPC 2.0 endpoint. Supports dual-chain (Sepolia + OxaChain L1).
+// Standard MCP JSON-RPC 2.0 endpoint. Supports dual-chain (Sepolia + 内部测试链 L1).
 //   POST /mcp
 //     tools/list  → all Actora platform tools (definitions in mcp-tools.ts)
 //     tools/call  → params.name + params.arguments.{chain:"sepolia"|"oxachain"}

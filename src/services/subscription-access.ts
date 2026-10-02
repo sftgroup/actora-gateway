@@ -26,7 +26,7 @@ export async function hasSubscriptionAccess(
   chain: ChainKey = 'oxachain',
 ): Promise<boolean> {
   try {
-    // 引擎类型仅声明 oxachain/sepolia；运行时 on-chain 兜底经 chain-config
+    // 引擎类型仅声明 内部测试链/sepolia；运行时 on-chain 兜底经 chain-config
     // 读取（支持 bsc），故此处做类型收窄——bsc 订阅访问会正确读 BSC 合约。
     return await paymentsService.resolveAccess(subscriber, agentId, { chain: chain as PaymentsChainKey })
   } catch (err) {

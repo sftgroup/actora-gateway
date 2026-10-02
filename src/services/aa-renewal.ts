@@ -56,7 +56,7 @@ function rowRail(row: any): AutoRenewRail {
 /**
  * 登记行所在链（迁移 038 起 `aa_auto_renew.chain` NOT NULL DEFAULT 'oxachain'）。
  * 用 resolveAutoRenewChain 而非直接取值：未部署 AA 栈的链会让它抛 422 —— 扫描层
- * 捕获后按 fatal 暂停（绝不回退 OxaChain，否则会在错误的链上扣费）。
+ * 捕获后按 fatal 暂停（绝不回退 内部测试链，否则会在错误的链上扣费）。
  */
 function rowChain(row: any): AaChain {
   return resolveAutoRenewChain(row?.chain)
@@ -351,7 +351,7 @@ export async function watchFunding(
 
 /** 单行续订处理。返回 true=已续订，false=尝试但失败，null=未到期/不应续订。
  *  chain = 该登记行所在链（由扫描层用 resolveAutoRenewChain 校验后传入），
- *  链上地址 / RPC / gas 全部按它解析 —— 绝不隐含 OxaChain。 */
+ *  链上地址 / RPC / gas 全部按它解析 —— 绝不隐含 内部测试链。 */
 async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaChain): Promise<boolean | null> {
   const pool = getPool()
   const { subscriber, agent_id: agentId, plan_id: planId } = row
@@ -432,8 +432,8 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
       )
       return null
     }
-    // x402 链下记账走 @0xinfrax/payments（其 ChainKey 仅 oxachain/sepolia）→
-    // 非 OxaChain 的 x402 会在错误的链上充值、却按另一条链记账 → 直接暂停。
+    // x402 链下记账走 @0xinfrax/payments（其 ChainKey 仅 内部测试链/sepolia）→
+    // 非 内部测试链 的 x402 会在错误的链上充值、却按另一条链记账 → 直接暂停。
     if (chain !== 'oxachain') {
       await markRenewError(
         subscriber,
@@ -477,7 +477,7 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   }
 
   // ⑦ 资金预检（三类资金，实证见 docs/infrax-bundler-restore-handoff.md §5）：
-  //    - escrow 余额 → relay A-10 服务费（预扣固定费+预估 gas，实测 ~0.00246 OXA/次），
+  //    - escrow 余额 → relay A-10 服务费（预扣固定费+预估 gas，实测 ~0.00246 内部测试币/次），
   //      不足 relay 会拒绝/扣费失败 → 直接不提交；
   //    - EntryPoint deposit → UserOp gas（bundler 按实际用量结算，未用部分退还）；
   //    - native 余额 → execute value（订阅费 / x402 的 escrow 充值额）。
@@ -532,8 +532,8 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
           planId,
           period: planPeriod,
           txHash: String(txHash ?? result.userOpHash),
-          // 上面已限定 rail='x402' 只在 oxachain；payments 引擎的 ChainKey 也只有
-          // oxachain/sepolia，故这里必须是字面量而非 row.chain。
+          // 上面已限定 rail='x402' 只在 内部测试链；payments 引擎的 ChainKey 也只有
+          // 内部测试链/sepolia，故这里必须是字面量而非 row.chain。
           chain: 'oxachain',
           verify: verifyAndCredit,
         })
@@ -612,7 +612,7 @@ export async function runAutoRenewScan(): Promise<{ checked: number; renewed: nu
     if (inFlight.has(key)) continue
     inFlight.add(key)
     try {
-      // 能力门禁：未部署 AA 栈的链 → 直接 fatal 暂停等人工处理（绝不回退 OxaChain，
+      // 能力门禁：未部署 AA 栈的链 → 直接 fatal 暂停等人工处理（绝不回退 内部测试链，
       // 否则会在别的链上按别的价格扣费）。
       let chain: AaChain
       try {

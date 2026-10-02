@@ -8,7 +8,7 @@
 //   escrow 模式：链上资产 = Σ escrow.balanceOf(Actora ledger 持有者)
 //                + 收款 X402_PAY_TO 余额（legacy/旧路径充值滞留）。
 //                Σ balanceOf 只遍历 Actora ledger holder，天然排除同合约中
-//                infraX 平台资金（OE-4 迁移的 9.99994 OXA 记在其 EOA 名下）。
+//                infraX 平台资金（OE-4 迁移的 9.99994 内部测试币 记在其 EOA 名下）。
 //
 //   消费模型：Actora 的 deduct 只改 ledger（x402_balances），不调 escrow.charge，
 //   因此链上托管 ≥ ledger 负债（已消费资金滞留金库/EOA）。对账 = 资金充足性

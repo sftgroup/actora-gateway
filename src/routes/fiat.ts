@@ -39,7 +39,7 @@ router.post('/checkout', async (req: Request, res: Response, next) => {
       res.status(400).json({ error: 'subscriber, agentId and amountCents (or planId for auto-pricing) are required' })
       return
     }
-    // 链归一化（#12）：非法/未开通链显式 400，不静默降级成 oxachain（否则会拿
+    // 链归一化（#12）：非法/未开通链显式 400，不静默降级成 内部测试链（否则会拿
     // 错链的 SubscriptionManager 去自动定价）。
     const chainSlot = normalizeChainIn(chain, PAYMENT_CHAINS, x402ChainKey())
     if (!chainSlot) {

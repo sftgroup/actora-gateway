@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — Chain Registry (single source of truth)
 // ---------------------------------------------------------------------------
-// Multi-chain (Sepolia + OxaChain + BSC/Ethereum/Base) RPC/chainId/contract-address map, sourced
+// Multi-chain (Sepolia + 内部测试链 + BSC/Ethereum/Base) RPC/chainId/contract-address map, sourced
 // from config.ts. Consumed by the SDK-backed ChainDataReader and the MCP
 // executor so the two stacks never drift on addresses.
 // ---------------------------------------------------------------------------
@@ -17,11 +17,11 @@ export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc', 'ethereum', 'base']
  * 通用支付引擎（@0xinfrax/payments）已注册 chains 映射的链 —— 必须与
  * services/payments.ts 的 `chains` 字段保持一致（订阅访问解析需读该链的
  * SubscriptionManager）。2026-10-02 开通 ethereum/base：生产市场改由用户钱包所在链
- * （BSC/Ethereum/Base）发布与订阅，OxaChain 退为内部链。
+ * （BSC/Ethereum/Base）发布与订阅，内部测试链 退为内部链。
  */
 export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain', 'bsc', 'ethereum', 'base']
 
-/** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 OxaChain）。 */
+/** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 内部测试链）。 */
 export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
 
 /**
@@ -29,8 +29,8 @@ export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
  *
  * 语义：空输入（undefined / null / ''）→ fallback；非空但未注册 → **null**。
  * 返回 null 表示「无法识别的链」，调用方必须显式拒绝（400/503）——禁止再出现
- * 「非 sepolia 即 oxachain」的三元表达式：那会让 `?chain=bsc` 被静默当成
- * OxaChain 去校验与结算（资金路径错链）。
+ * 「非 sepolia 即 内部测试链」的三元表达式：那会让 `?chain=bsc` 被静默当成
+ * 内部测试链 去校验与结算（资金路径错链）。
  */
 export function normalizeChain(input: unknown, fallback: ChainKey = 'oxachain'): ChainKey | null {
   const raw = String(input ?? '').trim().toLowerCase()
@@ -40,7 +40,7 @@ export function normalizeChain(input: unknown, fallback: ChainKey = 'oxachain'):
 
 /**
  * 归一化并做 rail 能力白名单校验。结果不落在 allowed 内（含未注册链）→ null。
- * 用于「该 rail 只在特定链开通」的场景（如 x402 只在 sepolia/oxachain）。
+ * 用于「该 rail 只在特定链开通」的场景（如 x402 只在 sepolia/内部测试链）。
  */
 export function normalizeChainIn(input: unknown, allowed: readonly ChainKey[], fallback?: ChainKey): ChainKey | null {
   const chain = normalizeChain(input, fallback ?? allowed[0])
@@ -48,7 +48,7 @@ export function normalizeChainIn(input: unknown, allowed: readonly ChainKey[], f
 }
 
 /**
- * x402 收款链（配置值 X402_CHAIN，非用户输入）。非法配置 → 回退 OxaChain 生产链
+ * x402 收款链（配置值 X402_CHAIN，非用户输入）。非法配置 → 回退 内部测试链 生产链
  * 并留下告警日志（配置信任边界，不因单个配置项写错而拒绝全部请求）。
  */
 export function x402ChainKey(): ChainKey {
@@ -58,7 +58,7 @@ export function x402ChainKey(): ChainKey {
   return 'oxachain'
 }
 
-/** MPP 渠道结算链（配置值 MPP_CHAIN，同上：非法配置回退 OxaChain 并告警）。 */
+/** MPP 渠道结算链（配置值 MPP_CHAIN，同上：非法配置回退 内部测试链 并告警）。 */
 export function mppChainKey(): ChainKey {
   const chain = normalizeChainIn(config.mppChain, SETTLEMENT_CHAINS)
   if (chain) return chain

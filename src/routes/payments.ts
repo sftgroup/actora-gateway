@@ -36,8 +36,8 @@ const router = Router()
 
 /**
  * 支付 rail 的链归一化（#12）：用户传来的 chain 必须落在引擎已注册的链白名单内；
- * 未识别/未开通 → 抛 400，**不再**静默降级成 oxachain（曾把 ?chain=bsc 当成
- * OxaChain 去校验与结算）。省略 chain 时用 x402ChainKey()（配置默认链）。
+ * 未识别/未开通 → 抛 400，**不再**静默降级成 内部测试链（曾把 ?chain=bsc 当成
+ * 内部测试链 去校验与结算）。省略 chain 时用 x402ChainKey()（配置默认链）。
  */
 function resolveChain(slot?: string): ChainKey {
   const chain = normalizeChainIn(slot, PAYMENT_CHAINS, x402ChainKey())

@@ -32,7 +32,7 @@ export function paymentRequired(res: { status: (code: number) => any; set: (h: R
   res.set(paymentsService.x402?.paymentRequiredHeaders(resource) ?? {})
 }
 
-/** x402 只在这两条链上结算（其余入参一律归一为 oxachain，见 routes/x402.ts）。 */
+/** x402 只在这两条链上结算（其余入参一律归一为 内部测试链，见 routes/x402.ts）。 */
 const X402_CHAIN_RPC: Record<string, { rpcUrl: string; chainId: number }> = {
   oxachain: { rpcUrl: config.rpcUrlOxaChain, chainId: config.chainIdOxaChain },
   sepolia: { rpcUrl: config.rpcUrl, chainId: config.chainId },

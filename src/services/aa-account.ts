@@ -31,8 +31,8 @@ import { type AccountFunding } from '../lib/aa-funding'
  * 部署 Kernel 智能账户（平台代付 gas，一次性；digest 依赖已部署账户 currentNonce）。
  * 用与 aa-relay 相同输入（owner、salt=0、kernel cfg.kernelVersion）复算 factoryData 并
  * 校验预测地址与 relay 返回一致，防止部署错账户。
- * chain：账户所在的链（默认 oxachain 保持既有行为）；未部署 AA 栈的链会由
- * getAaChainConfig 抛错（不会误用 OxaChain 的地址）。
+ * chain：账户所在的链（默认 内部测试链 保持既有行为）；未部署 AA 栈的链会由
+ * getAaChainConfig 抛错（不会误用 内部测试链 的地址）。
  */
 export async function ensureAccountDeployed(
   accountAddress: Address,

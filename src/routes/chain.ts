@@ -3,7 +3,7 @@
 // ---------------------------------------------------------------------------
 // Public read-only endpoints backed by the SDK-based ChainDataReader service.
 // These query the chain directly (no DB cache) — complementary to the indexed
-// /api/v1/agents endpoints. All support ?chain=sepolia|oxachain|bsc (default: oxachain).
+// /api/v1/agents endpoints. All support ?chain=sepolia|内部测试链|bsc (default: 内部测试链).
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -16,8 +16,8 @@ import { BadRequestError } from '../middleware/error-handler'
 const router = Router()
 
 /**
- * 链归一化（#12）：省略 → oxachain（历史默认）；非空但未注册 → 400。
- * 此前未识别的链会被静默当成 oxachain 查询，调用方拿到错链数据而不自知。
+ * 链归一化（#12）：省略 → 内部测试链（历史默认）；非空但未注册 → 400。
+ * 此前未识别的链会被静默当成 内部测试链 查询，调用方拿到错链数据而不自知。
  */
 function resolveChain(req: Request): ChainKey {
   const chain = normalizeChain(req.query.chain, 'oxachain')

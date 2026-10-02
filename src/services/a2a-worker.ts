@@ -2,7 +2,7 @@
 // Actora Gateway — A2A Task Worker (v2 — ReAct AgentLoop + Multi-Agent Orchestration)
 // ---------------------------------------------------------------------------
 // Background service that:
-//   1. Polls OxaChain A2A contract for pending tasks (status=Created/Accepted)
+//   1. Polls 内部测试链 A2A contract for pending tasks (status=Created/Accepted)
 //   2. Runs ReAct-style AgentLoop with A2A tools for each task
 //   3. LLM can autonomously delegate sub-tasks to other agents
 //   4. Sub-tasks are processed inline and results fed back to the parent LLM
@@ -96,8 +96,8 @@ async function pollAndProcess(): Promise<void> {
   try {
     const a2a = getA2AReadonly()
     const pool = getPool()
-    // 仅处理 oxachain 链上 agent（A2A 委派经 oxachain A2AProtocol 合约上链，
-    // BSC agent 的 ID 与 oxachain 冲突，混入会串链）。
+    // 仅处理 内部测试链 链上 agent（A2A 委派经 内部测试链 A2AProtocol 合约上链，
+    // BSC agent 的 ID 与 内部测试链 冲突，混入会串链）。
     const { rows: agents } = await pool.query(`SELECT id, name, owner, description FROM agents WHERE chain = 'oxachain' ORDER BY id`)
     if (agents.length === 0) { isRunning = false; return }
 

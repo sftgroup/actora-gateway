@@ -33,7 +33,7 @@ export function getTokenPackSpec(packId: string): TokenPackSpec | null {
   return TOKEN_PACK_SPECS.find((s) => s.id === packId) ?? null
 }
 
-/** USD 定价 → OXA wei（复用平台美元汇率，同 resolveTenantPlanAmountWei） */
+/** USD 定价 → 内部测试币 wei（复用平台美元汇率，同 resolveTenantPlanAmountWei） */
 export async function resolveTokenPackAmountWei(packId: string): Promise<bigint | null> {
   const spec = getTokenPackSpec(packId)
   if (!spec) return null

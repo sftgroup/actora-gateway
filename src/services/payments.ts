@@ -60,10 +60,10 @@ export const paymentsService = new PaymentsService({
     chain: x402ChainKey(),
     // OE-5 escrow（金库托管）：@0xinfrax/payments ≥0.1.4（AX-1 服务层透传已修复）。
     // 配置后 verify 双路径兼容：native 直转 payTo 仍可入账；资金优先经 InfraXEscrow
-    // 托管（tx.to==escrow + Deposited 事件）。生产 escrow proxy：0x8Bf8Ff…（oxachain）。
+    // 托管（tx.to==escrow + Deposited 事件）。生产 escrow proxy：0x8Bf8Ff…（内部测试链）。
     escrow: config.x402EscrowAddress ? { address: config.x402EscrowAddress } : undefined,
     // P3 形状变更（payments 0.2.2）：`stablecoin` 单对象 → `stablecoins` **数组**
-    // （一链可多币，各币自带 priceWei / chain）。网关目前只配 OxaChain 单币。
+    // （一链可多币，各币自带 priceWei / chain）。网关目前只配 内部测试链 单币。
     stablecoins:
       config.stablecoinEnabled && config.stablecoinAsset
         ? [

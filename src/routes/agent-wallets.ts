@@ -23,7 +23,7 @@ import { agentOwnedBy } from '../services/agent-ownership'
 
 const router = Router()
 
-/** 受支持的链（仅 OxaChain）。非法值直接拒绝，避免任意 chain 落库影响代付链路。 */
+/** 受支持的链（仅 内部测试链）。非法值直接拒绝，避免任意 chain 落库影响代付链路。 */
 const SUPPORTED_CHAINS = ['oxachain']
 
 /** 系统/上游状态错误（非客户端输入错误）的消息特征。 */

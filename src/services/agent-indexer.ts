@@ -280,7 +280,7 @@ export async function syncAgentsForChain(chain: ChainKey = DEFAULT_CHAIN): Promi
   return { synced, total }
 }
 
-/** 全量同步所有市场链（oxachain + bsc）。 */
+/** 全量同步所有市场链（内部测试链 + bsc）。 */
 export async function syncAgents(): Promise<{ synced: number; total: number }> {
   let synced = 0
   let total = 0

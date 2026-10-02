@@ -4,7 +4,7 @@
 // 自动续订（ERC-4337）所有模块共用的低层能力：
 //   - @0xinfrax/aa-sdk 动态加载（ESM-only，gateway 为 CJS）
 //   - **按链**的 Kernel v3 AA 链配置（getAaChainConfig(chain)）+ 能力门禁
-//     （aaChainSupported）—— 未部署 AA 栈的链明确报错，绝不回退到 OxaChain
+//     （aaChainSupported）—— 未部署 AA 栈的链明确报错，绝不回退到 内部测试链
 //   - **按链**的续订目标解析（subscriptionManagerFor / escrowFor）
 //   - aa-relay HTTP 调用（relayRequest，X-API-Key 鉴权）
 //   - EIP-1559 fee 估算（estimateFees，失败兜底）
@@ -14,7 +14,7 @@
 //
 // ⚠️ 多链背景：subscription_id / plan_id 只在**链内**唯一（migration 035 把
 //   subscription_plans / chain_subscriptions 主键改成 (chain, …)）。生产实测
-//   subscription_id=1 同时存在于 base/bsc/oxachain，plan_id=1 三链价格差 10 倍。
+//   subscription_id=1 同时存在于 base/bsc/内部测试链，plan_id=1 三链价格差 10 倍。
 //   故所有与订阅/套餐相关的解析都必须带链，见 services/aa-session 与 aa-renewal。
 // ---------------------------------------------------------------------------
 
@@ -48,7 +48,7 @@ interface AaStack {
 }
 
 /**
- * 各链 AA 栈。OxaChain 已部署（生产地址来自 infraX AA_SDK_TECH_DESIGN §8.3）；
+ * 各链 AA 栈。内部测试链 已部署（生产地址来自 infraX AA_SDK_TECH_DESIGN §8.3）；
  * bsc/ethereum/base 由 `AA_<CHAIN>_*` 环境变量提供，**留空即该链不可用**。
  * 要放开一条链：补齐 EntryPoint/Kernel/validator/session module 地址 + 该链的
  * relay（infraX 侧四链已就绪）+ 智能账户 gas 与 escrow 金库。
@@ -80,7 +80,7 @@ export function aaChainSupported(chain: string): boolean {
 
 /**
  * 各链的 Kernel v3 实现版本 —— 决定 `initialize` 的参数个数，**错则部署 revert**：
- *   - OxaChain：链上实现为 **v3.0-beta**（`initialize` 4 参数 `0x12af322c`，eth_call 实证；
+ *   - 内部测试链：链上实现为 **v3.0-beta**（`initialize` 4 参数 `0x12af322c`，eth_call 实证；
  *     用 0.3.1 的 5 参数编码会 revert）；
  *   - BSC / ETH / BASE：走缺省 **0.3.1**（5 参数 initData）。infraX 口径明确
  *     `AA_<CHAIN>_KERNEL_VERSION` **不要设**（三链走缺省）。
@@ -96,7 +96,7 @@ export const AA_KERNEL_VERSION: Record<AaChain, string> = {
 
 /**
  * 各链 session validator 的**签名契约**（链上模块版本决定，**配错则每次 agent 调用恒 AA24**）：
- *   - OxaChain `0xfbbca78d…`：权限数组存链上，签名 = sessionId(32B) ‖ sig → `onchain`；
+ *   - 内部测试链 `0xfbbca78d…`：权限数组存链上，签名 = sessionId(32B) ‖ sig → `onchain`；
  *   - BSC / ETH / BASE（infraX 自研新模块）：链上只存 `permissionsHash`，签名需携带
  *     payload → `payload`（缺省 `onchain` 会静默失败，不报配置错）。
  *
@@ -112,7 +112,7 @@ export const AA_SESSION_SIG_MODE: Record<AaChain, 'onchain' | 'payload'> = {
   base: 'payload',
 }
 
-/** 取该链的 AA 栈；未知链或未部署 AA 栈的链**抛错**（不静默回退到 OxaChain）。 */
+/** 取该链的 AA 栈；未知链或未部署 AA 栈的链**抛错**（不静默回退到 内部测试链）。 */
 function requireAaStack(chain: string): AaStack {
   if (!isAaChain(chain)) {
     throw new Error(`unknown chain '${chain}' (expected one of ${AA_CHAINS.join('/')})`)
@@ -140,7 +140,7 @@ export function subscriptionManagerFor(chain: string): Address {
 
 /**
  * 该链的 escrow 金库 —— x402 轨道的续订目标（充值一期价格，网关按 Deposited
- * 事件记账续期）。与 services/x402.ts 的入账口径同源：OxaChain 沿用
+ * 事件记账续期）。与 services/x402.ts 的入账口径同源：内部测试链 沿用
  * X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS），其余链需显式配置
  * `X402_<CHAIN>_ESCROW_ADDRESS`（infraX 口径）；未配置返回 null ⇒ 该链不能用
  * x402 轨道。**该地址必须与 payments 引擎 `tx.to == escrow` 判定所用地址同值**，
@@ -162,7 +162,7 @@ export function escrowFor(chain: string): Address | null {
 
 /**
  * 该链的**AA 服务费金库**（relay A-10 计费，aa-funding 的资金预检项之一）。
- * OxaChain 用 aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS` → `AA_ESCROW_ADDRESS`）；
+ * 内部测试链 用 aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS` → `AA_ESCROW_ADDRESS`）；
  * 其余链需显式配置 `ESCROW_<CHAIN>_ADDRESS`（infraX 口径），未配置返回 null
  * （该链的资金预检按不可用处理）。
  */
@@ -182,8 +182,8 @@ export function relayEscrowFor(chain: string): Address | null {
 
 /**
  * 该链的单次 relay 服务费预检阈值（wei，原生币计价）。留空回退全局
- * `AA_RELAY_SERVICE_FEE_WEI`（2.46e15 = OxaChain 现网实测单次预扣）。
- * 按链覆盖是必要的：ETH 主网一笔 UserOp 的 gas 远高于 OXA，用全局值会低估。
+ * `AA_RELAY_SERVICE_FEE_WEI`（2.46e15 = 内部测试链 现网实测单次预扣）。
+ * 按链覆盖是必要的：ETH 主网一笔 UserOp 的 gas 远高于 内部测试币，用全局值会低估。
  * 待 infraX 给出按链口径后填值（见 docs/aa-multichain-requirements-infrax.md AA-MC-6）。
  */
 export function relayServiceFeeWeiFor(chain: string): bigint {
@@ -262,7 +262,7 @@ export function isAutoRenewEnabled(): boolean {
   return config.aaAutoRenewEnabled && Boolean(config.aaRelayUrl && config.aaRelayApiKey)
 }
 
-/** 按链的 Kernel v3 AA 链配置（默认 OxaChain，保持既有调用点行为不变）。 */
+/** 按链的 Kernel v3 AA 链配置（默认 内部测试链，保持既有调用点行为不变）。 */
 export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
   const s = requireAaStack(chain)
   return {
@@ -271,8 +271,8 @@ export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
     entryPointVersion: '0.7',
     entryPoint: s.entryPoint as Address,
     rpcUrl: s.rpcUrl,
-    kernelVersion: s.kernelVersion, // 按链：OxaChain 0.3.0-beta（4 参数），BSC/ETH/BASE 0.3.1（5 参数）
-    // 按链：三链 payload（链上只存 permissionsHash）／OxaChain onchain。**必须显式传** ——
+    kernelVersion: s.kernelVersion, // 按链：内部测试链 0.3.0-beta（4 参数），BSC/ETH/BASE 0.3.1（5 参数）
+    // 按链：三链 payload（链上只存 permissionsHash）／内部测试链 onchain。**必须显式传** ——
     // 本网关自建 chainConfig，aa-sdk 的 env 读取路径不经此处，缺省会静默走 onchain → 恒 AA24。
     sessionSigMode: AA_SESSION_SIG_MODE[chain],
     kernelFactory: s.kernelFactory as Address,
@@ -409,7 +409,7 @@ export async function submitUserOp(
  * `ESCROW_ETHEREUM_PER_TX_LIMIT = 0.05 ETH` —— gas ≥ ~14 gwei 时单次预扣即触顶 → 402
  * （infraX reply2 §3.7）。收敛上限可把预扣压在限额内；代价是 gas 高涨期间 UserOp 可能
  * 不被打包，由 `submitUserOp` 的 402 退避重试兜底。
- * OxaChain 沿用现状（不设上限），需要时再加。
+ * 内部测试链 沿用现状（不设上限），需要时再加。
  */
 export function maxFeePerGasCapWei(chain: string): bigint | null {
   const gwei =

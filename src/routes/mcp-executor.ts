@@ -17,7 +17,7 @@ import { ZERO_ADDRESS } from '../lib/constants'
 import { isEvmAddress } from '../lib/address'
 import { getPool } from '../lib/db'
 
-/** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 oxachain）。 */
+/** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 内部测试链）。 */
 const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
 
 /**

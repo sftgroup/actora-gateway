@@ -9,8 +9,8 @@ dotenv.config()
 /**
  * 按链前缀读取 AA 栈（`AA_<PREFIX>_*`）。
  * 五项全非空才算该链「具备 AA 能力」——判定见 lib/aa-relay 的 aaStackFor /
- * aaChainSupported。留空的链一律拒绝自动续订，绝不回退到 OxaChain。
- * 命名与既有 `AA_OXACHAIN_*` 键保持一致（OxaChain 直接用 config 常量，不经此函数）。
+ * aaChainSupported。留空的链一律拒绝自动续订，绝不回退到 内部测试链。
+ * 命名与既有 `AA_OXACHAIN_*` 键保持一致（内部测试链 直接用 config 常量，不经此函数）。
  */
 function aaStackFromEnv(prefix: string) {
   return {
@@ -164,7 +164,7 @@ export const config = {
   // 逐链 escrow 金库（多链）。**键名对齐 infraX 口径 `X402_<CHAIN>_ESCROW_ADDRESS`**
   // （infraX 回执 §4.2；旧写法 `X402_ESCROW_ADDRESS_<CHAIN>` 已废弃，勿再使用 ——
   // 该地址必须与 payments 引擎做 `tx.to == escrow` 判定时用的地址**同值**）。
-  // OxaChain 沿用上面的 X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS）；未配置的链
+  // 内部测试链 沿用上面的 X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS）；未配置的链
   // 不能用 x402 轨道（判定见 lib/aa-relay 的 escrowFor）。
   x402EscrowAddressBsc: process.env.X402_BSC_ESCROW_ADDRESS || '',
   x402EscrowAddressEthereum: process.env.X402_ETHEREUM_ESCROW_ADDRESS || '',
@@ -185,7 +185,7 @@ export const config = {
   sessionKeyChain: process.env.SESSION_KEY_CHAIN || 'oxachain',
   /** 浏览器可直连的引擎 baseUrl（创建会话等公开端点用）；缺省回退 SESSION_KEY_SERVER_URL。 */
   sessionKeyPublicUrl: process.env.SESSION_KEY_PUBLIC_URL || '',
-  /** oxachain 链 ID（EIP-712 签名域 chainId）。 */
+  /** 内部测试链 ID（EIP-712 签名域 chainId）。 */
   sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 19505),
   /** infraX 已交付「撤销时余额退回主钱包」（SESSION_KEY_BALANCE_RETURN=true）时为 true；
    *  对应需求见 docs/session-key-balance-return-requirement-infrax.md。false 时前端
@@ -222,16 +222,16 @@ export const config = {
   // ── ERC-4337 auto-renew（t9）─────────────────────────────────────────────
   // 自动续订 = 用户 EOA 一次授权（Kernel v3 智能账户 + session key）后，服务端
   // 在订阅到期前用 session key 签发 UserOp 调 subscribe(planId) 续订，用户自付
-  // gas（智能账户需预存 OXA）。依赖 infraX aa-relay（POST /v1/session、/v1/userops）；
+  // gas（智能账户需预存 内部测试币）。依赖 infraX aa-relay（POST /v1/session、/v1/userops）；
   // AA_AUTO_RENEW_ENABLED=true 且 AA_RELAY_URL/AA_RELAY_API_KEY 配置后能力启用。
   aaAutoRenewEnabled: process.env.AA_AUTO_RENEW_ENABLED === 'true',
   aaRelayUrl: process.env.AA_RELAY_URL || '',
   aaRelayApiKey: process.env.AA_RELAY_API_KEY || '',
   aaRelayChain: process.env.AA_RELAY_CHAIN || 'oxachain',
   // 多链 AA 栈（EntryPoint v0.7 + Kernel v3 三件套）。只有**配齐**的链才允许
-  // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到 OxaChain，否则会在
-  // 错误的链上发 UserOp）。OxaChain / BSC / Ethereum / Base 均已配置
-  // （OxaChain 走 0.3.0-beta，其余三链走缺省 0.3.1）。
+  // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到 内部测试链，否则会在
+  // 错误的链上发 UserOp）。内部测试链 / BSC / Ethereum / Base 均已配置
+  // （内部测试链 走 0.3.0-beta，其余三链走缺省 0.3.1）。
   aaStackBsc: aaStackFromEnv('BSC'),
   aaStackEthereum: aaStackFromEnv('ETHEREUM'),
   aaStackBase: aaStackFromEnv('BASE'),
@@ -256,18 +256,18 @@ export const config = {
   // 智能账户三类资金（实证见 docs/infrax-bundler-restore-handoff.md §5）：
   //   native 余额付订阅费（execute value）、EntryPoint deposit 付 UserOp gas、
   //   InfraXEscrow.balanceOf(account) 付 relay A-10 服务费（预扣固定费+预估 gas，
-  //   实测约 0.00246 OXA/次 = 2460000000000000 wei）。续订前逐项预检。
+  //   实测约 0.00246 内部测试币/次 = 2460000000000000 wei）。续订前逐项预检。
   aaEscrowAddress:
     process.env.ESCROW_OXACHAIN_ADDRESS || process.env.AA_ESCROW_ADDRESS || '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
   // 逐链 AA 服务费金库（relay A-10 计费）。**键名对齐 infraX 口径 `ESCROW_<CHAIN>_ADDRESS`**
-  // （infraX 回执 §4.3；旧写法 `AA_RELAY_ESCROW_<CHAIN>` 已废弃）。OxaChain 走上面的
+  // （infraX 回执 §4.3；旧写法 `AA_RELAY_ESCROW_<CHAIN>` 已废弃）。内部测试链 走上面的
   // aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS`，回退生产现行的 `AA_ESCROW_ADDRESS`）。
   aaRelayEscrowBsc: process.env.ESCROW_BSC_ADDRESS || '',
   aaRelayEscrowEthereum: process.env.ESCROW_ETHEREUM_ADDRESS || '',
   aaRelayEscrowBase: process.env.ESCROW_BASE_ADDRESS || '',
   aaRelayServiceFeeWei: process.env.AA_RELAY_SERVICE_FEE_WEI || '2460000000000000',
-  // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局 2.46e15 是 OxaChain
-  // 现网实测的单次预扣（0.00246 OXA），直接套到 ETH 主网会低估 gas。
+  // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局 2.46e15 是 内部测试链
+  // 现网实测的单次预扣（0.00246 内部测试币），直接套到 ETH 主网会低估 gas。
   // 取值口径待 infraX 给（按链单次预扣上限，见 docs/aa-multichain-requirements-infrax.md AA-MC-6）。
   aaRelayServiceFeeBscWei: process.env.AA_RELAY_SERVICE_FEE_BSC_WEI || '',
   aaRelayServiceFeeEthereumWei: process.env.AA_RELAY_SERVICE_FEE_ETHEREUM_WEI || '',
@@ -285,7 +285,7 @@ export const config = {
   aaRelay402BackoffSec: parseInt(process.env.AA_RELAY_402_BACKOFF_SEC || '30', 10),
   // Kernel 账户部署 gas（平台代付一次性；未配置且账户未部署时 enable 报错）
   aaDeployerPrivateKey: process.env.AA_DEPLOYER_PRIVATE_KEY || '',
-  // oxachain Kernel v3 AA 栈（对齐 infraX AA_SDK_TECH_DESIGN §8.3 生产地址，env 可覆盖）
+  // 内部测试链 Kernel v3 AA 栈（对齐 infraX AA_SDK_TECH_DESIGN §8.3 生产地址，env 可覆盖）
   aaEntryPointOxaChain: process.env.AA_OXACHAIN_ENTRYPOINT_V07 || '0x97e4cddcffeaf4580bc6315fee512f2b2d82798a',
   aaKernelFactoryOxaChain: process.env.AA_OXACHAIN_FACTORY || '0xf8abe4510a6810d5ef26aa3222c0f63d32b757d1',
   aaKernelImplementationOxaChain: process.env.AA_OXACHAIN_IMPLEMENTATION || '0x5131d75af2126eba05edbb6bc24902c42d1b52b4',

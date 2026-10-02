@@ -75,7 +75,7 @@ export const DEFAULT_AA_CHAIN: AaChain = 'oxachain'
  * 解析并校验目标链：
  *   ① 必须是已知链（AA_CHAINS）；
  *   ② 必须已部署 AA 栈（EntryPoint/Kernel/validator/session module 齐全）。
- * 任一不满足 → 422 明确报错，**绝不回退到 OxaChain** —— 否则会在错误的链上
+ * 任一不满足 → 422 明确报错，**绝不回退到 内部测试链** —— 否则会在错误的链上
  * 发起 UserOp / 按错误的链计费（多链下 subscription_id / plan_id 只在链内唯一）。
  */
 export function resolveAutoRenewChain(chain?: string): AaChain {
@@ -230,7 +230,7 @@ export async function revokeAutoRenew(p: {
   planId: number
   disableUserOpHash: string
   ownerSignature: string
-  /** 目标链（缺省 oxachain） */
+  /** 目标链（缺省 内部测试链） */
   chain?: string
   /** L12 残留兜底：登记表行被清空时由调用方回传 enable 响应里的 accountAddress/disableSessionId */
   accountAddress?: string
@@ -336,8 +336,8 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const rail: AutoRenewRail = p.rail === 'x402' ? 'x402' : 'chain'
   // 目标链：必须已部署 AA 栈（否则 422），且后面的所有查询都按它限定
   const chain = resolveAutoRenewChain(p.chain)
-  // x402 的链下记账走 @0xinfrax/payments（其 ChainKey 仅 oxachain/sepolia）→
-  // 非 OxaChain 的 x402 会在错误的链上充值、却按另一条链记账，直接拒绝。
+  // x402 的链下记账走 @0xinfrax/payments（其 ChainKey 仅 内部测试链/sepolia）→
+  // 非 内部测试链 的 x402 会在错误的链上充值、却按另一条链记账，直接拒绝。
   if (rail === 'x402' && chain !== 'oxachain') {
     const err = new Error(`x402 rail is only supported on oxachain (got '${chain}')`) as Error & { status?: number }
     err.status = 422
@@ -444,7 +444,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   // ④ aa-relay 创建 session（生成 session key + 策略落库 + 预测账户地址）
   //    续订调用目标按轨道选择：chain → SubscriptionManager.subscribe(planId)；
   //    x402 → InfraXEscrow.deposit()（充值一期价格，网关按 Deposited 事件记账续期）。
-  //    两者都**按链**解析，不再硬编码 OxaChain（多链下地址与价格都逐链不同）。
+  //    两者都**按链**解析，不再硬编码 内部测试链（多链下地址与价格都逐链不同）。
   const now = Math.floor(Date.now() / 1000)
   const validUntil = now + config.aaAutoRenewSessionDays * 86400
   const priceWei = BigInt(planPriceWei)

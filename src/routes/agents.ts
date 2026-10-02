@@ -49,9 +49,9 @@ router.get('/', async (req: Request, res: Response) => {
       : []
     const category = typeof req.query.category === 'string' ? req.query.category.trim().toLowerCase() : ''
     const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : ''
-    // chain 过滤（'' = 全部链）：oxachain / bsc / central（多链市场，BSC 开通后）
+    // chain 过滤（'' = 全部链）：内部测试链 / bsc / central（多链市场，BSC 开通后）
     const chain = resolveChainParam(req.query.chain, '')
-    // excludeChain：从列表中排除某条链。生产市场用它把 OxaChain（内部测试网，OXA 不对外）
+    // excludeChain：从列表中排除某条链。生产市场用它把 内部测试链（内部测试网，内部测试币 不对外）
     // 的 Agent 挡在对外列表外，而索引器仍照常同步该链（内部工具/网关仍需读到）。
     const excludeChain = resolveChainParam(req.query.excludeChain, '')
     const fromId = parseIntOptional(req.query.fromId)
@@ -172,7 +172,7 @@ router.get('/:id/stats', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
-    // 多链：默认 oxachain；BSC agent 的统计按 (chain, agent_id) 聚合。
+    // 多链：默认 内部测试链；BSC agent 的统计按 (chain, agent_id) 聚合。
     const chain = resolveChainParam(req.query.chain, 'oxachain')
     const { rows } = await pool.query(
       `SELECT
@@ -208,11 +208,11 @@ router.get('/:id', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
-    // 多链：显式 chain 参数（oxachain/bsc/central）精确命中；缺省时跨链查找，按
-    // CHAIN_PRIORITY 取首个命中（oxachain → central → bsc → ethereum → base）。
-    // 历史缺省只查 oxachain/central ⇒ conversation-service 取上下文（agentId 模式
+    // 多链：显式 chain 参数（内部测试链/bsc/central）精确命中；缺省时跨链查找，按
+    // CHAIN_PRIORITY 取首个命中（内部测试链 → central → bsc → ethereum → base）。
+    // 历史缺省只查 内部测试链/central ⇒ conversation-service 取上下文（agentId 模式
     // 不带 chain）时，BSC / Ethereum / Base 的 agent 一律 404。优先序把
-    // oxachain/central 放在最前，与旧行为一致 ⇒ 同 ID 冲突时结果不变（向后兼容）。
+    // 内部测试链/central 放在最前，与旧行为一致 ⇒ 同 ID 冲突时结果不变（向后兼容）。
     const chain = resolveChainParam(req.query.chain, '')
     const { rows } = await pool.query(
       chain
