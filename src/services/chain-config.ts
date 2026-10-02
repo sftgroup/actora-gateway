@@ -16,9 +16,10 @@ export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc', 'ethereum', 'base']
 /**
  * 通用支付引擎（@0xinfrax/payments）已注册 chains 映射的链 —— 必须与
  * services/payments.ts 的 `chains` 字段保持一致（订阅访问解析需读该链的
- * SubscriptionManager）。ethereum/base 未在此列：合约未部署，不能校验/结算。
+ * SubscriptionManager）。2026-10-02 开通 ethereum/base：生产市场改由用户钱包所在链
+ * （BSC/Ethereum/Base）发布与订阅，OxaChain 退为内部链。
  */
-export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain', 'bsc']
+export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain', 'bsc', 'ethereum', 'base']
 
 /** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 OxaChain）。 */
 export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']

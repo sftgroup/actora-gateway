@@ -32,6 +32,18 @@ export const paymentsService = new PaymentsService({
       chainId: config.chainIdBsc,
       subscriptionManager: config.subscriptionManagerBsc,
     },
+    // Ethereum / Base 主网（2026-10-02 开通）：用户发布与订阅改走自己钱包所在的链，
+    // 这两条作为对外市场链，需在此注册才能校验/结算其订阅。
+    ethereum: {
+      rpcUrl: config.rpcUrlEthereum,
+      chainId: config.chainIdEthereum,
+      subscriptionManager: config.subscriptionManagerEthereum,
+    },
+    base: {
+      rpcUrl: config.rpcUrlBase,
+      chainId: config.chainIdBase,
+      subscriptionManager: config.subscriptionManagerBase,
+    },
   },
   stripe: config.stripeSecretKey
     ? {

@@ -51,6 +51,9 @@ router.get('/', async (req: Request, res: Response) => {
     const source = typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : ''
     // chain 过滤（'' = 全部链）：oxachain / bsc / central（多链市场，BSC 开通后）
     const chain = resolveChainParam(req.query.chain, '')
+    // excludeChain：从列表中排除某条链。生产市场用它把 OxaChain（内部测试网，OXA 不对外）
+    // 的 Agent 挡在对外列表外，而索引器仍照常同步该链（内部工具/网关仍需读到）。
+    const excludeChain = resolveChainParam(req.query.excludeChain, '')
     const fromId = parseIntOptional(req.query.fromId)
     const toId = parseIntOptional(req.query.toId)
     const page = Math.max(1, parseIntOptional(req.query.page) ?? 1)
@@ -66,6 +69,10 @@ router.get('/', async (req: Request, res: Response) => {
     if (chain) {
       params.push(chain)
       where.push(`chain = $${params.length}`)
+    }
+    if (excludeChain) {
+      params.push(excludeChain)
+      where.push(`chain <> $${params.length}`)
     }
     if (category) {
       params.push(category)
