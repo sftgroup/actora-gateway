@@ -11,6 +11,8 @@
 // ---------------------------------------------------------------------------
 
 import type { ChainKey, PaymentPeriod } from '@0xinfrax/payments'
+import { config } from '../config'
+import { getPool } from '../lib/db'
 import { paymentsService } from './payments'
 import { paymentsBridge } from './payments-bridge'
 import { a2aPeriodService } from './payments-a2a-period'
@@ -23,6 +25,24 @@ export class PaymentIntentError extends Error {
     super(message)
     this.name = 'PaymentIntentError'
   }
+}
+
+/**
+ * 中心化 Agent（负 ID）的计划只存在于 `central_plans`（无链上 plan），通用引擎的
+ * fiat 自动定价（读链上 getPlan）必然失败 → 网关按 `price_wei × FIAT_TOKEN_USD_PRICE`
+ * 折算成美分后显式传给引擎（换算口径与引擎 `_fiatCheckout` 的自动定价一致）。
+ * @returns 美分；计划不存在 / 未启用 / 价格非正时返回 null。
+ */
+async function resolveCentralPlanAmountCents(agentId: number, planId: number): Promise<number | null> {
+  const { rows } = await getPool().query(
+    `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
+    [planId, agentId]
+  )
+  if (!rows.length) return null
+  const priceWei = BigInt(String(rows[0].price_wei))
+  if (priceWei <= BigInt(0)) return null
+  const nativeTokens = Number(priceWei) / 1e18
+  return Math.max(1, Math.round(nativeTokens * config.fiatTokenUsdPrice * 100))
 }
 
 export interface CreatePaymentIntentParams {
@@ -200,14 +220,22 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       if (!subscriber || !agentId || (!amountCents && planId === undefined)) {
         throw new PaymentIntentError(400, 'fiat: subscriber, agentId and amountCents (or planId for auto-pricing) are required')
       }
+      // 中心化 Agent（负 ID）无链上计划 → 引擎无法自动定价，网关按 central_plans 折算美分。
+      let resolvedAmountCents = amountCents !== undefined ? Number(amountCents) : undefined
+      if (resolvedAmountCents === undefined && planId !== undefined && agentId < 0) {
+        const cents = await resolveCentralPlanAmountCents(agentId, planId)
+        if (cents === null) throw new PaymentIntentError(404, `central plan #${planId} not found or inactive`)
+        resolvedAmountCents = cents
+      }
       const result = await paymentsService.createPayment({
         method: 'fiat',
         subscriber,
         period: period ?? 'month',
         currency: currency ?? 'usd',
         chain,
-        amountCents: amountCents !== undefined ? Number(amountCents) : undefined,
-        pricing: planId !== undefined ? { planId } : undefined,
+        amountCents: resolvedAmountCents,
+        // 已按 central_plans 折算时不再传 planId，避免引擎重复走链上自动定价。
+        pricing: planId !== undefined && resolvedAmountCents === undefined ? { planId } : undefined,
         metadata: { agentId, planId, resourceLabel: `agent #${agentId}` },
         clientReference: `${subscriber}|${agentId}|${planId ?? ''}`,
         successUrl,
