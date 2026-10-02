@@ -8,6 +8,8 @@
 // DELETE /api/v1/admin/channels/:id          — Delete channel
 // GET    /api/v1/admin/channels/:id/report   — Channel attribution detail + settlements
 // POST   /api/v1/admin/channels/:id/settle   — Record a settlement batch for a channel
+// GET    /api/v1/admin/payouts               — Fiat creator payouts (pending by chain + settlements)
+// POST   /api/v1/admin/payouts/settle        — Execute an on-chain native payout to a creator
 // ---------------------------------------------------------------------------
 // Mounted under /api/v1/admin (adminAuth applied by parent admin mod router).
 // ---------------------------------------------------------------------------
@@ -17,6 +19,15 @@ import { getPool } from '../lib/db'
 import { config } from '../config'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { x402Available, priceWei } from '../services/x402'
+import {
+  PAYOUT_CHAINS,
+  centsToWei,
+  isPayoutChain,
+  nativeUsdPrice,
+  payoutAvailable,
+  payoutChainReady,
+  settleCreator,
+} from '../services/payout'
 import { KNOWN_ERC20_SYMBOLS, ZERO_ADDRESS } from '../lib/constants'
 
 const router = Router()
@@ -387,6 +398,103 @@ router.post('/channels/:id/settle', async (req: Request, res: Response) => {
     }
   } catch (err: any) {
     res.status(500).json({ error: err.message })
+  }
+})
+
+// ── Fiat creator payouts (平台代收 → 链上代付) ────────────────────────────────
+
+// Pending creator payouts grouped by (creator, chain) + recent settlement batches,
+// with the payout config state (enabled / per-chain price / limits).
+router.get('/payouts', async (_req: Request, res: Response) => {
+  try {
+    const pool = getPool()
+    const [pending, settlements] = await Promise.all([
+      pool.query(
+        `SELECT p.creator, fs.chain AS chain,
+                COUNT(*)::int AS count,
+                COALESCE(SUM(p.amount_cents), 0)::bigint AS gross_cents,
+                COALESCE(SUM(p.platform_cut_cents), 0)::bigint AS cut_cents
+         FROM fiat_payouts p
+         JOIN fiat_subscriptions fs ON fs.id = p.subscription_id
+         WHERE p.status = 'pending'
+         GROUP BY p.creator, fs.chain
+         ORDER BY fs.chain, p.creator`
+      ),
+      pool.query(
+        `SELECT id, creator, chain, amount_wei, amount_cents, payout_count, tx_hash, note, created_at
+         FROM fiat_settlements
+         ORDER BY created_at DESC
+         LIMIT 100`
+      ),
+    ])
+
+    const groups = pending.rows.map((r: any) => {
+      const grossCents = Number(r.gross_cents)
+      const platformCutCents = Number(r.cut_cents)
+      const netCents = grossCents - platformCutCents
+      const chain = String(r.chain ?? '')
+      const ready = payoutChainReady(chain)
+      return {
+        creator: r.creator,
+        chain,
+        count: Number(r.count),
+        grossCents,
+        platformCutCents,
+        netCents,
+        netWei: ready && netCents > 0 ? centsToWei(netCents, chain).toString() : null,
+        payable: payoutAvailable() && ready,
+      }
+    })
+
+    res.json({
+      config: {
+        enabled: payoutAvailable(),
+        minCents: config.payoutMinCents,
+        maxCents: config.payoutMaxCents,
+        chains: PAYOUT_CHAINS.map((c) => ({ chain: c, priceUsd: nativeUsdPrice(c), ready: payoutChainReady(c) })),
+      },
+      pending: groups,
+      settlements: settlements.rows.map((r: any) => ({
+        id: r.id,
+        creator: r.creator,
+        chain: r.chain,
+        amountWei: r.amount_wei,
+        amountCents: Number(r.amount_cents),
+        payoutCount: Number(r.payout_count),
+        txHash: r.tx_hash,
+        note: r.note,
+        createdAt: r.created_at,
+      })),
+    })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// Execute the on-chain native payout for one (creator, chain): aggregates all
+// pending payouts into one transfer, records a settlement batch, marks them paid.
+router.post('/payouts/settle', async (req: Request, res: Response) => {
+  try {
+    const { creator, chain, note } = req.body || {}
+    if (!creator || !chain) {
+      res.status(400).json({ error: 'creator and chain are required' })
+      return
+    }
+    if (!isPayoutChain(chain)) {
+      res.status(400).json({ error: `chain must be one of ${PAYOUT_CHAINS.join(' | ')}` })
+      return
+    }
+    const result = await settleCreator(String(creator), chain, note ? String(note) : undefined)
+    res.json({ success: true, ...result })
+  } catch (err: any) {
+    const msg = String(err?.message ?? 'payout settlement failed')
+    const code = /payout is disabled/.test(msg)
+      ? 503
+      : /no pending|below the minimum|exceeds the maximum|not configured|invalid creator/.test(msg)
+        ? 400
+        : 500
+    log.error(`admin/payouts/settle failed: ${msg}`)
+    res.status(code).json({ error: msg })
   }
 })
 

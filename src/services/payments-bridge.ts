@@ -23,7 +23,7 @@ import { usdToWei } from '../lib/money'
 import { chainDataReader, log } from './chain-data-reader'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
-import type { ChainKey as LocalChainKey } from './chain-config'
+import { normalizeChain, type ChainKey as LocalChainKey } from './chain-config'
 
 // ── Platform fee (basis points) with a short TTL cache ─────────────────────
 let platformFeeBpsCache: { bps: number; at: number } | null = null
@@ -171,13 +171,20 @@ export class PaymentsBridge {
         const agentId = Number(ref[1] ?? 0)
         if (!subscriber || !agentId) break
         const amountCents = Number(obj.amount_total ?? 0)
+        // 下单链（引擎把 checkout metadata 回传到 session.metadata）：法币收益按
+        // agent 所在链付原生币，必须随订阅一起记下来（结算时按链出金）。
+        const chainMeta = String(obj.metadata?.chain ?? '').trim().toLowerCase()
+        const chain = chainMeta ? normalizeChain(chainMeta) : null
         await pool.query(
-          `INSERT INTO fiat_subscriptions (subscriber, agent_id, provider, provider_sub_id, status, currency, amount_cents, starts_at)
-           VALUES ($1, $2, 'stripe', $3, 'active', $4, $5, NOW())
-           ON CONFLICT (provider_sub_id) DO UPDATE SET status='active', updated_at=NOW()`,
-          [subscriber, agentId, String(obj.subscription ?? ''), String(obj.currency ?? 'usd'), amountCents]
+          `INSERT INTO fiat_subscriptions (subscriber, agent_id, provider, provider_sub_id, status, currency, amount_cents, chain, starts_at)
+           VALUES ($1, $2, 'stripe', $3, 'active', $4, $5, $6, NOW())
+           ON CONFLICT (provider_sub_id) DO UPDATE
+             SET status = 'active',
+                 chain = COALESCE(EXCLUDED.chain, fiat_subscriptions.chain),
+                 updated_at = NOW()`,
+          [subscriber, agentId, String(obj.subscription ?? ''), String(obj.currency ?? 'usd'), amountCents, chain]
         )
-        log.info(`webhook checkout.session.completed (subscriber=${subscriber}, agentId=${agentId}, amountCents=${amountCents})`)
+        log.info(`webhook checkout.session.completed (subscriber=${subscriber}, agentId=${agentId}, amountCents=${amountCents}, chain=${chain ?? '-'})`)
         break
       }
       case 'invoice.paid': {
@@ -188,7 +195,7 @@ export class PaymentsBridge {
         const amountCents = Number(obj.amount_paid ?? 0)
         // Prefer the real buyer row created by checkout.session.completed.
         const { rows: existing } = await pool.query(
-          'SELECT id, subscriber, agent_id FROM fiat_subscriptions WHERE provider_sub_id = $1',
+          'SELECT id, subscriber, agent_id, chain FROM fiat_subscriptions WHERE provider_sub_id = $1',
           [subId]
         )
         let sub = existing[0] ?? null
@@ -209,8 +216,15 @@ export class PaymentsBridge {
           sub = inserted[0] ?? null
         }
         // Per-period payout row for creator/platform reconciliation.
+        // creator 按 (agent_id, chain) 解析 —— plan_id/agent_id 只在链内唯一
+        // （migration 035），跨链同名 agent_id 不能串价/串人。
         if (sub && Number(sub.agent_id) > 0) {
-          const creator = await pool.query('SELECT creator FROM subscription_plans WHERE agent_id = $1 LIMIT 1', [sub.agent_id])
+          const creator = await pool.query(
+            `SELECT creator FROM subscription_plans
+             WHERE agent_id = $1 AND ($2::text IS NULL OR chain = $2)
+             LIMIT 1`,
+            [sub.agent_id, sub.chain ?? null]
+          )
           const platformCut = Math.floor((amountCents * await resolvePlatformFeeBps()) / 10000)
           await pool.query(
             `INSERT INTO fiat_payouts (subscription_id, creator, agent_id, amount_cents, currency, platform_cut_cents, invoice_id)

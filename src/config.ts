@@ -151,6 +151,20 @@ export const config = {
   // Default 1 (placeholder) — production MUST set the real token price.
   fiatTokenUsdPrice: parseFloat(process.env.FIAT_TOKEN_USD_PRICE || '1'),
 
+  // ── Fiat payout settlement（平台代收 → 链上代付）──────────────────────────
+  // 默认关闭：只有 PAYOUT_ENABLED=true 才会真正签名发交易（避免误触发资金转移）。
+  payoutEnabled: process.env.PAYOUT_ENABLED === 'true',
+  // 平台出金热钱包私钥（只用于向发布者转原生币；与 AA_DEPLOYER_PRIVATE_KEY 分离）。
+  payoutPrivateKey: process.env.PAYOUT_PRIVATE_KEY || '',
+  // 换算口径：美分 → 原生币 wei = (cents / 100) / usdPrice × 1e18。
+  // 必须逐链配置真实价格；未配置（0）的链**拒绝结算**（宁可不发，不可发错量）。
+  payoutNativeUsdPriceBsc: parseFloat(process.env.PAYOUT_USD_PRICE_BSC || '0'),
+  payoutNativeUsdPriceEthereum: parseFloat(process.env.PAYOUT_USD_PRICE_ETHEREUM || '0'),
+  payoutNativeUsdPriceBase: parseFloat(process.env.PAYOUT_USD_PRICE_BASE || '0'),
+  // 单次结算下限（美分，默认 $5，避免 dust 出金）与上限（美分，0 = 不限制）。
+  payoutMinCents: parseInt(process.env.PAYOUT_MIN_CENTS || '500', 10),
+  payoutMaxCents: parseInt(process.env.PAYOUT_MAX_CENTS || '0', 10),
+
   // ── x402 pay-per-request (A2) ────────────────────────────────────────────
   // Enabled when X402_ENABLED=true; pay-to wallet receives native-token
   // micropayments; verify endpoints credit x402_balances.

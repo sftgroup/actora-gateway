@@ -15,6 +15,7 @@ import { isEvmAddress } from '../lib/address'
 import { config } from '../config'
 import { log } from '../services/chain-data-reader'
 import { paymentsService } from '../services/payments'
+import { listCreatorEarnings } from '../services/payout'
 import { PAYMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
 import { isPaymentError } from '@0xinfrax/payments'
 
@@ -55,7 +56,9 @@ router.post('/checkout', async (req: Request, res: Response, next) => {
       amountCents: amountCents ? Number(amountCents) : undefined,
       pricing: planId ? { planId: Number(planId) } : undefined,
       // Business encoding lives here (Actora side); the module only echoes it.
-      metadata: { agentId: Number(agentId), planId: planId ? Number(planId) : undefined, resourceLabel: `agent #${agentId}` },
+      // chain 一并写入 metadata —— 回传到 checkout.session.completed 后落
+      // fiat_subscriptions.chain，供后续「按链出金」的收益结算使用。
+      metadata: { agentId: Number(agentId), planId: planId ? Number(planId) : undefined, resourceLabel: `agent #${agentId}`, chain: chainSlot },
       clientReference: `${subscriber}|${Number(agentId)}|${planId ? Number(planId) : ''}`,
       successUrl,
       cancelUrl,
@@ -160,6 +163,25 @@ router.get('/status', async (req: Request, res: Response, next) => {
     res.json({ subscriber, agentId, active, subscription: active ? rows[0] : null })
   } catch (err) {
     log.error(`fiat/status failed: ${(err as Error).message}`)
+    next(err)
+  }
+})
+
+// GET /api/v1/fiat/earnings?creator= — 发布者法币收益（未结按链聚合 + 已结批次）
+// 法币订阅的收益由平台代收、网关热钱包按 agent 所在链代付；此接口供发布者查看
+// 自己的待结/已结明细（creator = 链上创作者地址）。
+router.get('/earnings', async (req: Request, res: Response, next) => {
+  try {
+    const creator = String(req.query.creator ?? '')
+    if (!isEvmAddress(creator)) {
+      res.status(400).json({ error: 'creator (0x wallet address) is required' })
+      return
+    }
+    const earnings = await listCreatorEarnings(creator)
+    log.info(`fiat/earnings(creator=${creator}) → pending=${earnings.totals.pendingCount}, settled=${earnings.totals.settledCount}`)
+    res.json(earnings)
+  } catch (err) {
+    log.error(`fiat/earnings failed: ${(err as Error).message}`)
     next(err)
   }
 })
