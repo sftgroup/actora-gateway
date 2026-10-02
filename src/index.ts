@@ -260,6 +260,15 @@ app.listen(config.port, () => {
   console.log(`[Actora Gateway] Running on port ${config.port}`)
   console.log(`[Actora Gateway] Mode: ${config.nodeEnv}`)
 
+  // 托管 payload 密钥：未配置主密钥时能力整体禁用（申领/导出返回 503）。
+  // 在启动即告警，避免到第一个请求才发现（旧密文仍可解封，前提是 KEK 在册）。
+  if (!config.payloadKeyKek) {
+    console.warn(
+      '[Actora Gateway] PAYLOAD_KEY_KEK is not set — hosted payload keys are disabled ' +
+        '(POST /api/v1/agents/payload-keys will return 503).'
+    )
+  }
+
   // Start all process-lifetime background workers/timers (see services/background-jobs.ts)
   startBackgroundJobs()
 })

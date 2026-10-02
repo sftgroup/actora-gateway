@@ -36,6 +36,11 @@ export const config = {
   // AES-256-GCM 封装后落库（见 db/migrations/039_agent_payload_keys.sql）。
   // 留空 → 托管密钥能力禁用（发放/导出端点返回 503），已有密文仍可解封。
   payloadKeyKek: process.env.PAYLOAD_KEY_KEK || '',
+  // 当前 KEK 版本号（写进新密文的 kekId）。轮换流程：把现用密钥挪到
+  // PAYLOAD_KEY_KEK_PREVIOUS，PAYLOAD_KEY_KEK 换新值，并把此版本号递增。
+  payloadKeyKekId: process.env.PAYLOAD_KEY_KEK_ID || 'v1',
+  // 已退役主密钥（JSON：{"v1":"旧密钥"}），仅用于解封历史密文，绝不用于新加密。
+  payloadKeyKekPrevious: process.env.PAYLOAD_KEY_KEK_PREVIOUS || '',
 
   sessionTtlSec: parseInt(process.env.SESSION_TTL_SEC || '86400', 10),
 
