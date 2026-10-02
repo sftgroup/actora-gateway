@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — Chain Registry (single source of truth)
 // ---------------------------------------------------------------------------
-// Dual-chain (Sepolia + OxaChain L1) RPC/chainId/contract-address map, sourced
+// Multi-chain (Sepolia + OxaChain + BSC/Ethereum/Base) RPC/chainId/contract-address map, sourced
 // from config.ts. Consumed by the SDK-backed ChainDataReader and the MCP
 // executor so the two stacks never drift on addresses.
 // ---------------------------------------------------------------------------
@@ -10,7 +10,7 @@ import { config } from '../config'
 
 export type ChainKey = 'sepolia' | 'oxachain' | 'bsc' | 'ethereum' | 'base'
 
-/** 市场索引链（sepolia 测试网不进市场索引；ethereum/base 为预留，合约未部署时自动跳过）。 */
+/** 市场索引链（sepolia 测试网不进市场索引；ethereum/base 合约已开通，未配置地址时自动跳过）。 */
 export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc', 'ethereum', 'base']
 
 /**

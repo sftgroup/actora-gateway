@@ -115,9 +115,9 @@ export const config = {
   configurationRegistryBsc: process.env.CONFIGURATION_REGISTRY_BSC || '0xd9B984cF591dc1C3663991e7D75c44C2bDE1a9BB',
   multiEndpointBsc: process.env.MULTI_ENDPOINT_BSC || '0x80Bc36634693d7935109f5cdbc95E64a9c1bdA6a',
 
-  // ── Ethereum Mainnet / Base — 预留（合约未部署，地址默认 ZERO_ADDRESS）──
-  // chainConfigured() 会跳过未配置链（地址为 ZERO_ADDRESS 时不启动 watcher）。
-  // 部署合约后填入真实地址 + 同步起始块，重启网关即开通。
+  // ── Ethereum Mainnet / Base — 合约已部署（真实地址由 env 注入）──
+  // chainConfigured() 会跳过未配置链（地址缺省为 ZERO_ADDRESS 时不启动 watcher）。
+  // 未注入地址时该链不启用；填入真实地址 + 同步起始块，重启网关即开通。
   rpcUrlEthereum: process.env.RPC_URL_ETHEREUM || 'https://ethereum-rpc.publicnode.com',
   chainIdEthereum: parseInt(process.env.CHAIN_ID_ETHEREUM || '1', 10),
   plansSyncFromBlockEthereum: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
@@ -230,7 +230,8 @@ export const config = {
   aaRelayChain: process.env.AA_RELAY_CHAIN || 'oxachain',
   // 多链 AA 栈（EntryPoint v0.7 + Kernel v3 三件套）。只有**配齐**的链才允许
   // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到 OxaChain，否则会在
-  // 错误的链上发 UserOp）。当前仅 OxaChain 部署。
+  // 错误的链上发 UserOp）。OxaChain / BSC / Ethereum / Base 均已配置
+  // （OxaChain 走 0.3.0-beta，其余三链走缺省 0.3.1）。
   aaStackBsc: aaStackFromEnv('BSC'),
   aaStackEthereum: aaStackFromEnv('ETHEREUM'),
   aaStackBase: aaStackFromEnv('BASE'),

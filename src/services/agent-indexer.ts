@@ -13,8 +13,8 @@ import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { CHAINS, MARKET_CHAINS, type ChainKey } from './chain-config'
 
-/** 默认链（向后兼容：未显式指定时同步 oxachain）。 */
-const DEFAULT_CHAIN: ChainKey = 'oxachain'
+/** 默认链（未显式指定时同步的对外市场默认链）。 */
+const DEFAULT_CHAIN: ChainKey = 'bsc'
 
 /** 链是否已开通（IdentityRegistry + SubscriptionManager 均已配置真实地址）。 */
 function chainConfigured(chain: ChainKey): boolean {
