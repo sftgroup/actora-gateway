@@ -73,7 +73,7 @@ describe('buyTokenPack', () => {
       subscriber: SUB,
       packId: '5m',
       txHash: '0xabc',
-      chain: 'oxachain' as never,
+      chain: 'bsc' as never,
       verify: async () => 9_900_000_000_000_000_000n,
     })
     expect(pack).toEqual({ packId: '5m', tokens: 5_000_000, expiresAt: '2026-09-28T00:00:00.000Z' })
@@ -88,7 +88,7 @@ describe('buyTokenPack', () => {
       subscriber: SUB,
       packId: '5m',
       txHash: '0xabc',
-      chain: 'oxachain' as never,
+      chain: 'bsc' as never,
       verify: async () => 1n,
     })
     expect(pack).toBeNull()
@@ -102,7 +102,7 @@ describe('buyTokenPack', () => {
       subscriber: SUB,
       packId: '5m',
       txHash: '0xabc',
-      chain: 'oxachain' as never,
+      chain: 'bsc' as never,
       verify: async () => 9_900_000_000_000_000_000n,
     })
     expect(pack).toBeNull()
@@ -117,7 +117,7 @@ describe('buyTokenPack', () => {
       subscriber: SUB,
       packId: '5m',
       txHash: '0xabc',
-      chain: 'oxachain' as never,
+      chain: 'bsc' as never,
       verify: async () => 9_900_000_000_000_000_000n,
     })
     expect(pack).toBeNull()

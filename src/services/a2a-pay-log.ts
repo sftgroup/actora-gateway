@@ -12,7 +12,14 @@ import { getPool } from '../lib/db'
 import type { A2APaymentLogInfo } from './a2a-events'
 
 /** A2A 按次付费的实际支付方式（a2a_pay_log.rail）。历史记录为 null。 */
-export type PaymentRail = 'x402' | 'mpc' | 'sessionKey'
+export type PaymentRail = 'x402' | 'sessionKey'
+
+/**
+ * PC-2 审计占位标记：`ActoraPaymentStore.recordAccessDeduction` 先写入该值占位
+ * （ref_id 幂等短路），扣费成功后由调用方回填真实 rail，扣费失败由
+ * `deleteAccessDeduction` 据此回滚。绝不会与真实 rail / 历史 null 混淆。
+ */
+export const PENDING_RAIL = '__pending__'
 
 /** 任务 ref 前缀约定（见文件头说明）。 */
 export const TASK_REF_PREFIX = 'task:'
@@ -36,7 +43,7 @@ export async function loadTaskPayments(taskId: number): Promise<A2APaymentLogInf
     agentId: r.agent_id,
     amountWei: r.amount_wei,
     refId: r.ref_id,
-    rail: r.rail as PaymentRail | null,
+    rail: r.rail === PENDING_RAIL ? null : (r.rail as PaymentRail | null),
     createdAt: r.created_at.toISOString(),
   }))
 }

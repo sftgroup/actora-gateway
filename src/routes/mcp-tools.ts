@@ -13,7 +13,7 @@ interface MCPTool {
 
 function commonArgs(): Record<string, unknown> {
   return {
-    chain: { type: 'string', description: 'Chain: "sepolia" (default) or "oxachain" for OxaChain L1 mainnet', enum: ['sepolia', 'oxachain'] },
+    chain: { type: 'string', description: 'Chain: "sepolia" (default, testnet) or "bsc" for BSC mainnet', enum: ['sepolia', 'bsc'] },
   }
 }
 
@@ -21,7 +21,7 @@ const MCP_TOOLS: MCPTool[] = [
   // ── IdentityRegistry ────────────────────────────────────────────────────
   {
     name: 'actora_identity_list',
-    description: 'List all Agent IDs owned by a wallet address on Sepolia or OxaChain L1.',
+    description: 'List all Agent IDs owned by a wallet address on Sepolia or BSC.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), ownerAddress: { type: 'string', description: 'Ethereum wallet address (0x...)' } }, required: ['ownerAddress'] },
   },
   {

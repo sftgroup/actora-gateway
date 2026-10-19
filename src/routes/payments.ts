@@ -30,6 +30,7 @@ import { createPaymentIntent, PaymentIntentError } from '../services/payment-int
 import { getPool } from '../lib/db'
 import { log } from '../services/chain-data-reader'
 import { CHAINS, PAYMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
+import { accessComposer } from '../services/payments-bridge'
 import type { ChainKey } from '@0xinfrax/payments'
 
 const router = Router()
@@ -217,7 +218,7 @@ router.get('/access', async (req: Request, res: Response, next) => {
       return
     }
     const chain = resolveChain(String(req.query.chain ?? ''))
-    const active = await paymentsService.resolveAccess(subscriber, { agentId }, { chain })
+    const active = await paymentsService.resolveAccess(subscriber, { agentId }, { chain, composer: accessComposer(chain) })
     res.json({ subscriber, agentId, chain, active })
   } catch (err) {
     if (sendPaymentError(res, err)) return

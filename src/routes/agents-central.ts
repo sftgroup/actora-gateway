@@ -155,7 +155,7 @@ router.post('/', async (req: Request, res: Response) => {
     }
 
     // chain 必须显式写 'central'：035 起 central_plans 外键为 (chain, agent_id)
-    // 且其 chain 默认 'central'；若此处落库成 agents.chain 的默认值 'oxachain'，
+    // 且其 chain 默认 'central'；若此处落库成 agents.chain 的默认值（'bsc'），
     // 紧随其后的 central_plans INSERT 必因复合外键指向不存在的行而失败。
     const { rows } = await getPool().query(
       `INSERT INTO agents (chain, id, owner, name, description, tags, capabilities, skills, category, is_active, source, agent_created_at, created_at, updated_at)

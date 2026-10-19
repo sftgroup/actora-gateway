@@ -1,38 +1,37 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — Chain Registry (single source of truth)
 // ---------------------------------------------------------------------------
-// Multi-chain (Sepolia + 内部测试链 + BSC/Ethereum/Base) RPC/chainId/contract-address map, sourced
+// Multi-chain (Sepolia + BSC/Ethereum/Base) RPC/chainId/contract-address map, sourced
 // from config.ts. Consumed by the SDK-backed ChainDataReader and the MCP
 // executor so the two stacks never drift on addresses.
 // ---------------------------------------------------------------------------
 
 import { config } from '../config'
 
-export type ChainKey = 'sepolia' | 'oxachain' | 'bsc' | 'ethereum' | 'base'
+export type ChainKey = 'sepolia' | 'bsc' | 'ethereum' | 'base'
 
 /** 市场索引链（sepolia 测试网不进市场索引；ethereum/base 合约已开通，未配置地址时自动跳过）。 */
-export const MARKET_CHAINS: ChainKey[] = ['oxachain', 'bsc', 'ethereum', 'base']
+export const MARKET_CHAINS: ChainKey[] = ['bsc', 'ethereum', 'base']
 
 /**
  * 通用支付引擎（@0xinfrax/payments）已注册 chains 映射的链 —— 必须与
  * services/payments.ts 的 `chains` 字段保持一致（订阅访问解析需读该链的
- * SubscriptionManager）。2026-10-02 开通 ethereum/base：生产市场改由用户钱包所在链
- * （BSC/Ethereum/Base）发布与订阅，内部测试链 退为内部链。
+ * SubscriptionManager）。生产市场由用户钱包所在链（BSC/Ethereum/Base）发布与订阅。
  */
-export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain', 'bsc', 'ethereum', 'base']
+export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc', 'ethereum', 'base']
 
-/** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 内部测试链）。 */
-export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
+/** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 BSC）。 */
+export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc']
 
 /**
  * 链名归一化 —— 全网关唯一入口（审查 #12）。
  *
  * 语义：空输入（undefined / null / ''）→ fallback；非空但未注册 → **null**。
  * 返回 null 表示「无法识别的链」，调用方必须显式拒绝（400/503）——禁止再出现
- * 「非 sepolia 即 内部测试链」的三元表达式：那会让 `?chain=bsc` 被静默当成
- * 内部测试链 去校验与结算（资金路径错链）。
+ * 「非 sepolia 即默认链」的三元表达式：那会让 `?chain=xxx` 被静默当成
+ * 默认链 去校验与结算（资金路径错链）。
  */
-export function normalizeChain(input: unknown, fallback: ChainKey = 'oxachain'): ChainKey | null {
+export function normalizeChain(input: unknown, fallback: ChainKey = 'bsc'): ChainKey | null {
   const raw = String(input ?? '').trim().toLowerCase()
   if (!raw) return fallback
   return CHAIN_KEYS.includes(raw as ChainKey) ? (raw as ChainKey) : null
@@ -48,22 +47,38 @@ export function normalizeChainIn(input: unknown, allowed: readonly ChainKey[], f
 }
 
 /**
- * x402 收款链（配置值 X402_CHAIN，非用户输入）。非法配置 → 回退 内部测试链 生产链
+ * x402 收款链（配置值 X402_CHAIN，非用户输入）。非法配置 → 回退生产链
  * 并留下告警日志（配置信任边界，不因单个配置项写错而拒绝全部请求）。
  */
 export function x402ChainKey(): ChainKey {
   const chain = normalizeChainIn(config.x402Chain, SETTLEMENT_CHAINS)
   if (chain) return chain
-  console.warn(`[chain-config] X402_CHAIN="${config.x402Chain}" 不是已开通的 x402 链，回退 "oxachain"`)
-  return 'oxachain'
+  console.warn(`[chain-config] X402_CHAIN="${config.x402Chain}" 不是已开通的 x402 链，回退 "bsc"`)
+  return 'bsc'
 }
 
-/** MPP 渠道结算链（配置值 MPP_CHAIN，同上：非法配置回退 内部测试链 并告警）。 */
+/** MPP 渠道结算链（配置值 MPP_CHAIN，同上：非法配置回退生产链 并告警）。 */
 export function mppChainKey(): ChainKey {
   const chain = normalizeChainIn(config.mppChain, SETTLEMENT_CHAINS)
   if (chain) return chain
-  console.warn(`[chain-config] MPP_CHAIN="${config.mppChain}" 不是已开通的 mpp 链，回退 "oxachain"`)
-  return 'oxachain'
+  console.warn(`[chain-config] MPP_CHAIN="${config.mppChain}" 不是已开通的 mpp 链，回退 "bsc"`)
+  return 'bsc'
+}
+
+/** x402 escrow 金库地址（按链；未配置返回空串，表示该链只走 EOA 直转）。 */
+export function x402EscrowFor(chain: ChainKey): string {
+  switch (chain) {
+    case 'sepolia':
+      return config.x402EscrowAddressSepolia
+    case 'bsc':
+      return config.x402EscrowAddressBsc
+    case 'ethereum':
+      return config.x402EscrowAddressEthereum
+    case 'base':
+      return config.x402EscrowAddressBase
+    default:
+      return ''
+  }
 }
 
 export interface ChainInfo {
@@ -79,11 +94,40 @@ export interface ChainInfo {
   plansSyncFromBlock: number
   /** Subscribed 历史扫描起始块（0 = genesis；部署后建议设为 SubscriptionManager 部署块）。 */
   subscriptionsSyncFromBlock: number
+  /** IdentityRegistry 日志（Registered/Transfer）扫描起始块（0 = genesis；canonical 注册表建议设为部署块）。 */
+  identitySyncFromBlock: number
+}
+
+/** 各链的默认（公共节点）RPC —— WS3 前的直连口径，留作回滚兜底。 */
+const DEFAULT_RPC_URL: Record<ChainKey, string> = {
+  sepolia: config.rpcUrl,
+  bsc: config.rpcUrlBsc,
+  ethereum: config.rpcUrlEthereum,
+  base: config.rpcUrlBase,
+}
+
+/**
+ * WS3: 该链实际使用的 RPC。Chain RPC（:9130）下沉入口优先，否则回退默认公共节点。
+ *   优先级：CHAIN_RPC_URL_<CHAIN>（按链）> CHAIN_RPC_URL（统一，支持 `{chain}` 占位）> 默认。
+ * 全部留空 = 现状（公共节点）——改 env 重启即完成「切回」回滚。
+ * 单一解析入口：所有 RPC 客户端（chain-data-reader / payments 引擎 / aa-relay）都经
+ * `CHAINS[chain].rpcUrl` 取值，避免各自直读 config 造成下沉不彻底。
+ */
+export function rpcUrlFor(chain: ChainKey): string {
+  const perChain: Record<ChainKey, string> = {
+    sepolia: config.chainRpcUrlSepolia,
+    bsc: config.chainRpcUrlBsc,
+    ethereum: config.chainRpcUrlEthereum,
+    base: config.chainRpcUrlBase,
+  }
+  if (perChain[chain]) return perChain[chain]
+  if (config.chainRpcUrl) return config.chainRpcUrl.replace('{chain}', chain)
+  return DEFAULT_RPC_URL[chain]
 }
 
 export const CHAINS: Record<ChainKey, ChainInfo> = {
   sepolia: {
-    rpcUrl: config.rpcUrl,
+    rpcUrl: rpcUrlFor('sepolia'),
     chainId: config.chainId,
     identityRegistry: config.identityRegistry,
     subscriptionManager: config.subscriptionManager,
@@ -93,21 +137,10 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     multiEndpoint: config.multiEndpoint,
     plansSyncFromBlock: config.plansSyncFromBlock,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlock,
-  },
-  oxachain: {
-    rpcUrl: config.rpcUrlOxaChain,
-    chainId: config.chainIdOxaChain,
-    identityRegistry: config.identityRegistryOxaChain,
-    subscriptionManager: config.subscriptionManagerOxaChain,
-    a2aProtocol: config.a2aProtocolOxaChain,
-    reputationRegistry: config.reputationRegistryOxaChain,
-    configurationRegistry: config.configurationRegistryOxaChain,
-    multiEndpoint: config.multiEndpointOxaChain,
-    plansSyncFromBlock: config.plansSyncFromBlock,
-    subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlock,
+    identitySyncFromBlock: config.identitySyncFromBlock,
   },
   bsc: {
-    rpcUrl: config.rpcUrlBsc,
+    rpcUrl: rpcUrlFor('bsc'),
     chainId: config.chainIdBsc,
     identityRegistry: config.identityRegistryBsc,
     subscriptionManager: config.subscriptionManagerBsc,
@@ -117,10 +150,11 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     multiEndpoint: config.multiEndpointBsc,
     plansSyncFromBlock: config.plansSyncFromBlockBsc,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBsc,
+    identitySyncFromBlock: config.identitySyncFromBlockBsc,
   },
   // ── 预留：Ethereum / Base（合约未部署，地址为 ZERO_ADDRESS → watcher 自动跳过）──
   ethereum: {
-    rpcUrl: config.rpcUrlEthereum,
+    rpcUrl: rpcUrlFor('ethereum'),
     chainId: config.chainIdEthereum,
     identityRegistry: config.identityRegistryEthereum,
     subscriptionManager: config.subscriptionManagerEthereum,
@@ -130,9 +164,10 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     multiEndpoint: config.multiEndpointEthereum,
     plansSyncFromBlock: config.plansSyncFromBlockEthereum,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockEthereum,
+    identitySyncFromBlock: config.identitySyncFromBlockEthereum,
   },
   base: {
-    rpcUrl: config.rpcUrlBase,
+    rpcUrl: rpcUrlFor('base'),
     chainId: config.chainIdBase,
     identityRegistry: config.identityRegistryBase,
     subscriptionManager: config.subscriptionManagerBase,
@@ -142,6 +177,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     multiEndpoint: config.multiEndpointBase,
     plansSyncFromBlock: config.plansSyncFromBlockBase,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBase,
+    identitySyncFromBlock: config.identitySyncFromBlockBase,
   },
 }
 

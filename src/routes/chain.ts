@@ -16,13 +16,13 @@ import { BadRequestError } from '../middleware/error-handler'
 const router = Router()
 
 /**
- * 链归一化（#12）：省略 → 内部测试链（历史默认）；非空但未注册 → 400。
- * 此前未识别的链会被静默当成 内部测试链 查询，调用方拿到错链数据而不自知。
+ * 链归一化（#12）：省略 → BSC（生产默认）；非空但未注册 → 400。
+ * 此前未识别的链会被静默当成默认链查询，调用方拿到错链数据而不自知。
  */
 function resolveChain(req: Request): ChainKey {
-  const chain = normalizeChain(req.query.chain, 'oxachain')
+  const chain = normalizeChain(req.query.chain, 'bsc')
   if (!chain) {
-    throw new BadRequestError(`Unsupported chain "${String(req.query.chain)}" (use sepolia | oxachain | bsc | ethereum | base)`)
+    throw new BadRequestError(`Unsupported chain "${String(req.query.chain)}" (use sepolia | bsc | ethereum | base)`)
   }
   return chain
 }

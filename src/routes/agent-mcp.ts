@@ -9,6 +9,7 @@
 
 import { Router, Request, Response } from 'express'
 import { config } from '../config'
+import { CHAINS } from '../services/chain-config'
 import { ethers } from 'ethers'
 
 const router = Router()
@@ -64,7 +65,7 @@ let cachedProvider: ethers.JsonRpcProvider | null = null
 let cachedContract: ethers.Contract | null = null
 
 function getProvider(): ethers.JsonRpcProvider {
-  if (!cachedProvider) cachedProvider = new ethers.JsonRpcProvider(config.rpcUrl)
+  if (!cachedProvider) cachedProvider = new ethers.JsonRpcProvider(CHAINS.sepolia.rpcUrl)
   return cachedProvider
 }
 

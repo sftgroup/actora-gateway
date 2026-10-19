@@ -31,7 +31,7 @@ const state = vi.hoisted(() => ({
   disableError: null as (Error & { status?: number }) | null,
   disableArgs: null as any,
   /** 已部署 AA 栈的链（路由的资金视图只对这些链读取） */
-  supportedChains: ['oxachain'] as string[],
+  supportedChains: ['bsc'] as string[],
 }))
 
 vi.mock('../src/config', () => ({ config: { aaAutoRenewEnabled: true } }))
@@ -40,7 +40,7 @@ vi.mock('../src/services/aa-autorenew', () => ({
   isAutoRenewEnabled: () => state.enabled,
   // 链能力判定（真实实现在 lib/aa-relay）：路由用它决定是否读该行资金视图
   isAaChain: (v: unknown) =>
-    v === 'oxachain' || v === 'bsc' || v === 'ethereum' || v === 'base',
+    v === 'bsc' || v === 'ethereum' || v === 'base',
   aaChainSupported: (v: unknown) => state.supportedChains.includes(String(v)),
   listAutoRenew: async () => {
     if (state.listError) throw state.listError
@@ -108,7 +108,7 @@ beforeEach(() => {
   state.resumeError = null
   state.revokeError = null
   state.disableError = null
-  state.supportedChains = ['oxachain']
+  state.supportedChains = ['bsc']
   revokeAutoRenew.mockClear()
 })
 
@@ -187,22 +187,22 @@ describe('GET /billing/auto-renew — 列表 + 资金视图', () => {
   })
 
   it('有 account_address 的行 → funding BigInt 转为字符串', async () => {
-    state.listRows = [{ subscription_id: 10, chain: 'oxachain', account_address: ACCOUNT, renew_status: 'enabled' }]
+    state.listRows = [{ subscription_id: 10, chain: 'bsc', account_address: ACCOUNT, renew_status: 'enabled' }]
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.rows[0].funding).toEqual({ nativeWei: '1', epDepositWei: '2', escrowWei: '3' })
-    expect(res.body.rows[0].chain).toBe('oxachain')
+    expect(res.body.rows[0].chain).toBe('bsc')
   })
 
   it('无 account_address 的行 → funding null（不调 getAccountFunding）', async () => {
-    state.listRows = [{ subscription_id: 10, chain: 'oxachain', account_address: null, renew_status: 'paused' }]
+    state.listRows = [{ subscription_id: 10, chain: 'bsc', account_address: null, renew_status: 'paused' }]
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
     expect(res.body.rows[0].funding).toBeNull()
   })
 
   it('未部署 AA 栈的链（base）→ 跳过资金读取，funding null，列表仍 200', async () => {
-    state.supportedChains = ['oxachain']
+    state.supportedChains = ['bsc']
     state.listRows = [{ subscription_id: 10, chain: 'base', account_address: ACCOUNT, renew_status: 'enabled' }]
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
@@ -210,7 +210,7 @@ describe('GET /billing/auto-renew — 列表 + 资金视图', () => {
   })
 
   it('getAccountFunding 抛错（链 RPC 故障）→ 该行 funding null，列表仍 200', async () => {
-    state.listRows = [{ subscription_id: 10, chain: 'oxachain', account_address: ACCOUNT }]
+    state.listRows = [{ subscription_id: 10, chain: 'bsc', account_address: ACCOUNT }]
     state.fundingFail = true
     const res = await request(app).get('/api/v1/billing/auto-renew').set('X-Api-Key', 'actora_test')
     expect(res.status).toBe(200)
@@ -311,7 +311,7 @@ describe('POST /billing/auto-renew/enable — 参数校验与成功', () => {
     expect(state.createArgs).toMatchObject({ chain: 'bsc' })
   })
 
-  it('未传 chain → createAutoRenew 收到 chain undefined（由服务层按 OxaChain 兜底）', async () => {
+  it('未传 chain → createAutoRenew 收到 chain undefined（由服务层按 BSC 兜底）', async () => {
     const res = await request(app).post('/api/v1/billing/auto-renew/enable').set('X-Api-Key', 'actora_test').send(valid)
     expect(res.status).toBe(200)
     expect(state.createArgs.chain).toBeUndefined()

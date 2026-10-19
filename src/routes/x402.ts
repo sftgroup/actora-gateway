@@ -5,12 +5,12 @@
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { config } from '../config'
-import { balanceOf, verifyAndCredit, priceWei, x402Available, paymentRequired, x402Guard } from '../services/x402'
+import { balanceOf, verifyAndCredit, priceWei, x402Available, paymentRequired, paymentRequiredBody, x402Guard } from '../services/x402'
 import { decodeHeader } from '@0xinfrax/payments'
 import type { X402PaymentRequired } from '@0xinfrax/payments'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
-import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
+import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey, x402EscrowFor } from '../services/chain-config'
 import { PERIOD_SECONDS } from '../lib/constants'
 
 const router = Router()
@@ -24,7 +24,7 @@ router.get('/info', (_req: Request, res: Response) => {
     payTo: config.x402PayTo,
     // OE-5: escrow 金库地址（配置时存在）。前端充值应调 escrow.deposit()（emit
     // Deposited 事件，verify 走金库判定入账）；未配置时直转 payTo（EOA）。
-    escrowAddress: config.x402EscrowAddress || undefined,
+    escrowAddress: x402EscrowFor(chain) || undefined,
     network: `eip155:${CHAINS[chain].chainId}`,
     chain,
   })
@@ -41,7 +41,7 @@ router.post('/verify', async (req: Request, res: Response, next) => {
     }
     const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
     if (!chain) {
-      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use sepolia | oxachain)` })
+      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
       return
     }
     const credited = await verifyAndCredit(String(txHash), chain)
@@ -77,8 +77,12 @@ router.get('/balance', async (req: Request, res: Response, next) => {
 // Standalone helper: respond with HTTP 402 payment-required headers.
 router.get('/paywall', (_req: Request, res: Response) => {
   const chain = x402ChainKey()
-  paymentRequired(res, chain)
-  res.json({ error: 'Payment required', payWith: `Send ${priceWei().toString()} wei to ${config.x402PayTo}, then retry with X-PAYMENT header or top up via /api/v1/x402/verify` })
+  const resource = '/api/v1/x402/paywall'
+  paymentRequired(res, chain, resource)
+  res.json({
+    ...paymentRequiredBody(chain, resource),
+    payWith: `Send ${priceWei().toString()} wei to ${config.x402PayTo}, then retry with X-PAYMENT header or top up via /api/v1/x402/verify`,
+  })
 })
 
 // GET /api/v1/x402/echo — pay-per-request demo/protected endpoint.
@@ -150,7 +154,7 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
     }
     const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
     if (!chain) {
-      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use sepolia | oxachain)` })
+      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
       return
     }
 

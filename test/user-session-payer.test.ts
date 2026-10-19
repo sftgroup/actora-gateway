@@ -10,9 +10,8 @@ vi.mock('../src/config', () => ({
   config: {
     sessionKeyServerUrl: 'http://sk-engine:3500',
     sessionKeyApiToken: 'token',
-    sessionKeyChain: 'oxachain',
+    sessionKeyChain: 'bsc',
     x402PayTo: '0xPayTo00000000000000000000000000000000',
-    x402EscrowAddress: '',
   },
 }))
 
@@ -51,7 +50,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   config.sessionKeyServerUrl = 'http://sk-engine:3500'
   config.sessionKeyApiToken = 'token'
-  config.sessionKeyChain = 'oxachain'
+  config.sessionKeyChain = 'bsc'
   config.x402PayTo = '0xPayTo00000000000000000000000000000000'
   config.x402EscrowAddress = ''
 })
@@ -64,7 +63,7 @@ function activeSession(overrides: Record<string, unknown> = {}) {
   return {
     id: 'sess-1',
     userId: USER,
-    chain: 'oxachain',
+    chain: 'bsc',
     sessionAddress: SESSION_ADDRESS,
     validUntil: new Date(Date.now() + 86400_000).toISOString(),
     permissions: { contracts: [PAY_TO], functions: [] },
@@ -104,7 +103,7 @@ describe('resolveUserX402PaySession', () => {
     expect(s).not.toBeNull()
     expect(s!.sessionAddress).toBe(SESSION_ADDRESS)
     expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringContaining(`/api/v1/sessions?user=${encodeURIComponent(USER)}&chain=oxachain&status=active`),
+      expect.stringContaining(`/api/v1/sessions?user=${encodeURIComponent(USER)}&chain=bsc&status=active`),
       expect.anything(),
     )
   })
@@ -156,10 +155,10 @@ describe('trySessionKeyPayForDelegation', () => {
 
     const payer = await trySessionKeyPayForDelegation({ userAddress: USER, payTo: PAY_TO, priceWei: PRICE })
     expect(payer).toBe(SESSION_ADDRESS)
-    expect(verifyAndCreditMock).toHaveBeenCalledWith('0xabc', 'oxachain')
+    expect(verifyAndCreditMock).toHaveBeenCalledWith('0xabc', 'bsc')
     const executeBody = JSON.parse(fetchMock.mock.calls[1][1].body)
     expect(executeBody).toMatchObject({
-      sessionId: 'sess-1', chain: 'oxachain', to: PAY_TO, data: '0x', value: PRICE,
+      sessionId: 'sess-1', chain: 'bsc', to: PAY_TO, data: '0x', value: PRICE,
     })
   })
 

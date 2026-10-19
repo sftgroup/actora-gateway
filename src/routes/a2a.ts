@@ -16,14 +16,14 @@ import { paymentsService } from '../services/payments'
 import { getWorkerStatus } from '../services/a2a-worker'
 import { emitA2ATaskEvent, subscribeA2ATaskEvents, getA2ATaskEvent } from '../services/a2a-events'
 import { isUserSessionPayerEnabled, revokeUserX402PaySession } from '../services/user-session-payer'
-import { loadTaskPayments } from '../services/a2a-pay-log'
+import { loadTaskPayments, PENDING_RAIL } from '../services/a2a-pay-log'
 
 const router = Router()
 
 // ── Resume an awaiting_payment task after top-up ───────────────────────────
 // 调用者：payment_payer（X-End-User-Id: 0x…）本人 或 Admin（X-Admin-Key）。
-// 流程：校验任务挂起 → 余额足够则 deduct 并写 a2a_pay_log（幂等 ref）→ 状态回
-// processing → a2a-worker 下一轮重放任务（canAccessAgentOrPay 命中已付记录放行）。
+// 流程：校验任务挂起 → 余额足够则经引擎 deductForAccess 扣费（审计+幂等 ref）→
+// 状态回 processing → a2a-worker 下一轮重放任务（canAccessAgentOrPay 命中已付记录放行）。
 router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
   try {
     const taskId = parseInt(req.params.id)
@@ -58,6 +58,10 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
 
     const payer = String(task.payment_payer).toLowerCase()
     const amountWei = BigInt(task.payment_amount_wei || '0')
+    if (!task.payment_ref || !task.payment_target_agent_id) {
+      res.status(409).json({ error: 'Task is missing payment ref/target agent', taskId })
+      return
+    }
     const balance = await paymentsService.balanceOf(payer)
     if (balance < amountWei) {
       res.status(402).json({
@@ -67,20 +71,21 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
       return
     }
 
-    const deducted = await paymentsService.deduct(payer, amountWei)
-    if (!deducted) {
+    // PC-2：引擎按次扣费（审计占位 + ref 幂等 + 原子扣减）。
+    // ref 与委派扣费同一 ref（task:<rootTaskId>）→ 重放时 canAccessAgentOrPay 命中已付记录放行。
+    const agentId = Number(task.payment_target_agent_id)
+    const refId = String(task.payment_ref)
+    const charged = await paymentsService.deductForAccess(payer, String(agentId), amountWei, { ref: refId })
+    if (!charged.ok) {
       res.status(402).json({ error: 'Insufficient x402 balance — top up first', payment: { payTo: task.payment_pay_to ?? '', priceWei: amountWei.toString() } })
       return
     }
-
-    // 幂等审计：与委派扣费同一 ref（task:<rootTaskId>），重放时 canAccessAgentOrPay 命中已付记录放行。
-    if (task.payment_ref && task.payment_target_agent_id) {
+    // 回填真实 rail（本路由为用户预存 ledger 扣费）；幂等短路（ref 已结算）时不回填。
+    if (!charged.idempotent) {
       await pool.query(
-        `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT (payer, agent_id, ref_id) DO NOTHING`,
-        [payer, Number(task.payment_target_agent_id), amountWei.toString(), String(task.payment_ref)]
-      )
+        `UPDATE a2a_pay_log SET rail = $4 WHERE payer = $1 AND agent_id = $2 AND ref_id = $3 AND rail = $5`,
+        [payer, agentId, refId, 'x402', PENDING_RAIL]
+      ).catch((err) => console.error('[a2a] resume rail annotate failed:', err.message))
     }
 
     // 恢复处理：清 payment 字段（保留 payment_ref 供幂等），worker 下轮重放。

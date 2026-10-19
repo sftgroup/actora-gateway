@@ -14,9 +14,9 @@ vi.mock('../src/lib/db', () => ({
 vi.mock('../src/config', () => ({
   config: {
     aaAutoRenewEnabled: true,
-    aaEscrowAddress: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
-    rpcUrlOxaChain: 'https://rpc-oxa.0xainet.top',
-    chainIdOxaChain: 19505,
+    aaRelayEscrowBsc: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
+    rpcUrlBsc: 'https://rpc-bsc.test',
+    chainIdBsc: 56,
     aaEscrowSyncBlockSpan: 5000,
     aaEscrowReconcileIntervalSec: 3600,
     aaEscrowReconcileMinRatio: 0.5,

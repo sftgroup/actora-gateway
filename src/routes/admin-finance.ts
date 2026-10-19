@@ -43,10 +43,10 @@ router.get('/revenue', async (req: Request, res: Response) => {
   log.info(`admin/revenue called (ip=${req.ip}, query=${JSON.stringify(req.query)}, ua=${req.headers['user-agent'] ?? '-'})`)
   try {
     const pool = getPool()
-    const [sepoliaFees, oxaFees, feeBps, fiatResult, channelResult, x402Payments, x402Balances, erc20Tokens] = await Promise.all([
+    const [sepoliaFees, bscFees, feeBps, fiatResult, channelResult, x402Payments, x402Balances, erc20Tokens] = await Promise.all([
       chainDataReader.platformFeesCollected('sepolia').then(f => f.toString()).catch(() => null),
-      chainDataReader.platformFeesCollected('oxachain').then(f => f.toString()).catch(() => null),
-      chainDataReader.platformFeeBps('oxachain').catch(() => null),
+      chainDataReader.platformFeesCollected('bsc').then(f => f.toString()).catch(() => null),
+      chainDataReader.platformFeeBps('bsc').catch(() => null),
       pool.query(
         `SELECT COUNT(*) AS payouts,
                 COALESCE(SUM(amount_cents), 0) AS total_cents,
@@ -77,7 +77,7 @@ router.get('/revenue', async (req: Request, res: Response) => {
     // R9: platform fees held per ERC20 token (native sentinel = address(0) handled by
     // the native queries above). Grouped by chain so the admin UI can show token-wise revenue.
     const erc20 = await Promise.all(
-      (['sepolia', 'oxachain'] as const).flatMap((chain) =>
+      (['sepolia', 'bsc'] as const).flatMap((chain) =>
         erc20Tokens.rows.map(async (r: any) => {
           const fees = await chainDataReader
             .platformFeesCollected(chain, r.pay_token)
@@ -92,7 +92,7 @@ router.get('/revenue', async (req: Request, res: Response) => {
       onChain: {
         platformFeeBps: feeBps,
         sepolia: { nativeFeesWei: sepoliaFees },
-        oxachain: { nativeFeesWei: oxaFees },
+        bsc: { nativeFeesWei: bscFees },
         erc20,
       },
       fiat: fiatResult.rows[0],
@@ -102,7 +102,7 @@ router.get('/revenue', async (req: Request, res: Response) => {
     }
     log.info(
       `admin/revenue result (${Date.now() - t0}ms) ` +
-      `onChain=[sepolia=${result.onChain.sepolia.nativeFeesWei} wei, oxachain=${result.onChain.oxachain.nativeFeesWei} wei, feeBps=${result.onChain.platformFeeBps}] ` +
+      `onChain=[sepolia=${result.onChain.sepolia.nativeFeesWei} wei, bsc=${result.onChain.bsc.nativeFeesWei} wei, feeBps=${result.onChain.platformFeeBps}] ` +
       `fiat=${JSON.stringify(result.fiat)} channel=${JSON.stringify(result.channel)} x402=${JSON.stringify(result.x402)}`
     )
     res.json(result)

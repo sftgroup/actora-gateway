@@ -18,7 +18,7 @@ import { isEvmAddress } from '../lib/address'
 import { getPool } from '../lib/db'
 
 /** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 内部测试链）。 */
-const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'oxachain']
+const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc']
 
 /**
  * 归一化 MCP 链参数（#12）：省略 → sepolia（工具 schema 声明的默认值，保持不变）；
@@ -183,7 +183,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
     return { error: `unsupported chain "${String(args.chain)}" (use ${MCP_CHAINS.join(' | ')})`, tool: name, chain: String(args.chain) }
   }
   const chain = CHAINS[ck]
-  const chainLabel = ck === 'oxachain' ? 'OxaChain L1' : 'Sepolia'
+  const chainLabel = ck === 'bsc' ? 'BSC' : 'Sepolia'
   const chainId = CHAINS[ck].chainId
 
   try {
@@ -373,7 +373,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
           return { error: 'subscriber must be a valid 0x wallet address' }
         }
         const agentId = Number(args.agentId)
-        const active = await hasSubscriptionAccess(subscriber, agentId, 'oxachain')
+        const active = await hasSubscriptionAccess(subscriber, agentId, 'bsc')
         return { active, subscriber, agentId }
       }
       case 'actora_central_agent_create': {
@@ -424,7 +424,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
             paymentRequired: true,
             amountWei: priceWei,
             period,
-            network: config.x402Chain || 'oxachain',
+            network: config.x402Chain || 'bsc',
             payTo: config.x402PayTo || null,
             instructions: 'Send the on-chain native transfer to payTo on the network above, then call this tool again with the resulting txHash to verify and activate the subscription.',
           }
@@ -529,8 +529,8 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
           status: 'ok',
           time: new Date().toISOString(),
           chains: {
-            sepolia: { chainId: config.chainId, rpcUrl: config.rpcUrl, identityRegistry: config.identityRegistry, subscriptionManager: config.subscriptionManager, a2aProtocol: config.a2aProtocol, reputationRegistry: config.reputationRegistry, configurationRegistry: config.configurationRegistry, multiEndpoint: config.multiEndpoint },
-            oxachain: { chainId: config.chainIdOxaChain, rpcUrl: config.rpcUrlOxaChain, identityRegistry: config.identityRegistryOxaChain, subscriptionManager: config.subscriptionManagerOxaChain, a2aProtocol: config.a2aProtocolOxaChain, reputationRegistry: config.reputationRegistryOxaChain, configurationRegistry: config.configurationRegistryOxaChain, multiEndpoint: config.multiEndpointOxaChain },
+            sepolia: { chainId: config.chainId, rpcUrl: CHAINS.sepolia.rpcUrl, identityRegistry: config.identityRegistry, subscriptionManager: config.subscriptionManager, a2aProtocol: config.a2aProtocol, reputationRegistry: config.reputationRegistry, configurationRegistry: config.configurationRegistry, multiEndpoint: config.multiEndpoint },
+            bsc: { chainId: config.chainIdBsc, rpcUrl: CHAINS.bsc.rpcUrl, identityRegistry: config.identityRegistryBsc, subscriptionManager: config.subscriptionManagerBsc, a2aProtocol: config.a2aProtocolBsc, reputationRegistry: config.reputationRegistryBsc, configurationRegistry: config.configurationRegistryBsc, multiEndpoint: config.multiEndpointBsc },
           },
         }
 

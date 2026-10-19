@@ -27,7 +27,7 @@ export interface A2APaymentLogInfo {
   agentId: number
   amountWei: string
   refId: string
-  /** 实际支付方式：'x402'（预存 ledger）| 'mpc' | 'sessionKey'；历史记录为 null。 */
+  /** 实际支付方式：'x402'（预存 ledger）| 'sessionKey'；历史记录为 null。 */
   rail?: PaymentRail | null
   createdAt: string
 }

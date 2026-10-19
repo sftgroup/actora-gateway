@@ -42,6 +42,7 @@ import { isTokenPlan, resolveAutoRenewChain, type AutoRenewRail } from './aa-ses
 import { getAccountFunding } from './aa-account'
 import { paymentsBridge } from './payments-bridge'
 import { verifyAndCredit } from './x402'
+import { x402ChainKey } from './chain-config'
 import { log } from './chain-data-reader'
 
 /** 续订调用 calldata 编码 ABI（按轨道二选一，见 renewOne ⑧） */
@@ -54,9 +55,9 @@ function rowRail(row: any): AutoRenewRail {
 }
 
 /**
- * 登记行所在链（迁移 038 起 `aa_auto_renew.chain` NOT NULL DEFAULT 'oxachain'）。
+ * 登记行所在链（迁移 038 起 `aa_auto_renew.chain` NOT NULL DEFAULT 'bsc'）。
  * 用 resolveAutoRenewChain 而非直接取值：未部署 AA 栈的链会让它抛 422 —— 扫描层
- * 捕获后按 fatal 暂停（绝不回退 内部测试链，否则会在错误的链上扣费）。
+ * 捕获后按 fatal 暂停（绝不回退其他链，否则会在错误的链上扣费）。
  */
 function rowChain(row: any): AaChain {
   return resolveAutoRenewChain(row?.chain)
@@ -152,7 +153,7 @@ export async function resolveCurrentSubscription(
   accountAddress: string,
   currentSubscriptionId?: number | null,
   rail: AutoRenewRail = 'chain',
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<{ subscription: any; pointerMoved?: number } | null> {
   if (rail === 'x402') {
     return resolveCurrentFiatSubscription(subscriber, agentId, accountAddress, currentSubscriptionId)
@@ -256,7 +257,7 @@ export async function resumeAutoRenew(p: {
   subscriber: string
   agentId: number
   planId: number
-  /** 订阅所在的链（缺省 'oxachain'） */
+  /** 订阅所在的链（缺省 'bsc'） */
   chain?: string
 }): Promise<void> {
   const chain = resolveAutoRenewChain(p.chain)
@@ -432,15 +433,16 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
       )
       return null
     }
-    // x402 链下记账走 @0xinfrax/payments（其 ChainKey 仅 内部测试链/sepolia）→
-    // 非 内部测试链 的 x402 会在错误的链上充值、却按另一条链记账 → 直接暂停。
-    if (chain !== 'oxachain') {
+    // x402 链下记账走 @0xinfrax/payments，其 x402 结算链由 X402_CHAIN 单一指定 →
+    // 与结算链不一致的会在错误的链上充值、却按另一条链记账 → 直接暂停。
+    const x402Chain = x402ChainKey()
+    if (chain !== x402Chain) {
       await markRenewError(
         subscriber,
         agentId,
         planId,
         chain,
-        `x402 rail is only supported on oxachain (got '${chain}')`,
+        `x402 rail is only supported on ${x402Chain} (got '${chain}')`,
         { fatal: true },
       )
       return null
@@ -532,9 +534,9 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
           planId,
           period: planPeriod,
           txHash: String(txHash ?? result.userOpHash),
-          // 上面已限定 rail='x402' 只在 内部测试链；payments 引擎的 ChainKey 也只有
-          // 内部测试链/sepolia，故这里必须是字面量而非 row.chain。
-          chain: 'oxachain',
+          // 上面已限定 rail='x402' 只在 X402_CHAIN；这里必须是该链的字面量，
+          // 而不是 row.chain（两者在上面的校验中已一致）。
+          chain: x402ChainKey(),
           verify: verifyAndCredit,
         })
         .catch((err: any) => {

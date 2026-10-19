@@ -26,10 +26,10 @@ function parseIntOptional(value: unknown): number | null {
 }
 
 /** DB chain 白名单（ethereum/base 为预留链，DB 暂无数据时返回空列表）。 */
-const CHAIN_VALUES = new Set(['oxachain', 'bsc', 'central', 'ethereum', 'base'])
+const CHAIN_VALUES = new Set(['bsc', 'central', 'ethereum', 'base'])
 
 /** 未显式传 chain 时的跨链查找优先级（未知链排在最后）。 */
-const CHAIN_PRIORITY = ['oxachain', 'central', 'bsc', 'ethereum', 'base']
+const CHAIN_PRIORITY = ['central', 'bsc', 'ethereum', 'base']
 
 /** 解析 chain 查询参数；非法/缺省返回 fallback。 */
 function resolveChainParam(raw: unknown, fallback: string): string {
@@ -173,7 +173,7 @@ router.get('/:id/stats', async (req: Request, res: Response) => {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
     // 多链：默认 内部测试链；BSC agent 的统计按 (chain, agent_id) 聚合。
-    const chain = resolveChainParam(req.query.chain, 'oxachain')
+    const chain = resolveChainParam(req.query.chain, 'bsc')
     const { rows } = await pool.query(
       `SELECT
          COUNT(*) AS total,
@@ -208,11 +208,11 @@ router.get('/:id', async (req: Request, res: Response) => {
     if (!Number.isFinite(id)) {
       return res.status(400).json({ error: 'Invalid agent id' })
     }
-    // 多链：显式 chain 参数（内部测试链/bsc/central）精确命中；缺省时跨链查找，按
-    // CHAIN_PRIORITY 取首个命中（内部测试链 → central → bsc → ethereum → base）。
-    // 历史缺省只查 内部测试链/central ⇒ conversation-service 取上下文（agentId 模式
-    // 不带 chain）时，BSC / Ethereum / Base 的 agent 一律 404。优先序把
-    // 内部测试链/central 放在最前，与旧行为一致 ⇒ 同 ID 冲突时结果不变（向后兼容）。
+    // 多链：显式 chain 参数（central/bsc/ethereum/base）精确命中；缺省时跨链查找，按
+    // CHAIN_PRIORITY 取首个命中（central → bsc → ethereum → base）。
+    // 历史缺省只查单条链/central ⇒ conversation-service 取上下文（agentId 模式
+    // 不带 chain）时，其他链的 agent 一律 404。优先序把 central 放在最前，
+    // 与旧行为一致 ⇒ 同 ID 冲突时 central 结果不变（向后兼容）。
     const chain = resolveChainParam(req.query.chain, '')
     const { rows } = await pool.query(
       chain

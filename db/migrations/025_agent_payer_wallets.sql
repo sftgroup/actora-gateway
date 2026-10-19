@@ -5,6 +5,9 @@
 --
 -- session_token_enc 存解锁后的 MPC 会话令牌（AES-256-GCM 加密，MASTER_ENCRYPTION_KEY），
 -- 用于 chain.sendTransaction 自动代付；过期后由 agent-payer 服务用 email 重解锁。
+--
+-- 历史迁移：MPC 已下线、chain 默认值已由 042_remove_oxachain.sql 改为 'bsc'。
+-- 本文件保留原始语句以维持迁移链可重放，不再修改。
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS agent_payer_wallets (

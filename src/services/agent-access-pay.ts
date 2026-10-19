@@ -6,12 +6,14 @@
 // 也无法自动完成。唯一可行 = x402 余额模式：主 agent 客户端预充值入 ledger
 // （verifyAndCredit / a2a settle），每次委派由服务端原子 deduct 1 单位。
 //
-// 决策链：
+// 决策链（引擎能力已上收 infraX，本文件只注入策略参数）：
 //   canAccessAgentOrPay(sub, agentId)
-//     ├─ canAccessAgent() == true          → 放行（拥有/订阅，不扣费）
-//     └─ 否则 x402Enabled 且 balanceOf ≥ priceWei
-//          → deduct → 写 a2a_pay_log 审计 → 放行（按次付费）
-//          → 否则拒绝（提示充值或订阅）
+//     PC-1 resolveAccess({composer})：
+//       offchain 源 = 拥有/订阅（多链）→ 放行（不扣费）
+//     ├─ 命中 → mode='subscription'
+//     └─ 未命中 → PC-2 deductForAccess(sub, agentId, price, {ref})：
+//          · 余额足够 → 原子 deduct + a2a_pay_log 审计（ref 幂等）→ mode='pay-per-call'
+//          · 余额不足 / 未启用 → 拒绝（提示充值或订阅）
 // ---------------------------------------------------------------------------
 
 import { randomUUID } from 'node:crypto'
@@ -21,7 +23,7 @@ import { config } from '../config'
 import { paymentsService } from './payments'
 import { priceWei } from './x402'
 import { log } from './chain-data-reader'
-import type { PaymentRail } from './a2a-pay-log'
+import { PENDING_RAIL, type PaymentRail } from './a2a-pay-log'
 
 export interface A2AAccessResult {
   allowed: boolean
@@ -42,8 +44,8 @@ function x402Enabled(): boolean {
 
 /**
  * A2A 委派访问边界：拥有/订阅 放行；否则余额足够时按次扣费放行。
- * 扣费原子（x402_balances WHERE balance >= amount），审计幂等（唯一约束
- * payer+agent_id+ref_id）。
+ * 判定与扣费均上收引擎（PC-1 组合器 + PC-2 按次扣费），本函数负责业务信封
+ * （mode / amountWei / insufficient / payment）。
  */
 export async function canAccessAgentOrPay(
   subscriber: string,
@@ -55,31 +57,29 @@ export async function canAccessAgentOrPay(
     return { allowed: false, mode: 'denied', amountWei: '0', reason: 'unknown subscriber' }
   }
 
-  // 1. 拥有/订阅 → 放行，不扣费
+  // 1. 拥有/订阅 → 放行，不扣费。
+  //    PC-1：走引擎默认组合器，宿主只注入「已授权」子判定来源（ownership + 多链订阅）。
+  let entitled = false
   try {
-    const ok = await canAccessAgent(sub, agentId)
-    if (ok) return { allowed: true, mode: 'subscription', amountWei: '0' }
+    entitled = await paymentsService.resolveAccess(sub, agentId, {
+      composer: {
+        offchain: async (s, r) => {
+          try {
+            return await canAccessAgent(s, Number(r))
+          } catch (err) {
+            log.warn(`canAccessAgentOrPay: canAccessAgent failed: ${(err as Error).message}`)
+            return false
+          }
+        },
+        order: ['offchain'],
+      },
+    })
   } catch (err) {
-    log.warn(`canAccessAgentOrPay: canAccessAgent failed: ${(err as Error).message}`)
+    log.warn(`canAccessAgentOrPay: resolveAccess failed: ${(err as Error).message}`)
   }
+  if (entitled) return { allowed: true, mode: 'subscription', amountWei: '0' }
 
-  // 2. 已按次付费（a2a_pay_log 幂等）：同一 ref（task）重复委派不重复扣费。
-  //    用于 resume 后任务重放：此前已 deduct 过该委派，直接放行。
-  const refId = String(opts?.refId ?? `a2a:${randomUUID()}`)
-  try {
-    const { rows } = await getPool().query(
-      `SELECT 1 FROM a2a_pay_log WHERE payer = $1 AND agent_id = $2 AND ref_id = $3 LIMIT 1`,
-      [sub, agentId, refId]
-    )
-    if (rows.length > 0) {
-      log.info(`A2A pay-per-call already settled (ref=${refId}) — skip deduct`)
-      return { allowed: true, mode: 'pay-per-call', amountWei: '0' }
-    }
-  } catch (err) {
-    log.warn(`canAccessAgentOrPay: pay_log probe failed: ${(err as Error).message}`)
-  }
-
-  // 3. 按次付费（x402 余额模式）
+  // 2. 按次付费（x402 余额模式）
   if (!x402Enabled()) {
     return { allowed: false, mode: 'denied', amountWei: '0', reason: 'No subscription access to this agent' }
   }
@@ -93,13 +93,16 @@ export async function canAccessAgentOrPay(
   // 与 billing/balance.payTo、Session Key 白名单（resolveUserX402PaySession）及前端
   // 引导同源，避免「引导 A、执行 B」——挂起任务 payment_pay_to / error_message 也随
   // 此写入当前 payTo，而非写入时的 escrow 金库地址。
-  // escrow 金库托管不在此暴露：前端经 /api/v1/x402/info 的 escrowAddress 走 deposit()，
-  // agent MPC 自动代付独立读取 config.x402EscrowAddress，二者互不影响。
+  // escrow 金库托管不在此暴露：前端经 /api/v1/x402/info 的 escrowAddress 走 deposit()。
   const payTo = config.x402PayTo
+  const refId = String(opts?.refId ?? `a2a:${randomUUID()}`)
+  const rail = opts?.rail ?? 'x402'
 
   try {
-    const balance = await paymentsService.balanceOf(sub)
-    if (balance < price) {
+    // PC-2：引擎按次扣费 —— 审计占位（ref 幂等短路）→ 原子 deduct → 事件。
+    const charged = await paymentsService.deductForAccess(sub, String(agentId), price, { ref: refId })
+    if (!charged.ok) {
+      const balance = await paymentsService.balanceOf(sub).catch(() => 0n)
       return {
         allowed: false,
         mode: 'denied',
@@ -109,20 +112,19 @@ export async function canAccessAgentOrPay(
         reason: `Insufficient x402 balance (${balance.toString()} wei) — top up or subscribe to this agent`,
       }
     }
-    const deducted = await paymentsService.deduct(sub, price)
-    if (!deducted) {
-      return { allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment: { payTo, priceWei: price.toString() }, reason: 'Insufficient x402 balance' }
+    // 同一 ref（task）此前已结算 → 引擎幂等短路，不重复扣费。
+    if (charged.idempotent) {
+      log.info(`A2A pay-per-call already settled (ref=${refId}) — skip deduct`)
+      return { allowed: true, mode: 'pay-per-call', amountWei: '0' }
     }
 
-    // 审计（幂等）：同一 ref（taskId）重复调用不重复记账；rail 记录实际支付方式
+    // 回填真实 rail（引擎审计 entry 不含 rail 维度；REQ-4 前端按 rail 展示支付方式）。
     await getPool().query(
-      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id, rail)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (payer, agent_id, ref_id) DO NOTHING`,
-      [sub, agentId, price.toString(), refId, opts?.rail ?? 'x402']
-    ).catch((err) => log.warn(`canAccessAgentOrPay: audit write failed: ${(err as Error).message}`))
+      `UPDATE a2a_pay_log SET rail = $4 WHERE payer = $1 AND agent_id = $2 AND ref_id = $3 AND rail = $5`,
+      [sub, agentId, refId, rail, PENDING_RAIL]
+    ).catch((err) => log.warn(`canAccessAgentOrPay: rail annotate failed: ${(err as Error).message}`))
 
-    log.info(`A2A pay-per-call: subscriber=${sub} agentId=${agentId} deducted=${price.toString()} wei (ref=${refId})`)
+    log.info(`A2A pay-per-call: subscriber=${sub} agentId=${agentId} deducted=${price.toString()} wei (ref=${refId}, rail=${rail})`)
     return { allowed: true, mode: 'pay-per-call', amountWei: price.toString() }
   } catch (err) {
     log.warn(`canAccessAgentOrPay: balance/deduct failed: ${(err as Error).message}`)

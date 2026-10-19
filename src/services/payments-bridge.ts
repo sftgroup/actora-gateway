@@ -9,6 +9,8 @@
 
 import type {
   AccessCheckOptions,
+  AccessComposerOptions,
+  AccessDeductionEntry,
   AccessResource,
   ChainKey,
   PaymentCredit,
@@ -21,6 +23,7 @@ import { getPool } from '../lib/db'
 import { PERIOD_SECONDS } from '../lib/constants'
 import { usdToWei } from '../lib/money'
 import { chainDataReader, log } from './chain-data-reader'
+import { PENDING_RAIL } from './a2a-pay-log'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
 import { normalizeChain, type ChainKey as LocalChainKey } from './chain-config'
@@ -36,11 +39,61 @@ async function resolvePlatformFeeBps(): Promise<number> {
     return platformFeeBpsCache.bps
   }
   try {
-    const bps = await chainDataReader.platformFeeBps('oxachain')
+    const bps = await chainDataReader.platformFeeBps('bsc')
     platformFeeBpsCache = { bps, at: now }
     return bps
   } catch {
     return PLATFORM_FEE_BPS_FALLBACK
+  }
+}
+
+// ── Access sub-decisions (PC-1/AX-5 injected composer sources) ─────────────
+// 宿主只提供「子判定来源」，OR 组合与优先级交由引擎默认组合器执行。
+
+function resourceAgentId(resource: AccessResource): number {
+  return Number(typeof resource === 'object' && resource !== null ? (resource as Record<string, unknown>).agentId : resource)
+}
+
+/** off-chain 订阅来源：fiat/x402 镜像表（stripe / x402 定期付费）。 */
+async function hasOffchainSubscription(subscriber: string, resource: AccessResource): Promise<boolean> {
+  const agentId = resourceAgentId(resource)
+  if (!subscriber || !agentId) return false
+  try {
+    const { rows } = await getPool().query(
+      `SELECT 1 FROM fiat_subscriptions
+       WHERE subscriber = $1 AND agent_id = $2 AND status = 'active'
+         AND (expires_at IS NULL OR expires_at > NOW())
+       LIMIT 1`,
+      [subscriber.toLowerCase(), agentId]
+    )
+    return rows.length > 0
+  } catch (err) {
+    log.warn(`resolveAccess offchain check failed: ${(err as Error).message}`)
+    return false
+  }
+}
+
+/** chain 订阅来源：链上 SubscriptionManager（native / ERC-20，escrow）。 */
+async function hasOnchainSubscription(chain: string, subscriber: string, resource: AccessResource): Promise<boolean> {
+  const agentId = resourceAgentId(resource)
+  if (!subscriber || !agentId) return false
+  try {
+    return await chainDataReader.hasActiveSubscription(chain as LocalChainKey, subscriber as `0x${string}`, agentId)
+  } catch (err) {
+    log.warn(`resolveAccess onchain check failed: ${(err as Error).message}`)
+    return false
+  }
+}
+
+/**
+ * PC-1/AX-5: 供宿主注入的默认组合器来源（offchain 优先，再链上；任一命中即放行）。
+ * 引擎 `resolveAccess({ composer })` 按 `order` 顺序组合，宿主不再自实现判定树。
+ */
+export function accessComposer(chain: string): AccessComposerOptions {
+  return {
+    offchain: (subscriber, resource) => hasOffchainSubscription(subscriber, resource),
+    chainSub: (subscriber, resource, ch) => hasOnchainSubscription((ch as string) ?? chain, subscriber, resource),
+    order: ['offchain', 'chain'],
   }
 }
 
@@ -84,31 +137,33 @@ export class ActoraPaymentStore implements PaymentStore {
     return (res.rowCount ?? 0) > 0
   }
 
+  /**
+   * PC-2/AX-6: 按次扣费审计占位。幂等语义 = `a2a_pay_log` 唯一键
+   * (payer, agent_id, ref_id)：`ref_id` 已存在（此前已结算）→ 返回 false，
+   * 引擎据此短路（`idempotent: true`），不重复扣费。
+   * 占位行 `rail = PENDING_RAIL`，扣费成功后由调用方回填真实 rail；
+   * 扣费失败由 `deleteAccessDeduction` 据此回滚。
+   */
+  async recordAccessDeduction(entry: AccessDeductionEntry): Promise<boolean> {
+    const res = await getPool().query(
+      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id, rail)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (payer, agent_id, ref_id) DO NOTHING`,
+      [entry.subscriber.toLowerCase(), Number(entry.resource), entry.amountWei, entry.refId, PENDING_RAIL]
+    )
+    return (res.rowCount ?? 0) > 0
+  }
+
+  /** PC-2/AX-6: 回滚未完成的审计占位（仅 `PENDING_RAIL` 行，绝不触碰已结算/历史记录）。 */
+  async deleteAccessDeduction(refId: string): Promise<void> {
+    await getPool().query(`DELETE FROM a2a_pay_log WHERE ref_id = $1 AND rail = $2`, [refId, PENDING_RAIL])
+  }
+
   /** Unified access: off-chain (fiat/x402) first, then on-chain contract. */
   async resolveAccess(subscriber: string, resource: AccessResource, opts?: AccessCheckOptions): Promise<boolean> {
-    const agentId = Number(typeof resource === 'object' && resource !== null ? (resource as Record<string, unknown>).agentId : resource)
-    if (!subscriber || !agentId) return false
-
-    const chain = opts?.chain ?? 'oxachain'
-    try {
-      const { rows } = await getPool().query(
-        `SELECT 1 FROM fiat_subscriptions
-         WHERE subscriber = $1 AND agent_id = $2 AND status = 'active'
-           AND (expires_at IS NULL OR expires_at > NOW())
-         LIMIT 1`,
-        [subscriber.toLowerCase(), agentId]
-      )
-      if (rows.length > 0) return true
-    } catch (err) {
-      log.warn(`resolveAccess offchain check failed: ${(err as Error).message}`)
-    }
-
-    try {
-      return await chainDataReader.hasActiveSubscription(chain as LocalChainKey, subscriber as `0x${string}`, agentId)
-    } catch (err) {
-      log.warn(`resolveAccess onchain check failed: ${(err as Error).message}`)
-      return false
-    }
+    // 兼容路径（未提供 composer 时引擎回退到此）。判定来源与 accessComposer 共用。
+    if (await hasOffchainSubscription(subscriber, resource)) return true
+    return hasOnchainSubscription((opts?.chain ?? 'bsc') as string, subscriber, resource)
   }
 
   /**

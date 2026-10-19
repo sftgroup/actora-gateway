@@ -18,19 +18,23 @@ const TX = '0xDeAdBeEf00000000000000000000000000000000000000000000000000000001'
 
 vi.mock('../src/config', () => ({
   config: {
-    rpcUrlOxaChain: 'https://rpc-oxa.test',
-    chainIdOxaChain: 19505,
+    rpcUrlBsc: 'https://rpc-bsc.test',
+    chainIdBsc: 56,
+    rpcUrlEthereum: 'https://rpc-eth.test',
+    chainIdEthereum: 1,
+    rpcUrlBase: 'https://rpc-base.test',
+    chainIdBase: 8453,
     rpcUrl: 'https://sepolia.test',
     chainId: 11155111,
-    x402EscrowAddress: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
-    aaEscrowAddress: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
+    x402EscrowAddressSepolia: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
+    x402EscrowAddressBsc: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
   },
 }))
 
 vi.mock('../src/services/payments', () => ({
   paymentsService: {
     verifyPayment: verifyPaymentMock,
-    x402: { chain: () => 'oxachain', priceWei: () => PRICE },
+    x402: { chain: () => 'bsc', priceWei: () => PRICE },
   },
 }))
 
@@ -66,7 +70,7 @@ function depositLog(user: string, amount: bigint, token = ZERO, address = ESCROW
 
 beforeEach(() => {
   vi.clearAllMocks()
-  config.x402EscrowAddress = ESCROW
+  config.x402EscrowAddressBsc = ESCROW
   verifyPaymentMock.mockResolvedValue(null)
   receiptMock.mockResolvedValue({ status: 'success', logs: [depositLog(SMART_ACCOUNT, PRICE)] })
 })
@@ -74,7 +78,7 @@ beforeEach(() => {
 describe('verifyAndCredit — 引擎优先', () => {
   it('引擎命中时直接返回，不再读链/不重复入账', async () => {
     verifyPaymentMock.mockResolvedValue({ creditedWei: '12345' })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBe(12345n)
+    expect(await verifyAndCredit(TX, 'bsc')).toBe(12345n)
     expect(receiptMock).not.toHaveBeenCalled()
     expect(creditMock).not.toHaveBeenCalled()
   })
@@ -82,21 +86,21 @@ describe('verifyAndCredit — 引擎优先', () => {
 
 describe('verifyAndCredit — AA escrow 兜底', () => {
   it('UserOp 内层 escrow 入金：按 Deposited 事件入账，payer 取事件 user（智能账户）', async () => {
-    expect(await verifyAndCredit(TX, 'oxachain')).toBe(PRICE)
+    expect(await verifyAndCredit(TX, 'bsc')).toBe(PRICE)
     expect(creditMock).toHaveBeenCalledTimes(1)
     expect(creditMock).toHaveBeenCalledWith({
       reference: TX.toLowerCase(),
       payer: SMART_ACCOUNT.toLowerCase(),
       amountWei: PRICE.toString(),
       asset: ZERO,
-      chainId: 19505,
+      chainId: 56,
     })
   })
 
   it('入账金额可以大于单次价格（订阅价高于 x402 单次价）', async () => {
     const plan = 10n ** 18n
     receiptMock.mockResolvedValue({ status: 'success', logs: [depositLog(SMART_ACCOUNT, plan)] })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBe(plan)
+    expect(await verifyAndCredit(TX, 'bsc')).toBe(plan)
     expect(creditMock.mock.calls[0][0].amountWei).toBe(plan.toString())
   })
 
@@ -110,25 +114,25 @@ describe('verifyAndCredit — AA escrow 兜底', () => {
       status: 'success',
       logs: [depositLog(SMART_ACCOUNT, PRICE, '0x1111111111111111111111111111111111111111')],
     })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
     expect(creditMock).not.toHaveBeenCalled()
   })
 
   it('金额低于单次价格不入账', async () => {
     receiptMock.mockResolvedValue({ status: 'success', logs: [depositLog(SMART_ACCOUNT, PRICE - 1n)] })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
     expect(creditMock).not.toHaveBeenCalled()
   })
 
   it('交易失败 / 无回执 / 无 Deposited 事件均不入账', async () => {
     receiptMock.mockResolvedValue({ status: 'reverted', logs: [depositLog(SMART_ACCOUNT, PRICE)] })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
 
     receiptMock.mockResolvedValue(null)
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
 
     receiptMock.mockResolvedValue({ status: 'success', logs: [] })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
     expect(creditMock).not.toHaveBeenCalled()
   })
 
@@ -137,19 +141,18 @@ describe('verifyAndCredit — AA escrow 兜底', () => {
       status: 'success',
       logs: [depositLog(SMART_ACCOUNT, PRICE, ZERO, '0x2222222222222222222222222222222222222222')],
     })
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
     expect(creditMock).not.toHaveBeenCalled()
   })
 
   it('未配置 escrow 时不读链、直接判否', async () => {
-    config.x402EscrowAddress = ''
-    config.aaEscrowAddress = ''
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    config.x402EscrowAddressBsc = ''
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
     expect(receiptMock).not.toHaveBeenCalled()
   })
 
   it('读链异常被吞掉并返回 null（不冒泡打断调用方）', async () => {
     receiptMock.mockRejectedValue(new Error('rpc down'))
-    expect(await verifyAndCredit(TX, 'oxachain')).toBeNull()
+    expect(await verifyAndCredit(TX, 'bsc')).toBeNull()
   })
 })

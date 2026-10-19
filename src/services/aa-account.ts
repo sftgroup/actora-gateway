@@ -37,7 +37,7 @@ import { type AccountFunding } from '../lib/aa-funding'
 export async function ensureAccountDeployed(
   accountAddress: Address,
   ownerAddress: Address,
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<boolean> {
   const aa = await loadAaSdk()
   const cfg = getAaChainConfig(chain)
@@ -85,7 +85,7 @@ export async function ensureAccountDeployed(
  */
 export async function predictSmartAccount(
   ownerAddress: string,
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<string | null> {
   try {
     const aa = await loadAaSdk()
@@ -109,11 +109,11 @@ export async function predictSmartAccount(
  *  gas、escrow 付 relay A-10 服务费，三者 per-account 独立记账。按链读取。 */
 export async function getAccountFunding(
   accountAddress: string,
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<AccountFunding> {
   const client = aaPublicClient(chain)
   const cfg = getAaChainConfig(chain)
-  const relayEscrow = relayEscrowFor(chain) ?? config.aaEscrowAddress
+  const relayEscrow = relayEscrowFor(chain)
   const [nativeWei, epDepositWei, escrowWei] = await Promise.all([
     client.getBalance({ address: accountAddress as Address }).catch(() => 0n),
     client
@@ -144,7 +144,7 @@ export async function getAccountFunding(
  * eth_call 失败按无残留处理（不阻塞 enable；真残留会在 confirm 阶段被 bundler 拦截）。 */
 export async function hasOnChainSession(
   accountAddress: string,
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<boolean> {
   try {
     const client = aaPublicClient(chain)
@@ -171,7 +171,7 @@ export async function resolveExistingSessionId(
   agentId: number,
   planId: number,
   accountAddress: string,
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<string | null> {
   const { rows } = await getPool().query(
     `SELECT session_id FROM aa_auto_renew
@@ -182,7 +182,7 @@ export async function resolveExistingSessionId(
   if (rows[0]?.session_id) return String(rows[0].session_id)
   try {
     const list = await relayRequest(
-      `/v1/session?chain=${encodeURIComponent(relayChainFor(chain))}&product=${AA_RELAY_PRODUCT}&account=${accountAddress}`,
+      `/v1/wallet/session?chain=${encodeURIComponent(relayChainFor(chain))}&product=${AA_RELAY_PRODUCT}&account=${accountAddress}`,
     )
     const policies = Array.isArray(list) ? list : []
     // 取最后一条（store 按插入序，最后 = 最近一次 enable 的 session，最可能是链上残留）

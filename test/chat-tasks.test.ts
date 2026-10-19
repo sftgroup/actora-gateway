@@ -17,7 +17,7 @@ const proxyMock = vi.hoisted(() => ({
 
 const accessMock = vi.hoisted(() => ({
   canAccessAgent: vi.fn(async () => true),
-  resolveAgentAccess: vi.fn(async () => ({ chain: 'oxachain', granted: true })),
+  resolveAgentAccess: vi.fn(async () => ({ chain: 'bsc', granted: true })),
   filterAccessibleAgents: vi.fn(async (candidates: unknown[]) => candidates),
   // Mirror the real pure function so the route's subject resolution is exercised
   resolveAccessSubject: (wallet: string, kind?: string, endUserId?: string) =>
@@ -70,7 +70,7 @@ beforeEach(() => {
   accessMock.canAccessAgent.mockReset()
   accessMock.canAccessAgent.mockResolvedValue(true)
   accessMock.resolveAgentAccess.mockReset()
-  accessMock.resolveAgentAccess.mockResolvedValue({ chain: 'oxachain', granted: true })
+  accessMock.resolveAgentAccess.mockResolvedValue({ chain: 'bsc', granted: true })
 })
 
 // ── P9 capability gate ────────────────────────────────────────────────────

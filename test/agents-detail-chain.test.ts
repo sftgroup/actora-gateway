@@ -17,7 +17,7 @@ const app = express()
 app.use(express.json())
 app.use('/api/v1/agents', agentsRouter)
 
-const CHAIN_PRIORITY = ['oxachain', 'central', 'bsc', 'ethereum', 'base']
+const CHAIN_PRIORITY = ['central', 'bsc', 'ethereum', 'base']
 
 function row(chain: string, id: number, source = 'chain') {
   return {
@@ -65,7 +65,6 @@ describe('GET /api/v1/agents/:id — 缺省跨链查找', () => {
     // 走跨链分支：按优先级数组排序，参数第二项即优先级
     const [sql, params] = queryMock.mock.calls[0]
     expect(String(sql)).toContain('array_position')
-    expect(String(sql)).not.toContain("chain IN ('oxachain'")
     expect(params).toEqual([2, CHAIN_PRIORITY])
   })
 
@@ -100,7 +99,7 @@ describe('GET /api/v1/agents/:id — 显式 chain', () => {
   })
 
   it('非法 chain 回退跨链分支（不报 400）', async () => {
-    hitAgent(row('oxachain', 2))
+    hitAgent(row('base', 2))
 
     const res = await request(app).get('/api/v1/agents/2?chain=solana')
 

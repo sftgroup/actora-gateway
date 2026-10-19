@@ -5,14 +5,17 @@
 // x402-pay Session Key（仅允许向 Actora payTo 转账、纯 value、限额 maxPerTx/maxTotal、
 // 可撤销），Gateway 经 infraX session-key 引擎自动代签转账 payTo → verifyAndCredit 幂等
 // 入账 ledger（credit sender=sessionAddress）→ 调用方以 sessionAddress 为 payer 重试
-// canAccessAgentOrPay 扣费放行。与预存/agent 自主钱包（MPC）路径并存。
+// canAccessAgentOrPay 扣费放行。与预存路径并存。
 //
-// 依赖 infraX session-key 引擎（projects/session-key，:3500 / rpc-gw.0xainet.top）：
+// ⚠️ 依赖的 infraX session-key 引擎（projects/session-key，原 :3500）已于 2026-10-16
+//    整体下线；旧域名 sk.0xainet.top 不再是 Keel 现役入口。生产应将
+//    SESSION_KEY_SERVER_URL 置空（能力禁用、走人工付款），恢复需改用 Keel 自持
+//    session key（https://keel.codes/v1/wallet/session/create）重新设计：
 //   - 未配置 SESSION_KEY_SERVER_URL → isUserSessionPayerEnabled()=false，a2a-worker 走
 //     现有人工付款（awaiting_payment），行为与现状一致（优雅降级）。
 //   - 转账目标固定为 EOA payTo（config.x402PayTo）：x402-pay 模板禁止 calldata（纯 value
 //     转账），无法触发 escrow 的 deposit()。因此 Session Key 只直转 EOA payTo，经 verify
-//     路径①（native transfer）入账；他人力预存/MPC 走 escrow deposit 路径②，二者并存。
+//     路径①（native transfer）入账；人力预存走 escrow deposit 路径②，二者并存。
 // ---------------------------------------------------------------------------
 
 import { config } from '../config'
@@ -35,7 +38,7 @@ export interface UserX402PaySession {
 
 export function isUserSessionPayerEnabled(): boolean {
   // 兼容 escrow 金库（X402_ESCROW_ADDRESS 可配置）：Session Key 只直转 EOA payTo，
-  // 经 verify native 路径入账；escrow deposit 路径支持人力预存/MPC，二者并存。
+  // 经 verify native 路径入账；escrow deposit 路径支持人力预存，二者并存。
   return Boolean(config.sessionKeyServerUrl && config.x402PayTo)
 }
 

@@ -10,16 +10,17 @@
 import { randomUUID } from 'node:crypto'
 import { Request } from 'express'
 import { createPublicClient, http, parseEventLogs } from 'viem'
-import type { ChainKey } from '@0xinfrax/payments'
+import type { ChainKey, PaymentRequiredBody } from '@0xinfrax/payments'
 import { NATIVE_ASSET, encodeHeader, escrowDepositAbi } from '@0xinfrax/payments'
 import { config } from '../config'
+import { CHAINS, x402ChainKey, x402EscrowFor, type ChainKey as GatewayChainKey } from './chain-config'
 import { log } from './chain-data-reader'
 import { paymentsService } from './payments'
 import { actoraPaymentStore } from './payments-bridge'
 
 /** Resolve which chain x402 payments are verified on. */
 function resolveChain(): ChainKey {
-  return paymentsService.x402?.chain() ?? 'oxachain'
+  return (paymentsService.x402?.chain() as GatewayChainKey | undefined) ?? x402ChainKey()
 }
 
 export function priceWei(): bigint {
@@ -32,10 +33,35 @@ export function paymentRequired(res: { status: (code: number) => any; set: (h: R
   res.set(paymentsService.x402?.paymentRequiredHeaders(resource) ?? {})
 }
 
-/** x402 只在这两条链上结算（其余入参一律归一为 内部测试链，见 routes/x402.ts）。 */
+/**
+ * AX-7/PC-3: 结构化 402 body（前端可直接渲染付款卡片）。
+ * 字段：priceWei / payTo / resource / resumeRef / mode（topup | subscribe）/ network / asset。
+ * `resumeRef` 由宿主传入待付款闭环关联键（如 a2a paymentId）；`mode` 二选一。
+ * 引擎未配置时回落最小 body，保证 402 契约在前端始终可解析。
+ */
+export function paymentRequiredBody(
+  chain: ChainKey,
+  resource?: string,
+  opts?: { resumeRef?: string; mode?: 'topup' | 'subscribe' },
+): PaymentRequiredBody {
+  if (paymentsService.x402) return paymentsService.x402.paymentRequiredBody(resource ?? '', opts, chain)
+  return {
+    priceWei: priceWei().toString(),
+    payTo: config.x402PayTo,
+    resource: resource ?? '',
+    resumeRef: opts?.resumeRef ?? '',
+    mode: opts?.mode ?? 'topup',
+    network: '',
+    asset: NATIVE_ASSET,
+  }
+}
+
+/** x402 / AA escrow 入账所需的链 RPC。未注册链一律拒绝（不回退到其他链）。 */
 const X402_CHAIN_RPC: Record<string, { rpcUrl: string; chainId: number }> = {
-  oxachain: { rpcUrl: config.rpcUrlOxaChain, chainId: config.chainIdOxaChain },
-  sepolia: { rpcUrl: config.rpcUrl, chainId: config.chainId },
+  sepolia: { rpcUrl: CHAINS.sepolia.rpcUrl, chainId: CHAINS.sepolia.chainId },
+  bsc: { rpcUrl: CHAINS.bsc.rpcUrl, chainId: CHAINS.bsc.chainId },
+  ethereum: { rpcUrl: CHAINS.ethereum.rpcUrl, chainId: CHAINS.ethereum.chainId },
+  base: { rpcUrl: CHAINS.base.rpcUrl, chainId: CHAINS.base.chainId },
 }
 
 /**
@@ -57,8 +83,8 @@ const X402_CHAIN_RPC: Record<string, { rpcUrl: string; chainId: number }> = {
  * 套餐价 ≥ X402_PRICE_WEI。
  */
 async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<bigint | null> {
-  const escrow = (config.x402EscrowAddress || config.aaEscrowAddress || '').toLowerCase()
-  const target = X402_CHAIN_RPC[chain] ?? X402_CHAIN_RPC.oxachain
+  const escrow = (x402EscrowFor(chain as GatewayChainKey) || '').toLowerCase()
+  const target = X402_CHAIN_RPC[chain]
   if (!escrow || !target?.rpcUrl) return null
   try {
     const client = createPublicClient({ transport: http(target.rpcUrl) })
@@ -162,7 +188,7 @@ export async function x402Satisfied(req: Request, res: any): Promise<boolean> {
   const identity = (String(req.headers['x-end-user-id'] ?? '') || String((req as any).user?.address ?? '')).toLowerCase()
   if (!identity) {
     paymentRequired(res, chain, String(req.originalUrl))
-    res.json({ error: 'Payment required' })
+    res.json(paymentRequiredBody(chain, String(req.originalUrl)))
     return false
   }
   const balance = await balanceOf(identity)
@@ -173,7 +199,7 @@ export async function x402Satisfied(req: Request, res: any): Promise<boolean> {
   }
   log.info(`x402Guard 402 (identity=${identity || 'unknown'}, balance=${balance.toString()})`)
   paymentRequired(res, chain, String(req.originalUrl))
-  res.json({ error: 'Payment required' })
+  res.json(paymentRequiredBody(chain, String(req.originalUrl)))
   return false
 }
 

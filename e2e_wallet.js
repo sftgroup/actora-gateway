@@ -47,7 +47,7 @@ function log(t, s, d) {
 async function mcp(name, args) {
   const r = await fetch(GW + '/mcp', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { chain: 'oxachain', ...args } } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { chain: 'bsc', ...args } } }),
   });
   return r.json();
 }

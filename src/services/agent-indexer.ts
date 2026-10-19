@@ -26,14 +26,111 @@ function chainProvider(chain: ChainKey): ethers.JsonRpcProvider {
   return new ethers.JsonRpcProvider(CHAINS[chain].rpcUrl)
 }
 
+/**
+ * 注册表实现风格（缓存）：
+ *   - `legacy`  ：历史一代 / 早期 draft（有 `totalAgents` / `getAgentMetadata` 全量视图）
+ *   - `standard`：canonical ERC-8004（无全量视图，owner 走 `ownerOf`，属性逐个 `getMetadata`，
+ *                 ID 由 `Transfer` 日志派生，且为 0-based）
+ * 探测方式：试读 `totalAgents()` —— 成功→legacy、revert→standard。结果按链缓存。
+ */
+type RegistryFlavor = 'legacy' | 'standard'
+const flavorCache = new Map<string, RegistryFlavor>()
+
+/**
+ * 判断错误是否为「合约 revert」（函数不存在 / 调用被拒绝），而非网络 / 传输错误。
+ *
+ * flavor 探测**只在确定 revert 时**才判定为 canonical：否则一次 RPC 限流 / 超时会把
+ * legacy 链（BSC/ETH/Base）误判为 standard → 改用 `Registered` 日志派生（legacy 无该
+ * 事件）→ 读到 0 个 agent 且被永久缓存，直到重启。传输类错误应上抛重试。
+ */
+function isRevertError(err: unknown): boolean {
+  let cur: unknown = err
+  for (let i = 0; i < 6 && cur; i++) {
+    const e = cur as { name?: string; message?: string; cause?: unknown }
+    if (typeof e.name === 'string' && /revert/i.test(e.name)) return true
+    if (typeof e.message === 'string' && /revert/i.test(e.message)) return true
+    cur = e.cause
+  }
+  return false
+}
+
+async function detectFlavor(chain: ChainKey, contract: ethers.Contract): Promise<RegistryFlavor> {
+  const cacheKey = `${chain}:${CHAINS[chain].identityRegistry.toLowerCase()}`
+  const cached = flavorCache.get(cacheKey)
+  if (cached) return cached
+
+  let flavor: RegistryFlavor
+  try {
+    await contract.totalAgents()
+    flavor = 'legacy'
+  } catch (err) {
+    if (!isRevertError(err)) throw err  // 传输错误：不缓存、上抛重试
+    flavor = 'standard'
+  }
+  flavorCache.set(cacheKey, flavor)
+  return flavor
+}
+
+/** canonical 标准注册表没有全量属性视图，只能按这些已知键逐个 `getMetadata`（索引消费的子集）。 */
+const INDEXED_ATTRIBUTE_KEYS = ['name', 'description', 'category', 'tags', 'skills', 'payload_key_id'] as const
+
+/** `bytes` 属性 → 明文：canonical 写入侧 hex 编码 UTF-8；非法字节（如二进制密钥）回退原始 hex。 */
+function decodeAttrValue(v: string): string {
+  if (!v.startsWith('0x')) return v
+  try {
+    const utf8 = Buffer.from(v.slice(2), 'hex').toString('utf8')
+    // Buffer decodes invalid sequences to U+FFFD instead of throwing.
+    return utf8.includes('\uFFFD') ? v : utf8
+  } catch {
+    return v
+  }
+}
+
+/** 读取某 agent 的全部链上属性（legacy 全量视图 / canonical 逐键），失败返回空对象。 */
+async function readAgentAttributes(
+  contract: ethers.Contract,
+  agentId: number,
+  flavor: RegistryFlavor
+): Promise<Record<string, string>> {
+  const attrs: Record<string, string> = {}
+
+  if (flavor === 'legacy') {
+    const attrsRaw = (await contract.getAgentMetadata(agentId).catch(() => null)) as [string, string][] | null
+    for (const entry of attrsRaw ?? []) {
+      if (Array.isArray(entry) && entry.length >= 2) attrs[entry[0]] = decodeAttrValue(entry[1])
+    }
+    return attrs
+  }
+
+  await Promise.all(
+    INDEXED_ATTRIBUTE_KEYS.map(async (key) => {
+      const raw = (await contract.getMetadata(agentId, key).catch(() => null)) as string | null
+      if (raw && raw !== '0x') attrs[key] = decodeAttrValue(raw)
+    })
+  )
+  return attrs
+}
+
 const IDENTITY_ABI = [
   'function tokenURI(uint256 tokenId) view returns (string)',
   'function ownerOf(uint256 tokenId) view returns (address)',
   'function getAgentOwner(uint256 agentId) view returns (address)',
   'function getAgentMetadata(uint256 agentId) view returns ((string,bytes)[] metadata)',
   'function totalAgents() view returns (uint256)',
+  // ── canonical ERC-8004 标准（setAgentURI 系列，erc-8004/erc-8004-contracts）──
+  // 仅在目标链部署的是标准注册表时可用；历史 / 早期 draft 注册表没有这些方法。
+  'function getMetadata(uint256 agentId, string metadataKey) view returns (bytes)',
+  'function setMetadata(uint256 agentId, string metadataKey, bytes metadataValue)',
+  'function setAgentURI(uint256 agentId, string newURI)',
+  'function getAgentWallet(uint256 agentId) view returns (address)',
+  'function setAgentWallet(uint256 agentId, address newWallet, uint256 deadline, bytes signature)',
+  'function unsetAgentWallet(uint256 agentId)',
+  'function isAuthorizedOrOwner(address spender, uint256 agentId) view returns (bool)',
+  'function getVersion() pure returns (string)',
   'event AgentRegistered(uint256 indexed agentId, address indexed creator, string tokenURI)',
   'event Transfer(address indexed from, address indexed to, uint256 indexed tokenId)',
+  'event URIUpdated(uint256 indexed agentId, string newURI, address indexed updatedBy)',
+  'event MetadataSet(uint256 indexed agentId, string indexed indexedMetadataKey, string metadataKey, bytes metadataValue)',
 ]
 
 const SUBSCRIPTION_ABI = [
@@ -135,34 +232,24 @@ export function parseSkillsAttribute(raw: string | null | undefined): ParsedSkil
 /** Fetch one agent from chain and upsert it into the agents table. */
 async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
+  const flavor = await detectFlavor(chain, contract)
 
-  const [owner, tokenURI, attrsRaw] = await Promise.all([
-    contract.getAgentOwner(agentId).catch(() => null),
+  // owner：legacy 用 `getAgentOwner`（与历史行为完全一致）；canonical 无该视图，用 ERC-721
+  // `ownerOf`（不存在时 revert）。二者仅在 NFT 转移后语义不同。
+  // On-chain attributes（metadataPairs written at registration）：legacy 读全量视图
+  // `getAgentMetadata`；canonical 无该视图，按已知键逐个 `getMetadata`。
+  // The Studio publish flow stores name/description/category here because its tokenURI
+  // points to an encrypted IPFS payload (no readable JSON). Raw non-UTF-8 bytes
+  // (e.g. a binary AES key) must not break indexing — decoded leniently.
+  const [owner, tokenURI, attrs] = await Promise.all([
+    (flavor === 'legacy'
+      ? contract.getAgentOwner(agentId)
+      : contract.ownerOf(agentId)
+    ).catch(() => null),
     contract.tokenURI(agentId).catch(() => null),
-    contract.getAgentMetadata(agentId).catch(() => null),
+    readAgentAttributes(contract, agentId, flavor),
   ])
   if (!owner || owner === ZERO_ADDRESS || !tokenURI) return false
-
-  // On-chain attributes (metadataPairs written at registration). The Studio
-  // publish flow stores name/description/category here because its tokenURI
-  // points to an encrypted IPFS payload (no readable JSON). The contract
-  // returns `bytes` values: canonical writers hex-encode UTF-8 text
-  // (stringToHex), but raw non-UTF-8 bytes (e.g. a binary AES key) must not
-  // break indexing — decode leniently (UTF-8, else hex literal).
-  const attrs: Record<string, string> = {}
-  const decodeAttrValue = (v: string): string => {
-    if (!v.startsWith('0x')) return v
-    try {
-      const utf8 = Buffer.from(v.slice(2), 'hex').toString('utf8')
-      // Buffer decodes invalid sequences to U+FFFD instead of throwing.
-      return utf8.includes('\uFFFD') ? v : utf8
-    } catch {
-      return v
-    }
-  }
-  for (const entry of (attrsRaw as [string, string][] | null) ?? []) {
-    if (Array.isArray(entry) && entry.length >= 2) attrs[entry[0]] = decodeAttrValue(entry[1])
-  }
 
   const parsed = parseTokenURIJSON(tokenURI)
   const parsedCategory = typeof parsed?.category === 'string' && parsed.category ? String(parsed.category) : ''
@@ -254,19 +341,38 @@ export async function syncAgentsForChain(chain: ChainKey = DEFAULT_CHAIN): Promi
   const provider = chainProvider(chain)
   const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, provider)
 
-  const total = Number(await contract.totalAgents().catch(() => 0))
-  if (total <= 0) return { synced: 0, total: 0 }
+  const flavor = await detectFlavor(chain, contract)
+
+  // 枚举候选 agentId：
+  //   - legacy  ：`totalAgents()` 计数器 + 1-based 连续 ID 区间
+  //   - standard：无计数器视图 → 由 `Transfer` 日志派生（0-based，含历史销毁的 token）
+  let ids: number[]
+  if (flavor === 'legacy') {
+    const total = Number(await contract.totalAgents().catch(() => 0))
+    if (total <= 0) return { synced: 0, total: 0 }
+    ids = []
+    for (let i = 1; i <= total; i++) ids.push(i)
+  } else {
+    const fromBlock = CHAINS[chain].identitySyncFromBlock
+    const logs = (await contract.queryFilter(contract.filters.Transfer(), fromBlock).catch(() => [])) as readonly ethers.EventLog[]
+    const seen = new Set<number>()
+    for (const log of logs) {
+      const tokenId = log.args?.tokenId
+      if (tokenId !== undefined) seen.add(Number(tokenId))
+    }
+    ids = [...seen].sort((a, b) => a - b)
+  }
+
+  if (ids.length === 0) return { synced: 0, total: 0 }
 
   fullSyncRunning = true
   const batchSize = config.agentsIndexBatchSize
+  const total = ids.length
   let synced = 0
 
   try {
-    for (let batchStart = 1; batchStart <= total; batchStart += batchSize) {
-      const batchIds: number[] = []
-      for (let i = batchStart; i < batchStart + batchSize && i <= total; i++) {
-        batchIds.push(i)
-      }
+    for (let start = 0; start < ids.length; start += batchSize) {
+      const batchIds = ids.slice(start, start + batchSize)
 
       const results = await Promise.allSettled(
         batchIds.map((id) => fetchAndUpsertAgent(id, contract, chain))

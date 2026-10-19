@@ -147,7 +147,7 @@ export class A2APeriodService {
     const periodPriceWei = String(input.periodPriceWei ?? config.periodPriceWei ?? '')
     const periods = Number(input.periods ?? config.periodMaxPeriods ?? 0)
     const asset = String(input.asset ?? ZERO_ADDRESS).toLowerCase()
-    const chain = input.chain ?? 'oxachain'
+    const chain = input.chain ?? 'bsc'
     if (!payer || !txHash || !amountWei) {
       throw new PaymentError('INVALID_INPUT', 'period: payer, txHash and amountWei are required', 400)
     }

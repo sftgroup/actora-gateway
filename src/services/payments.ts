@@ -9,38 +9,35 @@
 import { PaymentsService, PgAuthorizationStore, PgMPPSessionStore } from '@0xinfrax/payments'
 import { config } from '../config'
 import { getPool } from '../lib/db'
-import { x402ChainKey, mppChainKey } from './chain-config'
+import { x402ChainKey, x402EscrowFor, mppChainKey, CHAINS } from './chain-config'
 import { actoraPaymentStore, paymentsBridge } from './payments-bridge'
+
+/** x402 结算链（配置值，非法则回退 bsc）——引擎与其 escrow 地址共用同一判定。 */
+const chain = x402ChainKey()
 
 export const paymentsService = new PaymentsService({
   store: actoraPaymentStore,
   chains: {
     sepolia: {
-      rpcUrl: config.rpcUrl,
+      rpcUrl: CHAINS.sepolia.rpcUrl,
       chainId: config.chainId,
       subscriptionManager: config.subscriptionManager,
     },
-    oxachain: {
-      rpcUrl: config.rpcUrlOxaChain,
-      chainId: config.chainIdOxaChain,
-      subscriptionManager: config.subscriptionManagerOxaChain,
-    },
     // BSC 主网（2026-09-17 市场开通）：订阅访问 on-chain 解析读 BSC SubscriptionManager。
-    // ChainKey 类型未声明 bsc，但引擎按字符串 key 查找配置，运行时支持。
     bsc: {
-      rpcUrl: config.rpcUrlBsc,
+      rpcUrl: CHAINS.bsc.rpcUrl,
       chainId: config.chainIdBsc,
       subscriptionManager: config.subscriptionManagerBsc,
     },
     // Ethereum / Base 主网（2026-10-02 开通）：用户发布与订阅改走自己钱包所在的链，
     // 这两条作为对外市场链，需在此注册才能校验/结算其订阅。
     ethereum: {
-      rpcUrl: config.rpcUrlEthereum,
+      rpcUrl: CHAINS.ethereum.rpcUrl,
       chainId: config.chainIdEthereum,
       subscriptionManager: config.subscriptionManagerEthereum,
     },
     base: {
-      rpcUrl: config.rpcUrlBase,
+      rpcUrl: CHAINS.base.rpcUrl,
       chainId: config.chainIdBase,
       subscriptionManager: config.subscriptionManagerBase,
     },
@@ -60,10 +57,10 @@ export const paymentsService = new PaymentsService({
     chain: x402ChainKey(),
     // OE-5 escrow（金库托管）：@0xinfrax/payments ≥0.1.4（AX-1 服务层透传已修复）。
     // 配置后 verify 双路径兼容：native 直转 payTo 仍可入账；资金优先经 InfraXEscrow
-    // 托管（tx.to==escrow + Deposited 事件）。生产 escrow proxy：0x8Bf8Ff…（内部测试链）。
-    escrow: config.x402EscrowAddress ? { address: config.x402EscrowAddress } : undefined,
+    // 托管（tx.to==escrow + Deposited 事件）。地址按 x402 结算链取（未配置则该链只走 EOA 直转）。
+    escrow: x402EscrowFor(chain) ? { address: x402EscrowFor(chain) } : undefined,
     // P3 形状变更（payments 0.2.2）：`stablecoin` 单对象 → `stablecoins` **数组**
-    // （一链可多币，各币自带 priceWei / chain）。网关目前只配 内部测试链 单币。
+    // （一链可多币，各币自带 priceWei / chain）。网关目前按结算链配单币。
     stablecoins:
       config.stablecoinEnabled && config.stablecoinAsset
         ? [

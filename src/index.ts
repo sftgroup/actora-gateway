@@ -9,6 +9,7 @@ import rateLimit from 'express-rate-limit'
 import { ethers } from 'ethers'
 import { config } from './config'
 import { getPool, closePool } from './lib/db'
+import { CHAINS } from './services/chain-config'
 import { getChallenge, verifyChallenge, authMiddleware, getApiKey, apiKeyAuth } from './middleware/auth'
 import { tenantRateLimiter } from './middleware/rate-limiter'
 import { globalErrorHandler } from './middleware/error-handler'
@@ -22,12 +23,12 @@ import channelRouter from './routes/channel'
 import developerRouter from './routes/developer'
 import fiatRouter from './routes/fiat'
 import x402Router from './routes/x402'
+import paymentRouter from './routes/payment'
 import internalOrchestrateRouter from './routes/internal-orchestrate'
 import internalTaskBillingRouter from './routes/internal-task-billing'
 import paymentsRouter from './routes/payments'
 import a2aRouter from './routes/a2a'
 import adminRouter from './routes/admin'
-import agentPayersRouter from './routes/agent-payers'
 import agentRunsRouter from './routes/agent-runs'
 import chatTasksRouter from './routes/chat-tasks'
 import tracesRouter from './routes/traces'
@@ -35,10 +36,10 @@ import skillsRouter from './routes/skills'
 import agentMcpRouter from './routes/agent-mcp'
 import schedulesRouter from './routes/schedules'
 import billingRouter from './routes/billing'
-import agentWalletsRouter from './routes/agent-wallets'
 import agentsCentralRouter from './routes/agents-central'
 import agentPayloadKeysRouter from './routes/agent-payload-keys'
 import autoRenewRouter from './routes/auto-renew'
+import bundlerRouter from './routes/bundler'
 import { startBackgroundJobs, stopBackgroundJobs } from './services/background-jobs'
 
 const app = express()
@@ -90,7 +91,7 @@ app.get('/api/v1/health', async (_req, res) => {
   }
 
   const [block, poolResult, autoRenewResult] = await Promise.allSettled([
-    new ethers.JsonRpcProvider(config.rpcUrlOxaChain).getBlockNumber(),
+    new ethers.JsonRpcProvider(CHAINS.bsc.rpcUrl).getBlockNumber(),
     getPool().query('SELECT COUNT(*) AS total, MAX(synced_at) AS last_sync FROM agents'),
     import('./services/aa-autorenew').then((m) => m.getAutoRenewStats()),
   ])
@@ -115,11 +116,6 @@ app.use('/mcp', mcpRouter)
 
 // ── Admin API (protected by admin key, not wallet auth) ──────────────────
 
-// Agent Payer（组合鉴权：平台 ADMIN_KEY 或租户 API Key + agent 归属）须先于
-// adminRouter 挂载——adminRouter 根级 router.use(adminAuth) 会拦截并 401 掉
-// 所有 /api/v1/admin/* 请求，路径不匹配也无法透传到后续挂载。
-
-app.use('/api/v1/admin/agent-payers', agentPayersRouter)
 app.use('/api/v1/admin', adminRouter)
 
 // ── Auth routes (public) ──────────────────────────────────────────────────
@@ -155,6 +151,10 @@ app.use('/api/v1/fiat', fiatRouter)
 
 app.use('/api/v1/x402', x402Router)
 
+// ── Keel payment contract v1 (self-hosted engine, verifyOnly) ──────────────
+
+app.use('/api/v1/payment', paymentRouter)
+
 // ── Unified payments endpoint (P5): one transport for every rail ───────────
 // Auth is public by default (payment security rests on on-chain credentials).
 
@@ -177,6 +177,11 @@ app.use('/api/v1/skills', skillsRouter)
 // ── A2A Task Results API (public, SDK daemon queries this) ────────────────
 
 app.use('/api/v1/a2a', a2aRouter)
+
+// ── Standard ERC-4337 Bundler RPC proxy (public; server holds sk_wallet_*) ─
+// 移动端 / Web 不能内置 Keel wallet key，统一经此转发；方法白名单见 routes/bundler.ts。
+
+app.use('/bundler', bundlerRouter)
 
 // Agent sync (public, for cron)
 app.post('/api/v1/agents-sync', async (_req, res, next) => {
@@ -220,8 +225,6 @@ api.use('/traces', tracesRouter)
 api.use('/', chatTasksRouter)
 // User scheduled tasks (R10) — triggers chat tasks automatically.
 api.use('/schedules', schedulesRouter)
-// C-4 用户侧 Agent MPC 钱包管理（access_token，绑定/解锁/解绑自有 agent 的支付钱包）
-api.use('/billing/agent-wallets', agentWalletsRouter)
 // B-end billing (R19.7 companion): balance query for tenant / end-user wallets.
 api.use('/billing', billingRouter)
 // ERC-4337 auto-renew (t9): enable/confirm/disable/status for on-chain subscriptions.

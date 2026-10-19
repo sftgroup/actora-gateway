@@ -30,7 +30,9 @@ vi.mock('../src/config', () => ({
     aaAutoRenewEnabled: true,
     aaRelayUrl: 'http://relay.test:9131',
     aaRelayApiKey: 'test-key',
-    aaRelayChain: 'oxachain',
+    aaRelayChain: 'bsc',
+    x402Chain: 'bsc',
+    aaRelayEscrowBsc: '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
     aaAutoRenewIntervalSec: 3600,
     aaAutoRenewWindowSec: 86400,
     aaAutoRenewSessionDays: 730,
@@ -50,14 +52,12 @@ vi.mock('../src/config', () => ({
     aaMaxFeePerGasGweiBase: '',
     aaRelay402Retries: 2,
     aaRelay402BackoffSec: 30,
+    // 广播通道：默认 legacy（既有用例按私有 /v1/wallet/session/userops 断言），
+    // standard 用例在用例内切换。
+    aaBundlerMode: 'legacy' as 'standard' | 'legacy',
+    aaBundlerUrl: 'https://keel.test',
+    aaBundlerApiKey: 'sk_wallet_test',
     aaDeployerPrivateKey: '',
-    chainIdOxaChain: 19505,
-    rpcUrlOxaChain: 'https://rpc-oxa.0xainet.top',
-    aaEntryPointOxaChain: '0x97e4cddcffeaf4580bc6315fee512f2b2d82798a',
-    aaKernelFactoryOxaChain: '0xf8abe4510a6810d5ef26aa3222c0f63d32b757d1',
-    aaKernelImplementationOxaChain: '0x5131d75af2126eba05edbb6bc24902c42d1b52b4',
-    aaEcdsaValidatorOxaChain: '0xb0d4f548e022b8a9d5b454ffb7f327ee2afeb16c',
-    aaSessionModuleOxaChain: '0xfbbca78d2d7d08c1163aa57a0056973ef4fd8c74',
     // BSC / ETHEREUM 已配 AA 栈（BASE 刻意留空 —— 供「未部署链 → 422」用例）
     aaStackBsc: {
       entryPoint: '0x0000000071727de22e5e9d8baf0edac6f37da032',
@@ -80,7 +80,7 @@ vi.mock('../src/config', () => ({
     rpcUrlEthereum: 'https://rpc-eth.test',
     chainIdBase: 8453,
     rpcUrlBase: 'https://rpc-base.test',
-    subscriptionManagerOxaChain: '0x1234567890123456789012345678901234567890',
+    subscriptionManagerBsc: '0x1234567890123456789012345678901234567890',
     masterEncryptionKey: 'test-encryption-key-0000000000000000',
   },
 }))
@@ -134,6 +134,18 @@ vi.mock('@0xinfrax/aa-sdk', () => ({
     aaState.sessionCall = call
     return { sender: '0x' + '00'.repeat(20), nonce: 0n, callData: '0x', signature: '0x' }
   }),
+  // 标准 Bundler RPC：UserOp → JSON-RPC 字段（bigint 转 hex 由真实 SDK 负责，这里给可序列化形状）
+  userOpToRpc: vi.fn((op: any) => ({
+    sender: op?.sender,
+    nonce: '0x0',
+    callData: op?.callData ?? '0x',
+    callGasLimit: '0x0',
+    verificationGasLimit: '0x0',
+    preVerificationGas: '0x0',
+    maxFeePerGas: '0x0',
+    maxPriorityFeePerGas: '0x0',
+    signature: op?.signature ?? '0x',
+  })),
   buildDisableSessionUserOp: vi.fn(async ({ account, sessionId, gas }) => ({
     op: {
       sender: account,
@@ -171,6 +183,7 @@ import {
 import {
   AA_KERNEL_VERSION,
   AA_SESSION_SIG_MODE,
+  BundlerRpcError,
   ERC20_APPROVE_SELECTOR,
   SUBSCRIBE_SELECTOR,
   applyFeeCap,
@@ -287,17 +300,17 @@ describe('resolveCurrentSubscription — 双归属解析 + 指针前移', () => 
     expect(fallbackQuery?.params).toEqual([EOA, ACCOUNT, 1, 'base'])
   })
 
-  it('默认链为 oxachain（既有调用方未传 chain 时行为不变）', async () => {
+  it('默认链为 bsc（既有调用方未传 chain 时的生产默认）', async () => {
     mockQueries({ pointer: [subRow(10, 1)] })
     await resolveCurrentSubscription(EOA, 1, ACCOUNT, 10)
-    expect(chainSubsQueries()[0]?.params).toEqual([10, 'oxachain'])
+    expect(chainSubsQueries()[0]?.params).toEqual([10, 'bsc'])
   })
 })
 
 describe('resolveAutoRenewChain — 链能力门禁', () => {
-  it('未传 chain → oxachain（兼容既有客户端）', () => {
-    expect(resolveAutoRenewChain()).toBe('oxachain')
-    expect(resolveAutoRenewChain(undefined)).toBe('oxachain')
+  it('未传 chain → bsc（生产默认链）', () => {
+    expect(resolveAutoRenewChain()).toBe('bsc')
+    expect(resolveAutoRenewChain(undefined)).toBe('bsc')
   })
 
   it('未知链 → 400（不做静默回退）', () => {
@@ -312,7 +325,7 @@ describe('resolveAutoRenewChain — 链能力门禁', () => {
     expect(err.status).toBe(400)
   })
 
-  it('未部署 AA 栈的链（base）→ 422，绝不回退 OxaChain', () => {
+  it('未部署 AA 栈的链（base）→ 422，绝不回退默认链', () => {
     const err = (() => {
       try {
         resolveAutoRenewChain('base')
@@ -325,28 +338,27 @@ describe('resolveAutoRenewChain — 链能力门禁', () => {
     expect(err.message).toContain('base')
   })
 
-  it('已部署 AA 栈的链（oxachain）→ 通过', () => {
-    expect(resolveAutoRenewChain('oxachain')).toBe('oxachain')
+  it('已部署 AA 栈的链（bsc）→ 通过', () => {
+    expect(resolveAutoRenewChain('bsc')).toBe('bsc')
   })
 })
 
 describe('relayServiceFeeWeiFor — 逐链服务费预检阈值', () => {
-  /** 全局缺省 = OxaChain 现网实测单次预扣（0.00246 OXA） */
+  /** 全局缺省 = 服务费预检兜底值 */
   const GLOBAL = 2460000000000000n
 
   it('未配置按链阈值 → 三链均回退全局值', () => {
-    expect(relayServiceFeeWeiFor('oxachain')).toBe(GLOBAL)
     expect(relayServiceFeeWeiFor('bsc')).toBe(GLOBAL)
     expect(relayServiceFeeWeiFor('ethereum')).toBe(GLOBAL)
     expect(relayServiceFeeWeiFor('base')).toBe(GLOBAL)
   })
 
-  it('配置按链阈值 → 只影响该链（ETH 主网 gas 高，不能沿用 OXA 数值）', () => {
+  it('配置按链阈值 → 只影响该链（ETH 主网 gas 高，不能沿用低 gas 链数值）', () => {
     config.aaRelayServiceFeeEthereumWei = '20000000000000000'
     try {
       expect(relayServiceFeeWeiFor('ethereum')).toBe(20000000000000000n)
       expect(relayServiceFeeWeiFor('bsc')).toBe(GLOBAL)
-      expect(relayServiceFeeWeiFor('oxachain')).toBe(GLOBAL)
+      expect(relayServiceFeeWeiFor('base')).toBe(GLOBAL)
     } finally {
       config.aaRelayServiceFeeEthereumWei = ''
     }
@@ -354,10 +366,6 @@ describe('relayServiceFeeWeiFor — 逐链服务费预检阈值', () => {
 })
 
 describe('AA_KERNEL_VERSION — 按链 Kernel v3 实现版本', () => {
-  it('OxaChain 链上实现为 v3.0-beta（initialize 4 参数）', () => {
-    expect(AA_KERNEL_VERSION.oxachain).toBe('0.3.0-beta')
-  })
-
   it('BSC / ETH / BASE 走缺省 0.3.1（initialize 5 参数）', () => {
     expect(AA_KERNEL_VERSION.bsc).toBe('0.3.1')
     expect(AA_KERNEL_VERSION.ethereum).toBe('0.3.1')
@@ -366,10 +374,6 @@ describe('AA_KERNEL_VERSION — 按链 Kernel v3 实现版本', () => {
 })
 
 describe('AA_SESSION_SIG_MODE — 按链 session 签名契约（配错 → 恒 AA24）', () => {
-  it('OxaChain 链上模块存权限数组 → onchain（既有链行为不变）', () => {
-    expect(AA_SESSION_SIG_MODE.oxachain).toBe('onchain')
-  })
-
   it('BSC / ETH / BASE 自研模块只存 permissionsHash → payload', () => {
     expect(AA_SESSION_SIG_MODE.bsc).toBe('payload')
     expect(AA_SESSION_SIG_MODE.ethereum).toBe('payload')
@@ -387,13 +391,7 @@ describe('getAaChainConfig — 按链 chainConfig 装配', () => {
     }
   })
 
-  it('OxaChain：0.3.0-beta + onchain', () => {
-    const cfg = getAaChainConfig('oxachain')
-    expect(cfg.kernelVersion).toBe('0.3.0-beta')
-    expect(cfg.sessionSigMode).toBe('onchain')
-  })
-
-  it('未配 AA 栈的链（base）→ 抛错（不静默回退 OxaChain）', () => {
+  it('未配 AA 栈的链（base）→ 抛错（不静默回退默认链）', () => {
     expect(() => getAaChainConfig('base')).toThrow(/base/)
   })
 })
@@ -405,8 +403,7 @@ describe('maxFeePerGasCapWei — 逐链 gas 上限读取', () => {
     config.aaMaxFeePerGasGweiBase = ''
   })
 
-  it('未配置 → null（不设上限，OxaChain 现状）', () => {
-    expect(maxFeePerGasCapWei('oxachain')).toBeNull()
+  it('未配置 → null（不设上限）', () => {
     expect(maxFeePerGasCapWei('bsc')).toBeNull()
     expect(maxFeePerGasCapWei('ethereum')).toBeNull()
     expect(maxFeePerGasCapWei('base')).toBeNull()
@@ -484,6 +481,66 @@ describe('submitUserOp — 402 预扣失败退避重试', () => {
       .catch((e: Error & { status?: number }) => e)
     expect((err as any).status).toBe(500)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('submitUserOp — 标准 Bundler RPC（AA_BUNDLER_MODE=standard）', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    config.aaBundlerMode = 'legacy'
+  })
+
+  const HASH = '0x' + 'ab'.repeat(32)
+  const rpcOk = (result: unknown) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ jsonrpc: '2.0', id: 1, result }),
+  })
+
+  it('eth_sendUserOperation 立即返回 hash → 轮询收据 confirmed（Bearer sk_wallet_*）', async () => {
+    config.aaBundlerMode = 'standard'
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(rpcOk(HASH))
+      .mockResolvedValueOnce(rpcOk({ userOpHash: HASH, success: true, receipt: { status: '0x1' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const r = await submitUserOp(
+      { sender: ACCOUNT, callData: '0xdead', signature: '0xbeef' },
+      { chain: 'bsc', pollIntervalMs: 0 },
+    )
+    expect(r).toMatchObject({ userOpHash: HASH, status: 'confirmed' })
+    const [url, init] = fetchMock.mock.calls[0] as [string, { headers: Record<string, string>; body: string }]
+    expect(String(url)).toBe('https://keel.test/v1/bundler/bsc')
+    expect(init.headers.authorization).toBe('Bearer sk_wallet_test')
+    const body = JSON.parse(init.body)
+    expect(body).toMatchObject({ jsonrpc: '2.0', method: 'eth_sendUserOperation' })
+    // EntryPoint v0.7（按链配置，不信任客户端任意值）
+    expect(body.params[1]).toBe('0x0000000071727de22e5e9d8baf0edac6f37da032')
+    expect(String(fetchMock.mock.calls[1][0])).toBe('https://keel.test/v1/bundler/bsc')
+  })
+
+  it('余额不足（HTTP 200 + error.data.httpStatus=402）→ BundlerRpcError 且**不重试**', async () => {
+    config.aaBundlerMode = 'standard'
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        jsonrpc: '2.0',
+        id: 1,
+        error: {
+          code: -32500,
+          message: 'insufficient balance',
+          data: { code: 'INSUFFICIENT_BALANCE', httpStatus: 402 },
+        },
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const err = await submitUserOp(
+      { sender: ACCOUNT, callData: '0x', signature: '0x' },
+      { chain: 'bsc', pollIntervalMs: 0 },
+    ).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(BundlerRpcError)
+    expect((err as BundlerRpcError).isInsufficientFunds).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(1) // 与 legacy 的 402 退避重试语义相反
   })
 })
 
@@ -592,7 +649,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
   it('未进入提前告警窗口（距到期 > aheadSec）→ 不巡检返回 null', async () => {
     // expires_at = now + 10 天 > aheadSec（3 天）→ 未进入窗口
     mockQueries({ pointer: [subRow(10, 1, { expires_at: Math.floor(Date.now() / 1000) + 10 * 86400 })] })
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'bsc')
     expect(r).toBeNull()
     expect(queryMock.mock.calls.filter(c => typeof c[0] === 'string' && (c[0] as string).includes('last_funding_alert_at')).length).toBe(0)
   })
@@ -600,16 +657,16 @@ describe('watchFunding — e4 余额不足提前告警', () => {
   it('已进入续订窗口（到期前 windowSec 内）→ 跳过巡检交给 renewOne', async () => {
     // expires_at = now + 6 小时 < windowSec（1 天）→ 已进入续订窗口
     mockQueries({ pointer: [subRow(10, 1, { expires_at: Math.floor(Date.now() / 1000) + 6 * 3600 })] })
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'bsc')
     expect(r).toBeNull()
   })
 
   it('进入提前窗口且资金充足 → 不告警（shortages 空）', async () => {
     mockQueries({ pointer: [subRow(10, 1, { expires_at: Math.floor(Date.now() / 1000) + 2 * 86400 })] })
-    fundingMock.native = BigInt('20000000000000000') // 0.02 OXA > 订阅费 0.001
+    fundingMock.native = BigInt('20000000000000000') // 0.02 BNB > 订阅费 0.001
     fundingMock.epDeposit = BigInt('20000000000000000')
-    fundingMock.escrow = BigInt('10000000000000000') // 0.01 OXA > 2×服务费(0.00492)
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
+    fundingMock.escrow = BigInt('10000000000000000') // 0.01 BNB > 2×服务费(0.00492)
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'bsc')
     expect(r).toEqual({ alerted: false, shortages: [] })
   })
 
@@ -618,7 +675,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
     // funding 全 0：escrow / native 均不足
     const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 })) as any
     vi.stubGlobal('fetch', fetchSpy)
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'bsc')
     expect(r?.alerted).toBe(true)
     expect(r?.shortages.length).toBeGreaterThan(0)
     // 未配置 AA_ALERT_WEBHOOK_URL → sendAlert 仅 log.error，不走 fetch
@@ -640,7 +697,7 @@ describe('watchFunding — e4 余额不足提前告警', () => {
     })
     const fetchSpy = vi.fn(async () => ({ ok: true, status: 200 })) as any
     vi.stubGlobal('fetch', fetchSpy)
-    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'oxachain')
+    const r = await watchFunding(regRow(), Math.floor(Date.now() / 1000), 'bsc')
     expect(r?.alerted).toBe(false) // 已节流，不发送
     expect(fetchSpy).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
@@ -724,9 +781,9 @@ describe('revokeAutoRenew — 链上撤销守卫', () => {
     expect(aaSdk.buildDisableSessionUserOp).toHaveBeenCalledWith(
       expect.objectContaining({ account: ACCOUNT, sessionId: expect.any(String), gas: expect.any(Object) }),
     )
-    // 对齐 infraX 会话接口：撤销走 POST /v1/session/revoke（submitSignedOp 统一流程）
+    // 对齐 infraX 会话接口：撤销走 POST /v1/wallet/session/revoke（submitSignedOp 统一流程）
     const [url, init] = fetchSpy.mock.calls[0] as [string, { body: string }]
-    expect(String(url)).toContain('/v1/session/revoke')
+    expect(String(url)).toContain('/v1/wallet/session/revoke')
     const body = JSON.parse(init.body)
     expect(body.account).toBe(ACCOUNT)
     expect(body.owner).toBe(EOA) // 撤销以用户 EOA（session owner）签名提交
@@ -753,7 +810,7 @@ describe('revokeAutoRenew — 链上撤销守卫', () => {
 // ⇒ 形态只能是「enable 时一次性 approve(price × N)，续订期单笔 subscribe 且 value = 0」。
 const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000'
-/** config.subscriptionManagerOxaChain */
+/** config.subscriptionManagerBsc */
 const SM = '0x1234567890123456789012345678901234567890'
 const APPROVE_ABI = parseAbi(['function approve(address spender, uint256 amount) returns (bool)'])
 const SUBSCRIBE_ABI_T = parseAbi(['function subscribe(uint256 planId) payable'])
@@ -787,14 +844,14 @@ describe('轨 A — isTokenPlan / erc20ApproveCap', () => {
 
 describe('轨 A — enableCallFor：ENABLE-mode 那笔唯一调用', () => {
   it('原生币计划 → SubscriptionManager.owner()（历史口径不变）', () => {
-    const c = enableCallFor('oxachain', ZERO_ADDR, 1_000_000n)
+    const c = enableCallFor('bsc', ZERO_ADDR, 1_000_000n)
     expect(c.target.toLowerCase()).toBe(SM)
     expect(c.value).toBe(0n)
     expect(c.data).toBe('0x8da5cb5b') // owner() selector
   })
 
   it('ERC-20 计划 → token.approve(SM, price × N)（一次性授信）', () => {
-    const c = enableCallFor('oxachain', USDC, 1_000_000n)
+    const c = enableCallFor('bsc', USDC, 1_000_000n)
     expect(c.target).toBe(USDC.toLowerCase()) // 调用目标必须是 token 合约本身，否则 tokenLimits 不生效
     expect(c.value).toBe(0n)
     const { functionName, args } = decodeFunctionData({ abi: APPROVE_ABI, data: c.data })
@@ -804,7 +861,7 @@ describe('轨 A — enableCallFor：ENABLE-mode 那笔唯一调用', () => {
   })
 
   it('同一入参 → 同一 callData（enable 与 confirm 必须逐字节一致，否则 digest 409）', () => {
-    expect(enableCallFor('oxachain', USDC, 5n).data).toBe(enableCallFor('oxachain', USDC, 5n).data)
+    expect(enableCallFor('bsc', USDC, 5n).data).toBe(enableCallFor('bsc', USDC, 5n).data)
   })
 })
 
@@ -820,19 +877,24 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   const sessionFetch = () => {
-    const spy = vi.fn(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        code: 0,
-        data: {
-          accountAddress: ACCOUNT,
-          sessionId: '0x' + 'dd'.repeat(32),
-          signer: '0x' + 'cc'.repeat(20),
-          sessionKey: '0x' + '11'.repeat(32),
-        },
-      }),
-    }))
+    // 自持模式：relay 必须回显客户端传入的 signer 地址（否则网关显式抛错）
+    const spy = vi.fn(async (_url: string, init?: { body?: string }) => {
+      const req = init?.body ? JSON.parse(init.body) : {}
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          code: 0,
+          data: {
+            accountAddress: ACCOUNT,
+            sessionId: '0x' + 'dd'.repeat(32),
+            signer: req.signer,
+            sessionKey: null,
+            keyCustody: 'client',
+          },
+        }),
+      }
+    })
     vi.stubGlobal('fetch', spy)
     return spy
   }
@@ -849,7 +911,7 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planId: 1,
       subscriptionId: 10,
       planPriceWei: '1000000',
-      chain: 'oxachain',
+      chain: 'bsc',
     })
     expect(r.digest).toBe('0x' + 'ee'.repeat(32))
     const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
@@ -868,6 +930,10 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
     // ENABLE-mode 执行的那一笔 = approve(SM, price × N)
     expect(aaState.benignCall.target).toBe(USDC.toLowerCase())
     expect(decodeFunctionData({ abi: APPROVE_ABI, data: aaState.benignCall.data }).args[1]).toBe(366_000_000n)
+    // ④ session key 自持：走 canonical 路径，且只传 signer 地址（私钥不出网关）
+    const [reqUrl, reqInit] = fetchSpy.mock.calls[0] as [string, { body: string }]
+    expect(String(reqUrl)).toContain('/v1/wallet/session')
+    expect(JSON.parse(reqInit.body).signer).toMatch(/^0x[0-9a-fA-F]{40}$/)
   })
 
   it('chain 轨道原生币计划 → 策略保持历史两条权限（owner() 良性调用）', async () => {
@@ -882,7 +948,7 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planId: 1,
       subscriptionId: 10,
       planPriceWei: '1000000000000000',
-      chain: 'oxachain',
+      chain: 'bsc',
     })
     const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
     expect(permissions[0].selectors).toEqual([SUBSCRIBE_SELECTOR])
@@ -904,7 +970,7 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planId: 1,
       subscriptionId: 10,
       rail: 'x402',
-      chain: 'oxachain',
+      chain: 'bsc',
     }).catch((e: Error & { status?: number }) => e)
     expect(err.status).toBe(422)
     expect(err.message).toContain('only supported on the chain rail')
@@ -926,7 +992,7 @@ describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pu
     subscriber: EOA,
     agent_id: 1,
     plan_id: 1,
-    chain: 'oxachain',
+    chain: 'bsc',
     rail,
     account_address: ACCOUNT,
     session_id: '0x' + 'dd'.repeat(32),

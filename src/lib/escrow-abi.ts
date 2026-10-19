@@ -11,17 +11,6 @@ export const escrowDepositAbi = [
   'event Deposited(address indexed user, uint256 amount, address token)',
 ] as const
 
-/** IInfraXEscrow.deposit() 函数面（MPC contractWrite / 前端充值调用）。 */
-export const escrowDepositFunctionAbi = [
-  {
-    name: 'deposit',
-    type: 'function',
-    stateMutability: 'payable' as const,
-    inputs: [],
-    outputs: [],
-  },
-] as const
-
 /** IInfraXEscrow 最小只读面（对账 / 链上余额锚查询）。 */
 export const escrowReadAbi = [
   'function balanceOf(address user) external view returns (uint256)',

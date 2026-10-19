@@ -342,9 +342,9 @@ router.get('/system', async (_req: Request, res: Response) => {
       pool.query('SELECT COUNT(*) AS total, MAX(synced_at) AS last_sync FROM agents'),
       pool.query('SELECT COUNT(*) AS total FROM subscription_plans'),
     ])
-    const [sepoliaBlock, oxaBlock, convProbe, feProbe] = await Promise.all([
+    const [sepoliaBlock, bscBlock, convProbe, feProbe] = await Promise.all([
       chainDataReader.getBlockNumber('sepolia').catch(() => null),
-      chainDataReader.getBlockNumber('oxachain').catch(() => null),
+      chainDataReader.getBlockNumber('bsc').catch(() => null),
       probe(`${config.conversationServiceUrl}/health`),
       probe(process.env.FRONTEND_URL || 'http://127.0.0.1:3100'),
     ])
@@ -363,7 +363,7 @@ router.get('/system', async (_req: Request, res: Response) => {
       },
       chains: {
         sepolia: { chainId: config.chainId, blockNumber: sepoliaBlock },
-        oxachain: { chainId: config.chainIdOxaChain, blockNumber: oxaBlock },
+        bsc: { chainId: config.chainIdBsc, blockNumber: bscBlock },
       },
       time: new Date().toISOString(),
     })
@@ -376,8 +376,6 @@ router.get('/system', async (_req: Request, res: Response) => {
 // ── Sub-routers (R7 split) ─────────────────────────────────────────────────
 // Auth is enforced above via router.use(adminAuth), so the sub-routers run
 // only after the admin key is verified.
-// ── Agent Payer（agent MPC 钱包管理）已拆分至 ./agent-payers（路由级组合鉴权：
-//    平台 ADMIN_KEY 或租户 API Key + agent 归属校验），见 agentPayerAuth。
 router.use(financeRouter)
 router.use(partnersRouter)
 

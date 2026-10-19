@@ -17,6 +17,7 @@ import { getPool } from '../lib/db'
 import { config } from '../config'
 import { sendAlert } from '../lib/alert'
 import { log } from './chain-data-reader'
+import { CHAINS } from './chain-config'
 
 /** 计费相关事件面（只同步 charged/refunded，deposited/withdrawn 不参与对账） */
 const chargeEventAbi = [
@@ -77,7 +78,7 @@ export interface EscrowReconcileResult {
 /** 增量同步 escrow Charged/Refunded 事件到 aa_escrow_events（幂等，tx+log 唯一） */
 export async function syncEscrowEvents(): Promise<EscrowSyncResult> {
   const pool = getPool()
-  const client = createPublicClient({ transport: http(config.rpcUrlOxaChain) })
+  const client = createPublicClient({ transport: http(CHAINS.bsc.rpcUrl) })
   const head = Number(await client.getBlockNumber())
   const { rows } = await pool.query(`SELECT last_block FROM aa_escrow_sync WHERE id = 1`)
   const lastBlock = Number(rows[0]?.last_block ?? 0)
@@ -90,7 +91,7 @@ export async function syncEscrowEvents(): Promise<EscrowSyncResult> {
   let synced = 0
   if (from <= to) {
     const logs = await client.getLogs({
-      address: config.aaEscrowAddress as Address,
+      address: config.aaRelayEscrowBsc as Address,
       events: chargeEventAbi,
       fromBlock: BigInt(from),
       toBlock: BigInt(to),
@@ -106,7 +107,7 @@ export async function syncEscrowEvents(): Promise<EscrowSyncResult> {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (tx_hash, log_index) DO NOTHING`,
         [
-          config.chainIdOxaChain,
+          config.chainIdBsc,
           Number(l.blockNumber),
           l.transactionHash,
           l.logIndex,
@@ -138,7 +139,7 @@ export async function syncEscrowEvents(): Promise<EscrowSyncResult> {
  */
 export async function runEscrowReconciliation(): Promise<EscrowReconcileResult> {
   const result: EscrowReconcileResult = {
-    enabled: Boolean(config.aaAutoRenewEnabled && config.aaEscrowAddress && config.rpcUrlOxaChain),
+    enabled: Boolean(config.aaAutoRenewEnabled && config.aaRelayEscrowBsc && CHAINS.bsc.rpcUrl),
     caughtUp: false,
     lastBlock: 0,
     headBlock: 0,

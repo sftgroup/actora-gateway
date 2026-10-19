@@ -34,9 +34,12 @@ import {
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { encryptApiKey, decryptApiKey } from '../lib/crypto'
+import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { log } from './chain-data-reader'
+import { x402ChainKey } from './chain-config'
 import {
+  AA_CHAINS,
   AA_GAS,
   AA_RELAY_PRODUCT,
   ERC20_APPROVE_SELECTOR,
@@ -68,20 +71,20 @@ import {
 /** 续订轨道：chain = 链上 SubscriptionManager；x402 = escrow 充值 + 链下记账 */
 export type AutoRenewRail = 'chain' | 'x402'
 
-/** 默认续订链（既有客户端未传 chain 时的兼容值；行为与历史一致）。 */
-export const DEFAULT_AA_CHAIN: AaChain = 'oxachain'
+/** 默认续订链（既有客户端未传 chain 时的兼容值）。 */
+export const DEFAULT_AA_CHAIN: AaChain = 'bsc'
 
 /**
  * 解析并校验目标链：
  *   ① 必须是已知链（AA_CHAINS）；
  *   ② 必须已部署 AA 栈（EntryPoint/Kernel/validator/session module 齐全）。
- * 任一不满足 → 422 明确报错，**绝不回退到 内部测试链** —— 否则会在错误的链上
+ * 任一不满足 → 422 明确报错，**绝不回退到其他链** —— 否则会在错误的链上
  * 发起 UserOp / 按错误的链计费（多链下 subscription_id / plan_id 只在链内唯一）。
  */
 export function resolveAutoRenewChain(chain?: string): AaChain {
   const c = chain ?? DEFAULT_AA_CHAIN
   if (!isAaChain(c)) {
-    const err = new Error(`chain must be one of oxachain/bsc/ethereum/base (got '${c}')`) as Error & {
+    const err = new Error(`chain must be one of ${AA_CHAINS.join('/')} (got '${c}')`) as Error & {
       status?: number
     }
     err.status = 400
@@ -230,7 +233,7 @@ export async function revokeAutoRenew(p: {
   planId: number
   disableUserOpHash: string
   ownerSignature: string
-  /** 目标链（缺省 内部测试链） */
+  /** 目标链（缺省 BSC） */
   chain?: string
   /** L12 残留兜底：登记表行被清空时由调用方回传 enable 响应里的 accountAddress/disableSessionId */
   accountAddress?: string
@@ -261,11 +264,11 @@ export async function revokeAutoRenew(p: {
     err.status = 409
     throw err
   }
-  // 对齐 infraX 2026-08-20 会话接口：撤销上链走 POST /v1/session/revoke
+  // 对齐 infraX 2026-08-20 会话接口：撤销上链走 POST /v1/wallet/session/revoke
   // （submitSignedOp 统一流程：owner 派生账户校验 + 签名校验 + userOpHash 一致性 +
   //  A-10 escrow 计费 + 广播 + 结算）。op 无需预置 signature，relay 侧注入 owner 签名。
   const result = await relayRequest(
-    '/v1/session/revoke',
+    '/v1/wallet/session/revoke',
     {
       chain: relayChainFor(chain),
       account: accountAddress,
@@ -309,7 +312,7 @@ export interface CreateAutoRenewParams {
   /** 续订轨道（缺省 'chain'） */
   rail?: AutoRenewRail
   /**
-   * 订阅所在的链（缺省 'oxachain'）。**必须与订阅实际所在链一致**：
+   * 订阅所在的链（缺省 'bsc'）。**必须与订阅实际所在链一致**：
    * subscription_id / plan_id 只在链内唯一，传错链会按别的链的价格计费。
    */
   chain?: string
@@ -336,10 +339,11 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const rail: AutoRenewRail = p.rail === 'x402' ? 'x402' : 'chain'
   // 目标链：必须已部署 AA 栈（否则 422），且后面的所有查询都按它限定
   const chain = resolveAutoRenewChain(p.chain)
-  // x402 的链下记账走 @0xinfrax/payments（其 ChainKey 仅 内部测试链/sepolia）→
-  // 非 内部测试链 的 x402 会在错误的链上充值、却按另一条链记账，直接拒绝。
-  if (rail === 'x402' && chain !== 'oxachain') {
-    const err = new Error(`x402 rail is only supported on oxachain (got '${chain}')`) as Error & { status?: number }
+  // x402 的链下记账走 @0xinfrax/payments，其 x402 结算链由 X402_CHAIN 单一指定 →
+  // 与结算链不一致的链会在错误的链上充值、却按另一条链记账，直接拒绝。
+  const x402Chain = x402ChainKey()
+  if (rail === 'x402' && chain !== x402Chain) {
+    const err = new Error(`x402 rail is only supported on ${x402Chain} (got '${chain}')`) as Error & { status?: number }
     err.status = 422
     throw err
   }
@@ -441,10 +445,6 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     }
   }
 
-  // ④ aa-relay 创建 session（生成 session key + 策略落库 + 预测账户地址）
-  //    续订调用目标按轨道选择：chain → SubscriptionManager.subscribe(planId)；
-  //    x402 → InfraXEscrow.deposit()（充值一期价格，网关按 Deposited 事件记账续期）。
-  //    两者都**按链**解析，不再硬编码 内部测试链（多链下地址与价格都逐链不同）。
   const now = Math.floor(Date.now() / 1000)
   const validUntil = now + config.aaAutoRenewSessionDays * 86400
   const priceWei = BigInt(planPriceWei)
@@ -503,17 +503,29 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
           dailyLimit: 0n,
         },
       ]
-  const relay = await relayRequest('/v1/session', {
+  // ④ session key 自持：网关本地生成 keypair，只把 signer **地址**交给 Keel
+  //    （relay 不生成、不落库私钥，keyCustody=client）。私钥仅加密存于
+  //    aa_auto_renew.session_key_enc，供后台离线签发续订 UserOp。
+  const sessionKey = generatePrivateKey()
+  const sessionSignerAddress = privateKeyToAccount(sessionKey).address
+  const relay = await relayRequest('/v1/wallet/session', {
     chain: relayChainFor(chain),
     product: AA_RELAY_PRODUCT,
     owner: p.subscriber,
     permissions,
     validUntil,
+    signer: sessionSignerAddress,
   })
   const accountAddress = relay.accountAddress as string
   const sessionId = relay.sessionId as string
-  const sessionSigner = relay.signer as string
-  const sessionKey = relay.sessionKey as string
+  // 旧服务会忽略 signer 并返回自己生成的 key：地址不一致时 ENABLE 必报 AA24，
+  // 这里直接失败，避免把用户引到「签名无效」的错误排查方向。
+  if (String(relay.signer).toLowerCase() !== sessionSignerAddress.toLowerCase()) {
+    throw new Error(
+      `session relay ignored client signer (expected ${sessionSignerAddress}, got ${relay.signer})`,
+    )
+  }
+  const sessionSigner = sessionSignerAddress
 
   // ⑤ 部署智能账户（digest 依赖已部署账户的 currentNonce）
   const accountDeployed = await ensureAccountDeployed(accountAddress as Address, p.subscriber as Address, chain)
@@ -595,7 +607,7 @@ export interface ConfirmAutoRenewParams {
   /** 前端对 digest 的裸 ECDSA 签名（eth_sign 语义，65 字节） */
   ownerSignature: string
   /**
-   * 订阅所在的链（缺省 'oxachain'）。**必须与 enable 时传的 chain 一致**：
+   * 订阅所在的链（缺省 'bsc'）。**必须与 enable 时传的 chain 一致**：
    * 重建 draft 时若链不同，合约地址/链 id 变化 → draft 与用户签名的 digest 失配（409）。
    */
   chain?: string
@@ -687,7 +699,7 @@ export interface DisableAutoRenewParams {
   subscriber: string
   agentId: number
   planId: number
-  /** 订阅所在的链（缺省 'oxachain'）；必须与 enable 时一致，否则查不到登记行（404） */
+  /** 订阅所在的链（缺省 'bsc'）；必须与 enable 时一致，否则查不到登记行（404） */
   chain?: string
 }
 
@@ -722,7 +734,7 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
   const accountAddress = rows[0].account_address ? String(rows[0].account_address) : undefined
   const sessionId = rows[0].session_id ? String(rows[0].session_id) : undefined
   try {
-    const relay = await relayRequest('/v1/session/disable', {
+    const relay = await relayRequest('/v1/wallet/session/disable', {
       chain: relayChainFor(chain),
       product: AA_RELAY_PRODUCT,
       account: rows[0].account_address,

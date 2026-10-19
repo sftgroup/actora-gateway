@@ -19,6 +19,8 @@
 -- ⚠️ 新代码的所有查询都带 `AND chain = $n`，故本迁移**必须先于新代码执行**
 --    （gw_deploy.py 第 4 步已保证顺序）。
 -- 幂等：可安全重跑（约束先删后建；无数据时无影响）。
+--
+-- 历史迁移：chain 默认值 'oxachain' 已由 042_remove_oxachain.sql 改为 'bsc'。
 -- ---------------------------------------------------------------------------
 
 ALTER TABLE aa_auto_renew ADD COLUMN IF NOT EXISTS chain TEXT NOT NULL DEFAULT 'oxachain';

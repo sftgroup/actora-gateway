@@ -62,7 +62,7 @@ describe('canAccessAgent', () => {
     hasSubscriptionAccessMock.mockResolvedValue(true)
 
     expect(await canAccessAgent('0xAAA3', 65)).toBe(true)
-    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xaaa3', 65, 'oxachain')
+    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xaaa3', 65, 'bsc')
     expect(predictSmartAccountMock).not.toHaveBeenCalled()
   })
 
@@ -71,7 +71,7 @@ describe('canAccessAgent', () => {
 
     expect(await canAccessAgent('0xAAA4', 65)).toBe(true)
     expect(predictSmartAccountMock).toHaveBeenCalledWith('0xaaa4')
-    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith(SA, 65, 'oxachain')
+    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith(SA, 65, 'bsc')
   })
 
   it('拒绝：EOA 与派生智能账户均无订阅', async () => {
@@ -85,7 +85,7 @@ describe('canAccessAgent', () => {
     expect(hasSubscriptionAccessMock).toHaveBeenCalledTimes(1)
   })
 
-  it('非 oxachain 链不派生（AA 栈只在 oxachain）', async () => {
+  it('非 AA 链（sepolia）不派生智能账户', async () => {
     expect(await canAccessAgent('0xAAA7', 65, 'sepolia')).toBe(false)
     expect(predictSmartAccountMock).not.toHaveBeenCalled()
   })
@@ -113,7 +113,7 @@ describe('canAccessAgent — 缺省链按 agents 表解析（多链）', () => {
       String(sql).includes('SELECT chain FROM agents') ? { rows: chain ? [{ chain }] : [] } : { rows: [] }
     )
 
-  it('BSC 的 agent 用 bsc 判权，不再被当成 oxachain', async () => {
+  it('BSC 的 agent 用 bsc 判权', async () => {
     mockChain('bsc')
 
     expect(await canAccessAgent('0xBBB1', 2)).toBe(false)
@@ -121,12 +121,12 @@ describe('canAccessAgent — 缺省链按 agents 表解析（多链）', () => {
     expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xbbb1', 2, 'bsc')
   })
 
-  it('Base 的 agent 同样按 base 判权（非 oxachain 不派生智能账户）', async () => {
+  it('Base 的 agent 按 base 判权（AA 链 → 派生智能账户复核）', async () => {
     mockChain('base')
 
     expect(await canAccessAgent('0xBBB9', 1)).toBe(false)
     expect(getAgentsByOwnerMock).toHaveBeenCalledWith('base', '0xbbb9')
-    expect(predictSmartAccountMock).not.toHaveBeenCalled()
+    expect(predictSmartAccountMock).toHaveBeenCalledWith('0xbbb9')
   })
 
   it('链解析结果按 agentId 缓存（同 agentId 不同订阅者只查一次表）', async () => {
@@ -138,11 +138,11 @@ describe('canAccessAgent — 缺省链按 agents 表解析（多链）', () => {
     expect(chainQueries()).toBe(1)
   })
 
-  it('解析不到所属链时回退 oxachain（旧行为）', async () => {
+  it('解析不到所属链时回退 bsc（缺省）', async () => {
     mockChain(null)
 
     expect(await canAccessAgent('0xBBB3', 88)).toBe(false)
-    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xbbb3', 88, 'oxachain')
+    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xbbb3', 88, 'bsc')
   })
 
   it('显式传 chain 时不查表', async () => {
@@ -167,27 +167,27 @@ describe('resolveAgentAccess — 同 ID 跨链冲突时选中调用方有权的�
       String(sql).includes('SELECT chain FROM agents') ? { rows: chains.map((chain) => ({ chain })) } : { rows: [] }
     )
 
-  it('oxachain 同名 ID 无权、bsc 有权 ⇒ 返回 bsc（不静默取 oxachain）', async () => {
-    mockChains(['oxachain', 'bsc'])
+  it('bsc 同名 ID 无权、ethereum 有权 ⇒ 返回 ethereum（不静默取 bsc）', async () => {
+    mockChains(['bsc', 'ethereum'])
     getAgentsByOwnerMock.mockResolvedValue([])
-    hasSubscriptionAccessMock.mockImplementation(async (_sub, _id, chain) => chain === 'bsc')
+    hasSubscriptionAccessMock.mockImplementation(async (_sub, _id, chain) => chain === 'ethereum')
 
-    expect(await resolveAgentAccess('0xCCC1', 201)).toEqual({ chain: 'bsc', granted: true })
-    expect(getAgentsByOwnerMock).toHaveBeenCalledWith('oxachain', '0xccc1')
+    expect(await resolveAgentAccess('0xCCC1', 201)).toEqual({ chain: 'ethereum', granted: true })
     expect(getAgentsByOwnerMock).toHaveBeenCalledWith('bsc', '0xccc1')
+    expect(getAgentsByOwnerMock).toHaveBeenCalledWith('ethereum', '0xccc1')
   })
 
-  it('两链都有权时按优先序取 oxachain', async () => {
-    mockChains(['oxachain', 'bsc'])
+  it('两链都有权时按优先序取 bsc', async () => {
+    mockChains(['bsc', 'ethereum'])
     getAgentsByOwnerMock.mockResolvedValue([202])
 
-    expect(await resolveAgentAccess('0xCCC2', 202)).toEqual({ chain: 'oxachain', granted: true })
+    expect(await resolveAgentAccess('0xCCC2', 202)).toEqual({ chain: 'bsc', granted: true })
   })
 
   it('两链都无权时返回优先序首条候选链（判权与取上下文保持同链）', async () => {
-    mockChains(['oxachain', 'bsc'])
+    mockChains(['bsc', 'ethereum'])
 
-    expect(await resolveAgentAccess('0xCCC3', 203)).toEqual({ chain: 'oxachain', granted: false })
+    expect(await resolveAgentAccess('0xCCC3', 203)).toEqual({ chain: 'bsc', granted: false })
   })
 
   it('逐条判定候选链直到命中（bsc 无权、base 有权）', async () => {
@@ -198,7 +198,7 @@ describe('resolveAgentAccess — 同 ID 跨链冲突时选中调用方有权的�
   })
 
   it('显式传 chain 时只判该链，不做候选遍历', async () => {
-    mockChains(['oxachain', 'bsc'])
+    mockChains(['bsc', 'ethereum'])
 
     expect(await resolveAgentAccess('0xCCC5', 205, 'base')).toEqual({ chain: 'base', granted: false })
     expect(getAgentsByOwnerMock).toHaveBeenCalledTimes(1)

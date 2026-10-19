@@ -194,8 +194,8 @@ describe('actora_gateway session & task management tools', () => {
 
 describe('non-conversation MCP tools — no JWT required (R14 isolation scope)', () => {
   it('actora_identity_total_count succeeds without access_token', async () => {
-    const body = await callTool('actora_identity_total_count', { chain: 'oxachain' })
+    const body = await callTool('actora_identity_total_count', { chain: 'bsc' })
     expect(JSON.parse(textOf(body)).totalAgents).toBe(2)
-    expect(JSON.parse(textOf(body)).chain).toBe('OxaChain L1')
+    expect(JSON.parse(textOf(body)).chain).toBe('BSC')
   })
 })

@@ -63,7 +63,7 @@ export class ChainDataReader {
     const info = CHAINS[chain]
     if (!info) {
       log.warn(`resolve() rejected unknown chain "${chain}"`)
-      throw new Error(`Unknown chain: "${chain}". Must be "sepolia", "oxachain", "bsc", "ethereum" or "base".`)
+      throw new Error(`Unknown chain: "${chain}". Must be "sepolia", "bsc", "ethereum" or "base".`)
     }
     return info
   }
@@ -108,6 +108,8 @@ export class ChainDataReader {
         contractAddress: info.identityRegistry as Address,
         publicClient: this.getPublicClient(chain),
         walletClient: createWalletClient({ transport: http(info.rpcUrl) }),
+        // canonical ERC-8004 无全量视图，日志派生（Registered/Transfer）从部署块起扫
+        fromBlock: info.identitySyncFromBlock,
       })
       log.info(`AgentRegistry ready (chain=${chain}, address=${info.identityRegistry})`)
     }

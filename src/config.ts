@@ -9,8 +9,7 @@ dotenv.config()
 /**
  * 按链前缀读取 AA 栈（`AA_<PREFIX>_*`）。
  * 五项全非空才算该链「具备 AA 能力」——判定见 lib/aa-relay 的 aaStackFor /
- * aaChainSupported。留空的链一律拒绝自动续订，绝不回退到 内部测试链。
- * 命名与既有 `AA_OXACHAIN_*` 键保持一致（内部测试链 直接用 config 常量，不经此函数）。
+ * aaChainSupported。留空的链一律拒绝自动续订，绝不回退到其他链。
  */
 function aaStackFromEnv(prefix: string) {
   return {
@@ -20,6 +19,33 @@ function aaStackFromEnv(prefix: string) {
     ecdsaValidator: process.env[`AA_${prefix}_ECDSA_VALIDATOR`] || '',
     sessionModule: process.env[`AA_${prefix}_SESSION_MODULE`] || '',
   }
+}
+
+/**
+ * Session Key 旧引擎（infraX `projects/session-key`，原 :3500）已于 2026-10-16
+ * 整体下线，其旧域名仍会解析到旧实例（行为与现网不一致，且会持续请求已失效的
+ * `/api/v1/sessions`）。这里把指向旧域名的配置**视为未配置** → 能力禁用，
+ * A2A 委派自动退回人工付款；即使生产 `.env` 尚未清理也能止血。
+ */
+const RETIRED_SESSION_KEY_HOSTS = ['sk.0xainet.top', 'infrax.0xainet.top']
+
+export function resolveSessionKeyServerUrl(raw: string | undefined): string {
+  const url = (raw ?? '').trim()
+  if (!url) return ''
+  let host: string
+  try {
+    host = new URL(url).hostname.toLowerCase()
+  } catch {
+    // 非法 URL 保持原样，由下游 fetch 报错（不静默改变调用方配置）
+    return url
+  }
+  if (RETIRED_SESSION_KEY_HOSTS.includes(host)) {
+    console.warn(
+      `[config] SESSION_KEY_SERVER_URL 指向已下线的 session-key 旧入口 (${url})，按未配置处理`,
+    )
+    return ''
+  }
+  return url
 }
 
 export const config = {
@@ -48,15 +74,12 @@ export const config = {
   // （chat.ts / a2a-worker.ts / admin 平台 key 默认列表共用，避免分散硬编码）。
   defaultModel: process.env.DEFAULT_MODEL || 'deepseek-chat',
 
-  // MCP / On-chain read — Dual-chain
+  // MCP / On-chain read — Sepolia（测试网只读）/ BSC（生产默认）
   // Sepolia
   rpcUrl: process.env.RPC_URL || 'https://ethereum-sepolia-rpc.publicnode.com',
-  rpcUrlOxaChain: process.env.RPC_URL_OXACHAIN || 'https://rpc-oxa.0xainet.top',
   chainId: parseInt(process.env.CHAIN_ID || '11155111', 10),
-  chainIdOxaChain: parseInt(process.env.CHAIN_ID_OXACHAIN || '19505', 10),
 
   identityRegistry: process.env.IDENTITY_REGISTRY || '0xe94ad380d3F8d08a7590eda0C84f354a93F96e5F',
-  identityRegistryOxaChain: process.env.IDENTITY_REGISTRY_OXACHAIN || '0xbf5F9db266c8c97E3334466C88597Eb758AfE212',
 
   // Agent indexer batching (number of IDs per RPC batch during full sync)
   agentsIndexBatchSize: parseInt(process.env.AGENTS_INDEX_BATCH_SIZE || '10', 10),
@@ -73,8 +96,12 @@ export const config = {
   // (0 = scan from genesis; set to the SubscriptionManager deploy block to save RPC)
   subscriptionsSyncFromBlock: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK || '0', 10),
 
+  // Block number to start scanning IdentityRegistry history from on boot.
+  // canonical ERC-8004 注册表没有全量视图，按 owner / 最大 ID 读取需由
+  // Registered / Transfer 日志派生 —— 设为 IdentityRegistry 部署块可显著省 RPC。
+  identitySyncFromBlock: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK || '0', 10),
+
   subscriptionManager: process.env.SUBSCRIPTION_MANAGER || '0xC15fE80b9d800abb72121F353a6ae6d6E9077E63',
-  subscriptionManagerOxaChain: process.env.SUBSCRIPTION_MANAGER_OXACHAIN || '0x019AC9d945467478Dd371CDbD70cb2f325800E6B',
 
   // Conversation Service (agent dialogue microservice)
   conversationServiceUrl: process.env.CONVERSATION_SERVICE_URL || 'http://localhost:8100',
@@ -92,22 +119,19 @@ export const config = {
   publicGatewayUrl: process.env.PUBLIC_GATEWAY_URL || `http://127.0.0.1:${process.env.PORT || '3090'}`,
 
   a2aProtocol: process.env.A2A_PROTOCOL || '0x309C7447d89f3087A9924BB686d88df020F7e9cB',
-  a2aProtocolOxaChain: process.env.A2A_PROTOCOL_OXACHAIN || '0x7F42a7dC4A0F3C107664C3750bE1B5B6fa6BEb86',
 
   reputationRegistry: process.env.REPUTATION_REGISTRY || '0xeb6B410ea71b8d9dA0c96f6A91d35027CE143DC9',
-  reputationRegistryOxaChain: process.env.REPUTATION_REGISTRY_OXACHAIN || '0x6a18C2664E1b42063860d864b6448b824d7B843F',
 
   configurationRegistry: process.env.CONFIGURATION_REGISTRY || '0x68DcE00e4C9077c94BC68016cD14B09557faEA6c',
-  configurationRegistryOxaChain: process.env.CONFIGURATION_REGISTRY_OXACHAIN || '0x07280674ccc2898Fd038A9e3C22005CA83ffD2F8',
 
   multiEndpoint: process.env.MULTI_ENDPOINT || '0xEB5e866f186d4B73F97aa0d70B86f2C6e2e21Cb7',
-  multiEndpointOxaChain: process.env.MULTI_ENDPOINT_OXACHAIN || '0xB361d04F49000013FC131D3C59C41c8486C64f8c',
 
   // BSC Mainnet (chain 56) — Agent 市场开通（2026-09-17 部署 DeployBsc.s.sol）
   rpcUrlBsc: process.env.RPC_URL_BSC || 'https://bsc-rpc.publicnode.com',
   chainIdBsc: parseInt(process.env.CHAIN_ID_BSC || '56', 10),
   plansSyncFromBlockBsc: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_BSC || '122277574', 10),
   subscriptionsSyncFromBlockBsc: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_BSC || '122277574', 10),
+  identitySyncFromBlockBsc: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_BSC || '122277574', 10),
   identityRegistryBsc: process.env.IDENTITY_REGISTRY_BSC || '0xeF96D883e1082E3e102d925c8190A13EEC1ffF33',
   subscriptionManagerBsc: process.env.SUBSCRIPTION_MANAGER_BSC || '0x6f18Aa693e5062Ef98bBA5A865F225f2e652DF6b',
   a2aProtocolBsc: process.env.A2A_PROTOCOL_BSC || '0x842F0B9E85f5aBd9752B5ea20Cc888b94dBb5E16',
@@ -122,6 +146,7 @@ export const config = {
   chainIdEthereum: parseInt(process.env.CHAIN_ID_ETHEREUM || '1', 10),
   plansSyncFromBlockEthereum: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
   subscriptionsSyncFromBlockEthereum: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
+  identitySyncFromBlockEthereum: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
   identityRegistryEthereum: process.env.IDENTITY_REGISTRY_ETHEREUM || ZERO_ADDRESS,
   subscriptionManagerEthereum: process.env.SUBSCRIPTION_MANAGER_ETHEREUM || ZERO_ADDRESS,
   a2aProtocolEthereum: process.env.A2A_PROTOCOL_ETHEREUM || ZERO_ADDRESS,
@@ -132,12 +157,25 @@ export const config = {
   chainIdBase: parseInt(process.env.CHAIN_ID_BASE || '8453', 10),
   plansSyncFromBlockBase: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_BASE || '0', 10),
   subscriptionsSyncFromBlockBase: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_BASE || '0', 10),
+  identitySyncFromBlockBase: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_BASE || '0', 10),
   identityRegistryBase: process.env.IDENTITY_REGISTRY_BASE || ZERO_ADDRESS,
   subscriptionManagerBase: process.env.SUBSCRIPTION_MANAGER_BASE || ZERO_ADDRESS,
   a2aProtocolBase: process.env.A2A_PROTOCOL_BASE || ZERO_ADDRESS,
   reputationRegistryBase: process.env.REPUTATION_REGISTRY_BASE || ZERO_ADDRESS,
   configurationRegistryBase: process.env.CONFIGURATION_REGISTRY_BASE || ZERO_ADDRESS,
   multiEndpointBase: process.env.MULTI_ENDPOINT_BASE || ZERO_ADDRESS,
+
+  // ── WS3: Chain RPC (:9130) 下沉入口 ──────────────────────────────────────
+  // 设置后覆盖各链默认公共节点（读/写/AA 全走该入口）。
+  //   - CHAIN_RPC_URL：统一入口，URL 可含 `{chain}` 占位（单网关服务多链时替换为链名）；
+  //   - CHAIN_RPC_URL_<CHAIN>：按链覆盖，优先级最高。
+  // 全部留空 = 现状（公共节点）—— 即时回滚开关（改 env 重启即切回）。
+  // 解析见 services/chain-config.ts 的 rpcUrlFor()。
+  chainRpcUrl: process.env.CHAIN_RPC_URL || '',
+  chainRpcUrlSepolia: process.env.CHAIN_RPC_URL_SEPOLIA || '',
+  chainRpcUrlBsc: process.env.CHAIN_RPC_URL_BSC || '',
+  chainRpcUrlEthereum: process.env.CHAIN_RPC_URL_ETHEREUM || '',
+  chainRpcUrlBase: process.env.CHAIN_RPC_URL_BASE || '',
 
   // ── Fiat subscriptions (A1) ──────────────────────────────────────────────
   // Empty keys = feature disabled (endpoints respond 503 with a clear hint).
@@ -171,36 +209,31 @@ export const config = {
   x402Enabled: process.env.X402_ENABLED === 'true',
   x402PayTo: process.env.X402_PAY_TO || '',
   x402PriceWei: process.env.X402_PRICE_WEI || '1000000000000000', // 0.001 native by default
-  x402Chain: process.env.X402_CHAIN || 'oxachain',
-  // OE-5: InfraXEscrow 托管合约地址（infraX projects/escrow 部署）。
-  // 配置后 verify 校验 `tx.to == escrow` + Deposited 事件入账，资金进金库而非 EOA。
-  x402EscrowAddress: process.env.X402_ESCROW_ADDRESS || '',
+  x402Chain: process.env.X402_CHAIN || 'bsc',
   // 逐链 escrow 金库（多链）。**键名对齐 infraX 口径 `X402_<CHAIN>_ESCROW_ADDRESS`**
   // （infraX 回执 §4.2；旧写法 `X402_ESCROW_ADDRESS_<CHAIN>` 已废弃，勿再使用 ——
   // 该地址必须与 payments 引擎做 `tx.to == escrow` 判定时用的地址**同值**）。
-  // 内部测试链 沿用上面的 X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS）；未配置的链
-  // 不能用 x402 轨道（判定见 lib/aa-relay 的 escrowFor）。
+  // 未配置的链不能用 x402 escrow 轨道（判定见 services/x402 的 escrowFor）。
+  // sepolia 沿用历史键 `X402_ESCROW_ADDRESS`（测试网单金库，保持旧行为）。
+  x402EscrowAddressSepolia: process.env.X402_ESCROW_ADDRESS || '',
   x402EscrowAddressBsc: process.env.X402_BSC_ESCROW_ADDRESS || '',
   x402EscrowAddressEthereum: process.env.X402_ETHEREUM_ESCROW_ADDRESS || '',
   x402EscrowAddressBase: process.env.X402_BASE_ESCROW_ADDRESS || '',
 
-  // ── Agent Payer（t8，P2）：agent 自主钱包自动代付（InfraX MPC 钱包）─────
-  // 需部署 infraX projects/mpc 服务并配置以下两项；未配置时 agent-payer 能力禁用。
-  mpcServerUrl: process.env.MPC_SERVER_URL || '',
-  mpcApiKey: process.env.MPC_API_KEY || '',
-
   // ── User Session Key auto-pay（AItrader REQ-1）────────────────────────────
   // 端用户授权 x402-pay Session Key 后，A2A 委派余额不足时经 infraX session-key 引擎
   // 自动代签转账 payTo 补足 ledger。依赖引擎（projects/session-key）部署并配置
-  // SESSION_KEY_SERVER_URL；未配置时能力禁用，A2A 委派余额不足走现状人工付款。
+  // SESSION_KEY_SERVER_URL；未配置（或仍指向已下线的旧域名，见上）时能力禁用，
+  // A2A 委派余额不足走现状人工付款。
   // 仅 EOA payTo 路径可用（未配置 escrow，见 user-session-payer.ts）。
-  sessionKeyServerUrl: process.env.SESSION_KEY_SERVER_URL || '',
+  sessionKeyServerUrl: resolveSessionKeyServerUrl(process.env.SESSION_KEY_SERVER_URL),
   sessionKeyApiToken: process.env.SESSION_KEY_API_TOKEN || '',
-  sessionKeyChain: process.env.SESSION_KEY_CHAIN || 'oxachain',
-  /** 浏览器可直连的引擎 baseUrl（创建会话等公开端点用）；缺省回退 SESSION_KEY_SERVER_URL。 */
-  sessionKeyPublicUrl: process.env.SESSION_KEY_PUBLIC_URL || '',
-  /** 内部测试链 ID（EIP-712 签名域 chainId）。 */
-  sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 19505),
+  sessionKeyChain: process.env.SESSION_KEY_CHAIN || 'bsc',
+  /** 浏览器可直连的引擎 baseUrl（创建会话等公开端点用）；缺省回退 SESSION_KEY_SERVER_URL。
+   *  同样过滤已下线的旧域名，避免把死地址下发前端。 */
+  sessionKeyPublicUrl: resolveSessionKeyServerUrl(process.env.SESSION_KEY_PUBLIC_URL),
+  /** 生产链 ID（EIP-712 签名域 chainId）。 */
+  sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 56),
   /** infraX 已交付「撤销时余额退回主钱包」（SESSION_KEY_BALANCE_RETURN=true）时为 true；
    *  对应需求见 docs/session-key-balance-return-requirement-infrax.md。false 时前端
    *  禁用「撤销并提取」，避免用户误撤销后 sessionAddress 余额被锁。 */
@@ -229,23 +262,30 @@ export const config = {
   mppEnabled: process.env.MPP_ENABLED === 'true',
   mppDomain: process.env.MPP_DOMAIN || '',
   mppPayee: process.env.MPP_PAYEE || '',
-  mppChain: process.env.MPP_CHAIN || 'oxachain',
+  mppChain: process.env.MPP_CHAIN || 'bsc',
   mppSettleThresholdWei: process.env.MPP_SETTLE_THRESHOLD_WEI || '1000000000000000000',
   mppSettleIntervalSec: parseInt(process.env.MPP_SETTLE_INTERVAL_SEC || '86400', 10),
 
   // ── ERC-4337 auto-renew（t9）─────────────────────────────────────────────
   // 自动续订 = 用户 EOA 一次授权（Kernel v3 智能账户 + session key）后，服务端
   // 在订阅到期前用 session key 签发 UserOp 调 subscribe(planId) 续订，用户自付
-  // gas（智能账户需预存 内部测试币）。依赖 infraX aa-relay（POST /v1/session、/v1/userops）；
-  // AA_AUTO_RENEW_ENABLED=true 且 AA_RELAY_URL/AA_RELAY_API_KEY 配置后能力启用。
+  // gas（智能账户需预存原生币）。依赖 Keel 托管的 AA 广播（标准 Bundler RPC）；
+  // AA_AUTO_RENEW_ENABLED=true 且 AA_RELAY_URL/AA_RELAY_API_KEY（标准模式还需
+  // AA_BUNDLER_API_KEY）配置后能力启用。
   aaAutoRenewEnabled: process.env.AA_AUTO_RENEW_ENABLED === 'true',
   aaRelayUrl: process.env.AA_RELAY_URL || '',
   aaRelayApiKey: process.env.AA_RELAY_API_KEY || '',
-  aaRelayChain: process.env.AA_RELAY_CHAIN || 'oxachain',
+  aaRelayChain: process.env.AA_RELAY_CHAIN || 'bsc',
+  // AA 广播通道（Keel 2026-10-20）：
+  //   standard = 标准 ERC-4337 Bundler RPC（POST {AA_BUNDLER_URL}/v1/bundler/{chain}，
+  //              Authorization: Bearer sk_wallet_*；余额不足为 HTTP 200 + error.data.httpStatus=402）
+  //   legacy   = 私有 /v1/wallet/session/userops（X-API-Key，402 可退避重试）
+  aaBundlerMode: (process.env.AA_BUNDLER_MODE || 'standard') as 'standard' | 'legacy',
+  aaBundlerUrl: process.env.AA_BUNDLER_URL || 'https://keel.codes',
+  aaBundlerApiKey: process.env.AA_BUNDLER_API_KEY || '',
   // 多链 AA 栈（EntryPoint v0.7 + Kernel v3 三件套）。只有**配齐**的链才允许
-  // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到 内部测试链，否则会在
-  // 错误的链上发 UserOp）。内部测试链 / BSC / Ethereum / Base 均已配置
-  // （内部测试链 走 0.3.0-beta，其余三链走缺省 0.3.1）。
+  // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到其他链，否则会在
+  // 错误的链上发 UserOp）。BSC / Ethereum / Base 均走缺省 0.3.1。
   aaStackBsc: aaStackFromEnv('BSC'),
   aaStackEthereum: aaStackFromEnv('ETHEREUM'),
   aaStackBase: aaStackFromEnv('BASE'),
@@ -267,21 +307,16 @@ export const config = {
   // 对账健全性容差：净扣费 < 期望×下限 → 漏计费告警；> 期望×上限 → 重复/多扣告警
   aaEscrowReconcileMinRatio: parseFloat(process.env.AA_ESCROW_RECONCILE_MIN_RATIO || '0.5'),
   aaEscrowReconcileMaxRatio: parseFloat(process.env.AA_ESCROW_RECONCILE_MAX_RATIO || '3'),
-  // 智能账户三类资金（实证见 docs/infrax-bundler-restore-handoff.md §5）：
-  //   native 余额付订阅费（execute value）、EntryPoint deposit 付 UserOp gas、
-  //   InfraXEscrow.balanceOf(account) 付 relay A-10 服务费（预扣固定费+预估 gas，
-  //   实测约 0.00246 内部测试币/次 = 2460000000000000 wei）。续订前逐项预检。
-  aaEscrowAddress:
-    process.env.ESCROW_OXACHAIN_ADDRESS || process.env.AA_ESCROW_ADDRESS || '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e',
+  // 智能账户资金：native 余额付订阅费（execute value）+ EntryPoint deposit 付 UserOp gas。
+  // 续订前逐项预检；余额不足挂起为 awaiting_gas。
   // 逐链 AA 服务费金库（relay A-10 计费）。**键名对齐 infraX 口径 `ESCROW_<CHAIN>_ADDRESS`**
-  // （infraX 回执 §4.3；旧写法 `AA_RELAY_ESCROW_<CHAIN>` 已废弃）。内部测试链 走上面的
-  // aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS`，回退生产现行的 `AA_ESCROW_ADDRESS`）。
+  // （infraX 回执 §4.3；旧写法 `AA_RELAY_ESCROW_<CHAIN>` 已废弃）。
   aaRelayEscrowBsc: process.env.ESCROW_BSC_ADDRESS || '',
   aaRelayEscrowEthereum: process.env.ESCROW_ETHEREUM_ADDRESS || '',
   aaRelayEscrowBase: process.env.ESCROW_BASE_ADDRESS || '',
   aaRelayServiceFeeWei: process.env.AA_RELAY_SERVICE_FEE_WEI || '2460000000000000',
-  // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局 2.46e15 是 内部测试链
-  // 现网实测的单次预扣（0.00246 内部测试币），直接套到 ETH 主网会低估 gas。
+  // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局值来自旧链实测，
+  // 直接套到 ETH 主网会低估 gas。
   // 取值口径待 infraX 给（按链单次预扣上限，见 docs/aa-multichain-requirements-infrax.md AA-MC-6）。
   aaRelayServiceFeeBscWei: process.env.AA_RELAY_SERVICE_FEE_BSC_WEI || '',
   aaRelayServiceFeeEthereumWei: process.env.AA_RELAY_SERVICE_FEE_ETHEREUM_WEI || '',
@@ -299,12 +334,6 @@ export const config = {
   aaRelay402BackoffSec: parseInt(process.env.AA_RELAY_402_BACKOFF_SEC || '30', 10),
   // Kernel 账户部署 gas（平台代付一次性；未配置且账户未部署时 enable 报错）
   aaDeployerPrivateKey: process.env.AA_DEPLOYER_PRIVATE_KEY || '',
-  // 内部测试链 Kernel v3 AA 栈（对齐 infraX AA_SDK_TECH_DESIGN §8.3 生产地址，env 可覆盖）
-  aaEntryPointOxaChain: process.env.AA_OXACHAIN_ENTRYPOINT_V07 || '0x97e4cddcffeaf4580bc6315fee512f2b2d82798a',
-  aaKernelFactoryOxaChain: process.env.AA_OXACHAIN_FACTORY || '0xf8abe4510a6810d5ef26aa3222c0f63d32b757d1',
-  aaKernelImplementationOxaChain: process.env.AA_OXACHAIN_IMPLEMENTATION || '0x5131d75af2126eba05edbb6bc24902c42d1b52b4',
-  aaEcdsaValidatorOxaChain: process.env.AA_OXACHAIN_ECDSA_VALIDATOR || '0xb0d4f548e022b8a9d5b454ffb7f327ee2afeb16c',
-  aaSessionModuleOxaChain: process.env.AA_OXACHAIN_SESSION_MODULE || '0xfbbca78d2d7d08c1163aa57a0056973ef4fd8c74',
 
   // ── 已接入伙伴 API Key（登记于生产网关 .env）─────────────────────────────
   // 供网关内部按调用方 slug 读取伙伴 Key（代跑 / 归属校验等）。调用方侧仍用

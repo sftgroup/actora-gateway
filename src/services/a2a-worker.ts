@@ -38,6 +38,7 @@ import { resolveDelegationPayer, AwaitingPaymentError, assertTopLevelTaskAccess 
 import { emitA2ATaskEvent } from './a2a-events'
 import type { A2APaymentLogInfo } from './a2a-events'
 import { a2aTaskRef, loadTaskPayments } from './a2a-pay-log'
+import { CHAINS } from './chain-config'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -96,9 +97,9 @@ async function pollAndProcess(): Promise<void> {
   try {
     const a2a = getA2AReadonly()
     const pool = getPool()
-    // 仅处理 内部测试链 链上 agent（A2A 委派经 内部测试链 A2AProtocol 合约上链，
-    // BSC agent 的 ID 与 内部测试链 冲突，混入会串链）。
-    const { rows: agents } = await pool.query(`SELECT id, name, owner, description FROM agents WHERE chain = 'oxachain' ORDER BY id`)
+    // 仅处理 BSC 链上 agent（A2A 委派经 BSC A2AProtocol 合约上链，
+    // 其他链 agent 的 ID 与 BSC 冲突，混入会串链）。
+    const { rows: agents } = await pool.query(`SELECT id, name, owner, description FROM agents WHERE chain = 'bsc' ORDER BY id`)
     if (agents.length === 0) { isRunning = false; return }
 
     let processedCount = 0
@@ -251,7 +252,7 @@ async function processTask(
   try {
     // ── 顶层 on-chain 任务门禁（2026-08-26）────────────────────────────────
     // 与子委派同源（delegation-payment 编排）：拥有/订阅 → 放行；未订阅 →
-    // x402 按次扣费 / MPC / Session Key 自动代付；全部失败 → AwaitingPaymentError
+    // x402 按次扣费 / Session Key 自动代付；全部失败 → AwaitingPaymentError
     // 挂起 awaiting_payment。此前顶层任务无门禁，任何钱包可 createTask 免费调用
     // 任意 agent。子任务已在其入口（actora_a2a_create_task）门禁，此处仅 depth=0。
     if (depth === 0) {
@@ -336,10 +337,9 @@ async function processTask(
             // they own or have an active subscription to; otherwise a
             // pay-per-call via the x402 ledger balance (service-side deduct)
             // grants access for this single delegation. No subscription AND no
-            // balance → resolveDelegationPayer tries agent self-pay (t8, MPC
-            // wallet) then user Session Key auto-pay first, and only if both
-            // fail is the delegation suspended as awaiting_payment (manual
-            // top-up).
+            // balance → resolveDelegationPayer tries user Session Key auto-pay
+            // first, and only if it fails is the delegation suspended as
+            // awaiting_payment (manual top-up).
             const { access } = await resolveDelegationPayer(task.clientAddress, targetId, refId)
             if (!access.allowed) {
               // 自动代付未生效/不足 → 任务挂起为 awaiting_payment（不失败），等待充值后 resume。
@@ -495,11 +495,11 @@ let a2aReadonly: A2AProtocol | null = null
 
 function getA2AReadonly(): A2AProtocol {
   if (!a2aReadonly) {
-    const publicClient = createPublicClient({ transport: http(config.rpcUrlOxaChain) })
+    const publicClient = createPublicClient({ transport: http(CHAINS.bsc.rpcUrl) })
     // No account — never signs; only readContract paths are exercised.
-    const walletClient = createWalletClient({ transport: http(config.rpcUrlOxaChain) })
+    const walletClient = createWalletClient({ transport: http(CHAINS.bsc.rpcUrl) })
     a2aReadonly = new A2AProtocol({
-      contractAddress: config.a2aProtocolOxaChain as Address,
+      contractAddress: config.a2aProtocolBsc as Address,
       publicClient,
       walletClient,
     })

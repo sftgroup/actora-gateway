@@ -6,7 +6,7 @@
 //   - **按链**的 Kernel v3 AA 链配置（getAaChainConfig(chain)）+ 能力门禁
 //     （aaChainSupported）—— 未部署 AA 栈的链明确报错，绝不回退到 内部测试链
 //   - **按链**的续订目标解析（subscriptionManagerFor / escrowFor）
-//   - aa-relay HTTP 调用（relayRequest，X-API-Key 鉴权）
+//   - Keel AA HTTP 调用（relayRequest → `https://keel.codes/v1/wallet/session/*`，X-API-Key 鉴权）
 //   - EIP-1559 fee 估算（estimateFees，失败兜底）
 //   - session policy 编解码（parsePolicy / stringifyPolicy）
 // 本模块为纯工具层，不触碰 DB / 不承载业务状态，供 aa-account /
@@ -14,20 +14,20 @@
 //
 // ⚠️ 多链背景：subscription_id / plan_id 只在**链内**唯一（migration 035 把
 //   subscription_plans / chain_subscriptions 主键改成 (chain, …)）。生产实测
-//   subscription_id=1 同时存在于 base/bsc/内部测试链，plan_id=1 三链价格差 10 倍。
+//   subscription_id=1 同时存在于 base/bsc，plan_id=1 两链价格差 10 倍。
 //   故所有与订阅/套餐相关的解析都必须带链，见 services/aa-session 与 aa-renewal。
 // ---------------------------------------------------------------------------
 
 import { createPublicClient, http, toFunctionSelector, type Address, type Hex } from 'viem'
 import { config } from '../config'
-import { CHAINS } from '../services/chain-config'
+import { CHAINS, x402EscrowFor } from '../services/chain-config'
 import { ZERO_ADDRESS } from './constants'
 
 /** aa-relay 服务维度标识（session store / 计费按 product 隔离） */
 export const AA_RELAY_PRODUCT = 'actora-auto-renew'
 
 /** 自动续订的目标链集合（= 市场链；sepolia 仅合约测试，不开放自动续订）。 */
-export const AA_CHAINS = ['oxachain', 'bsc', 'ethereum', 'base'] as const
+export const AA_CHAINS = ['bsc', 'ethereum', 'base'] as const
 export type AaChain = (typeof AA_CHAINS)[number]
 
 export function isAaChain(v: unknown): v is AaChain {
@@ -48,25 +48,15 @@ interface AaStack {
 }
 
 /**
- * 各链 AA 栈。内部测试链 已部署（生产地址来自 infraX AA_SDK_TECH_DESIGN §8.3）；
- * bsc/ethereum/base 由 `AA_<CHAIN>_*` 环境变量提供，**留空即该链不可用**。
- * 要放开一条链：补齐 EntryPoint/Kernel/validator/session module 地址 + 该链的
- * relay（infraX 侧四链已就绪）+ 智能账户 gas 与 escrow 金库。
+ * 各链 AA 栈。bsc/ethereum/base 由 `AA_<CHAIN>_*` 环境变量提供，
+ * **留空即该链不可用**。要放开一条链：补齐 EntryPoint/Kernel/validator/session
+ * module 地址 + 该链的 relay + 智能账户 gas 与 escrow 金库。
  * 权威地址表与配置口径见 docs/aa-multichain-reply-infrax.md §2/§5。
  */
 const AA_STACKS: Record<AaChain, Omit<AaStack, 'kernelVersion'>> = {
-  oxachain: {
-    chainId: config.chainIdOxaChain,
-    rpcUrl: config.rpcUrlOxaChain,
-    entryPoint: config.aaEntryPointOxaChain,
-    kernelFactory: config.aaKernelFactoryOxaChain,
-    kernelImplementation: config.aaKernelImplementationOxaChain,
-    ecdsaValidator: config.aaEcdsaValidatorOxaChain,
-    sessionModule: config.aaSessionModuleOxaChain,
-  },
-  bsc: { chainId: config.chainIdBsc, rpcUrl: config.rpcUrlBsc, ...config.aaStackBsc },
-  ethereum: { chainId: config.chainIdEthereum, rpcUrl: config.rpcUrlEthereum, ...config.aaStackEthereum },
-  base: { chainId: config.chainIdBase, rpcUrl: config.rpcUrlBase, ...config.aaStackBase },
+  bsc: { chainId: config.chainIdBsc, rpcUrl: CHAINS.bsc.rpcUrl, ...config.aaStackBsc },
+  ethereum: { chainId: config.chainIdEthereum, rpcUrl: CHAINS.ethereum.rpcUrl, ...config.aaStackEthereum },
+  base: { chainId: config.chainIdBase, rpcUrl: CHAINS.base.rpcUrl, ...config.aaStackBase },
 }
 
 /** 该链是否具备 AA 能力（EntryPoint/Kernel/validator/session module 四项齐全）。 */
@@ -80,15 +70,12 @@ export function aaChainSupported(chain: string): boolean {
 
 /**
  * 各链的 Kernel v3 实现版本 —— 决定 `initialize` 的参数个数，**错则部署 revert**：
- *   - 内部测试链：链上实现为 **v3.0-beta**（`initialize` 4 参数 `0x12af322c`，eth_call 实证；
- *     用 0.3.1 的 5 参数编码会 revert）；
  *   - BSC / ETH / BASE：走缺省 **0.3.1**（5 参数 initData）。infraX 口径明确
  *     `AA_<CHAIN>_KERNEL_VERSION` **不要设**（三链走缺省）。
  * 此前该值被写死成 `0.3.0-beta` 传给所有链 —— 三链一旦填了地址就会用错的 initData
- * 编码算出错的智能账户地址，故必须按链区分。
+ * 编码算出错的智能账户地址，故必须按链区分（当前三链一致，仍保留按链表以便日后分化）。
  */
 export const AA_KERNEL_VERSION: Record<AaChain, string> = {
-  oxachain: '0.3.0-beta',
   bsc: '0.3.1',
   ethereum: '0.3.1',
   base: '0.3.1',
@@ -96,7 +83,6 @@ export const AA_KERNEL_VERSION: Record<AaChain, string> = {
 
 /**
  * 各链 session validator 的**签名契约**（链上模块版本决定，**配错则每次 agent 调用恒 AA24**）：
- *   - 内部测试链 `0xfbbca78d…`：权限数组存链上，签名 = sessionId(32B) ‖ sig → `onchain`；
  *   - BSC / ETH / BASE（infraX 自研新模块）：链上只存 `permissionsHash`，签名需携带
  *     payload → `payload`（缺省 `onchain` 会静默失败，不报配置错）。
  *
@@ -106,7 +92,6 @@ export const AA_KERNEL_VERSION: Record<AaChain, string> = {
  * onchain」这一最危险的失败模式。取值与 aa-sdk 内置 `BUILTIN_CHAIN_DEFAULTS`（0.2.0）一致。
  */
 export const AA_SESSION_SIG_MODE: Record<AaChain, 'onchain' | 'payload'> = {
-  oxachain: 'onchain',
   bsc: 'payload',
   ethereum: 'payload',
   base: 'payload',
@@ -140,43 +125,30 @@ export function subscriptionManagerFor(chain: string): Address {
 
 /**
  * 该链的 escrow 金库 —— x402 轨道的续订目标（充值一期价格，网关按 Deposited
- * 事件记账续期）。与 services/x402.ts 的入账口径同源：内部测试链 沿用
- * X402_ESCROW_ADDRESS（回退 AA_ESCROW_ADDRESS），其余链需显式配置
- * `X402_<CHAIN>_ESCROW_ADDRESS`（infraX 口径）；未配置返回 null ⇒ 该链不能用
- * x402 轨道。**该地址必须与 payments 引擎 `tx.to == escrow` 判定所用地址同值**，
- * 否则充值上链成功但入账静默失败。
+ * 事件记账续期）。与 services/x402.ts 的入账口径同源（`x402EscrowFor`）：
+ * 各链需显式配置 `X402_<CHAIN>_ESCROW_ADDRESS`（infraX 口径）；未配置返回 null
+ * ⇒ 该链不能用 x402 轨道。**该地址必须与 payments 引擎 `tx.to == escrow` 判定所用
+ * 地址同值**，否则充值上链成功但入账静默失败。
  */
 export function escrowFor(chain: string): Address | null {
-  const addr =
-    chain === 'oxachain'
-      ? config.x402EscrowAddress || config.aaEscrowAddress
-      : chain === 'bsc'
-        ? config.x402EscrowAddressBsc
-        : chain === 'ethereum'
-          ? config.x402EscrowAddressEthereum
-          : chain === 'base'
-            ? config.x402EscrowAddressBase
-            : ''
+  const addr = isAaChain(chain) ? x402EscrowFor(chain) : ''
   return addr ? (addr as Address) : null
 }
 
 /**
  * 该链的**AA 服务费金库**（relay A-10 计费，aa-funding 的资金预检项之一）。
- * 内部测试链 用 aaEscrowAddress（`ESCROW_OXACHAIN_ADDRESS` → `AA_ESCROW_ADDRESS`）；
- * 其余链需显式配置 `ESCROW_<CHAIN>_ADDRESS`（infraX 口径），未配置返回 null
+ * 需显式配置 `ESCROW_<CHAIN>_ADDRESS`（infraX 口径），未配置返回 null
  * （该链的资金预检按不可用处理）。
  */
 export function relayEscrowFor(chain: string): Address | null {
   const addr =
-    chain === 'oxachain'
-      ? config.aaEscrowAddress
-      : chain === 'bsc'
-        ? config.aaRelayEscrowBsc
-        : chain === 'ethereum'
-          ? config.aaRelayEscrowEthereum
-          : chain === 'base'
-            ? config.aaRelayEscrowBase
-            : ''
+    chain === 'bsc'
+      ? config.aaRelayEscrowBsc
+      : chain === 'ethereum'
+        ? config.aaRelayEscrowEthereum
+        : chain === 'base'
+          ? config.aaRelayEscrowBase
+          : ''
   return addr ? (addr as Address) : null
 }
 
@@ -200,19 +172,17 @@ export function relayServiceFeeWeiFor(chain: string): bigint {
 
 /** 各链原生币符号（部署智能账户时的 chain 对象用）。 */
 export const NATIVE_SYMBOL: Record<AaChain, string> = {
-  oxachain: 'OXA',
   bsc: 'BNB',
   ethereum: 'ETH',
   base: 'ETH',
 }
 
 /**
- * aa-relay 的 chain 标识。`AA_RELAY_CHAIN` 是**我方**的键（把 'oxachain' 映射为
- * relay 侧使用的链标识），不是 relay 的单链约束 —— infraX 侧 relay 已四链就绪
- * （回执 E1），其余链按链名原样传参。
+ * aa-relay 的 chain 标识。infraX 侧 relay 按市场链名原样传参；
+ * `AA_RELAY_CHAIN` 是历史遗留的映射键，已无需要映射的链，保留配置项以兼容既有部署。
  */
 export function relayChainFor(chain: string): string {
-  return chain === 'oxachain' ? config.aaRelayChain : chain
+  return chain
 }
 
 /** SubscriptionManager.subscribe(uint256) selector（会话策略 target 与续订 UserOp 共用） */
@@ -259,11 +229,13 @@ export async function loadAaSdk(): Promise<any> {
 }
 
 export function isAutoRenewEnabled(): boolean {
-  return config.aaAutoRenewEnabled && Boolean(config.aaRelayUrl && config.aaRelayApiKey)
+  if (!config.aaAutoRenewEnabled || !config.aaRelayUrl || !config.aaRelayApiKey) return false
+  // 标准 Bundler RPC 走 wallet 模块 key（sk_wallet_*）；legacy 沿用 relay key。
+  return config.aaBundlerMode === 'legacy' || Boolean(config.aaBundlerApiKey)
 }
 
-/** 按链的 Kernel v3 AA 链配置（默认 内部测试链，保持既有调用点行为不变）。 */
-export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
+/** 按链的 Kernel v3 AA 链配置（默认 BSC）。 */
+export function getAaChainConfig(chain: AaChain = 'bsc'): any {
   const s = requireAaStack(chain)
   return {
     network: 'evm',
@@ -271,8 +243,8 @@ export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
     entryPointVersion: '0.7',
     entryPoint: s.entryPoint as Address,
     rpcUrl: s.rpcUrl,
-    kernelVersion: s.kernelVersion, // 按链：内部测试链 0.3.0-beta（4 参数），BSC/ETH/BASE 0.3.1（5 参数）
-    // 按链：三链 payload（链上只存 permissionsHash）／内部测试链 onchain。**必须显式传** ——
+    kernelVersion: s.kernelVersion, // 按链（当前 BSC/ETH/BASE 均为 0.3.1，5 参数 initData）
+    // 按链：三链 payload（链上只存 permissionsHash）。**必须显式传** ——
     // 本网关自建 chainConfig，aa-sdk 的 env 读取路径不经此处，缺省会静默走 onchain → 恒 AA24。
     sessionSigMode: AA_SESSION_SIG_MODE[chain],
     kernelFactory: s.kernelFactory as Address,
@@ -283,7 +255,7 @@ export function getAaChainConfig(chain: AaChain = 'oxachain'): any {
   }
 }
 
-export function aaPublicClient(chain: AaChain = 'oxachain') {
+export function aaPublicClient(chain: AaChain = 'bsc') {
   return createPublicClient({ transport: http(requireAaStack(chain).rpcUrl) })
 }
 
@@ -310,10 +282,81 @@ export class RelayRequestError extends Error {
   }
 }
 
-/** aa-relay 统一调用（X-API-Key 鉴权；code!==0 或非 2xx 抛错）。
- *  timeoutMs：默认 30s；/v1/session/revoke(wait:true) 等同步接口需覆盖 relay 的
+/**
+ * 标准 ERC-4337 Bundler RPC 错误（JSON-RPC 2.0 `error` 对象）。
+ * 与 RelayRequestError 的关键差异：余额不足不是 HTTP 402，而是 **HTTP 200 +
+ * `error.data.httpStatus === 402`**（Keel 2026-10-20 契约），**不可退避重试**。
+ */
+export class BundlerRpcError extends Error {
+  constructor(
+    message: string,
+    readonly code: number,
+    readonly data?: { code?: string; httpStatus?: number } & Record<string, unknown>,
+  ) {
+    super(message)
+    this.name = 'BundlerRpcError'
+  }
+
+  /** 余额不足（充值后重新提交，禁止重试） */
+  get isInsufficientFunds(): boolean {
+    return this.data?.httpStatus === 402 || this.data?.code === 'INSUFFICIENT_BALANCE'
+  }
+}
+
+/** 标准 Bundler RPC 端点：`{AA_BUNDLER_URL}/v1/bundler/{chain}` */
+export function bundlerRpcUrl(chain: AaChain = 'bsc'): string {
+  return `${config.aaBundlerUrl.replace(/\/+$/, '')}/v1/bundler/${chain}`
+}
+
+/** 标准 Bundler JSON-RPC 调用（Bearer sk_wallet_*；单请求，不自动 batch）。 */
+export async function bundlerRpc(
+  chain: AaChain,
+  method: string,
+  params: unknown[],
+  timeoutMs = 30_000,
+): Promise<any> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(bundlerRpcUrl(chain), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${config.aaBundlerApiKey}`,
+      },
+      body: JSON.stringify(
+        { jsonrpc: '2.0', id: Date.now(), method, params },
+        (_k, v) => (typeof v === 'bigint' ? v.toString() : v),
+      ),
+      signal: ctrl.signal,
+    })
+    const body = (await res.json().catch(() => null)) as
+      | { result?: any; error?: { code?: number; message?: string; data?: any } }
+      | null
+    if (!res.ok) {
+      throw new BundlerRpcError(
+        `bundler ${method} HTTP ${res.status}: ${body?.error?.message ?? res.statusText}`,
+        res.status,
+        body?.error?.data,
+      )
+    }
+    if (!body || body.error) {
+      throw new BundlerRpcError(
+        `bundler ${method} failed: ${body?.error?.message ?? 'empty response'}`,
+        typeof body?.error?.code === 'number' ? body.error.code : -32603,
+        body?.error?.data,
+      )
+    }
+    return body.result
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** aa-relay 统一调用（Keel canonical 入口 `https://keel.codes`；X-API-Key 鉴权；code!==0 或非 2xx 抛错）。
+ *  timeoutMs：默认 30s；`/v1/wallet/session/revoke`(wait:true) 等同步接口需覆盖 relay 的
  *  charge（escrow 上链 ~12s）+ bundler 模拟/收据轮询（≤120s）总耗时 → 150s。
- *  /v1/userops 的长耗时广播请走 submitUserOp（异步 202 + 轮询，避免长连接超时）。 */
+ *  UserOp 的长耗时广播请走 submitUserOp（异步 202 + 轮询，避免长连接超时）。 */
 export async function relayRequest(path: string, body?: unknown, timeoutMs = 30_000): Promise<any> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
@@ -339,9 +382,9 @@ export async function relayRequest(path: string, body?: unknown, timeoutMs = 30_
 }
 
 /**
- * `/v1/userops` 异步提交 + 轮询收据（infraX REQ-3 正式口径，2026-08-21）：
+ * legacy 通道：`/v1/wallet/session/userops` 异步提交 + 轮询收据（infraX REQ-3 正式口径，2026-08-21）：
  * 提交 `wait:false` → 立即 202 + userOpHash（长连接解耦，避免代理/网关超时）；
- * 随后 GET `/v1/userops/:hash` 轮询状态机。异步收据后 relay 后台自动结算退差
+ * 随后 GET `/v1/wallet/session/userops/:hash` 轮询状态机。异步收据后 relay 后台自动结算退差
  * （与同步同口径）。`pollMs` 内仍 pending 视为超时返回（预扣保留、仅告警），
  * 调用方按非致命处理。
  */
@@ -351,34 +394,64 @@ export interface UserOpSubmission {
   receipt?: any
 }
 
-/** /v1/userops 提交 + 轮询（单次尝试；retry 逻辑见 submitUserOp）。 */
-async function submitUserOpOnce(
+/** legacy：`/v1/wallet/session/userops` 提交 + 轮询（单次尝试；retry 见 submitUserOp）。 */
+async function submitUserOpLegacyOnce(
   op: any,
   opts: { pollMs?: number; pollIntervalMs?: number; chain?: AaChain } = {},
 ): Promise<UserOpSubmission> {
-  const { pollMs = 150_000, pollIntervalMs = 5_000, chain = 'oxachain' } = opts
-  const res = await relayRequest('/v1/userops', { chain: relayChainFor(chain), op, wait: false }, 30_000)
+  const { pollMs = 150_000, pollIntervalMs = 5_000, chain = 'bsc' } = opts
+  const res = await relayRequest('/v1/wallet/session/userops', { chain: relayChainFor(chain), op, wait: false }, 30_000)
   const userOpHash: string = res?.userOpHash ?? res?.opHash
-  if (!userOpHash) throw new Error(`aa-relay /v1/userops (wait:false) returned no userOpHash: ${JSON.stringify(res)}`)
+  if (!userOpHash) throw new Error(`aa-relay /v1/wallet/session/userops (wait:false) returned no userOpHash: ${JSON.stringify(res)}`)
   let status: UserOpSubmission['status'] =
     res?.status === 'confirmed' || res?.status === 'reverted' ? res.status : 'pending'
   let receipt: any = res?.receipt ?? null
   const deadline = Date.now() + pollMs
   while (status === 'pending' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, pollIntervalMs))
-    const q = await relayRequest(`/v1/userops/${userOpHash}`, undefined, 30_000)
+    const q = await relayRequest(`/v1/wallet/session/userops/${userOpHash}`, undefined, 30_000)
     status = q?.status === 'confirmed' || q?.status === 'reverted' ? q.status : 'pending'
     receipt = q?.receipt ?? receipt
   }
   return { userOpHash, status, receipt }
 }
 
-/** /v1/userops 提交（402 时指数退避重试）。
+/**
+ * standard：`eth_sendUserOperation` → `eth_getUserOperationReceipt` 轮询。
+ * 与 legacy 同语义（立即返回 hash、后台结算退差）；不重试——余额不足时
+ * Keel 返回 `error.data.httpStatus=402`，重试只会重复失败，充值后重新提交。
+ */
+async function submitUserOpStandardOnce(
+  op: any,
+  opts: { pollMs?: number; pollIntervalMs?: number; chain?: AaChain } = {},
+): Promise<UserOpSubmission> {
+  const { pollMs = 150_000, pollIntervalMs = 5_000, chain = 'bsc' } = opts
+  const aa = await loadAaSdk()
+  const cfg = getAaChainConfig(chain)
+  const rpcOp = aa.userOpToRpc(op)
+  const userOpHash: string = await bundlerRpc(chain, 'eth_sendUserOperation', [rpcOp, cfg.entryPoint])
+  if (!userOpHash) throw new Error(`bundler eth_sendUserOperation returned no userOpHash: ${JSON.stringify(userOpHash)}`)
+
+  let status: UserOpSubmission['status'] = 'pending'
+  let receipt: any = null
+  const deadline = Date.now() + pollMs
+  while (status === 'pending' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollIntervalMs))
+    const q = await bundlerRpc(chain, 'eth_getUserOperationReceipt', [userOpHash])
+    if (!q) continue
+    receipt = q.receipt ?? q
+    status = q.success === true || q.receipt?.status === '0x1' ? 'confirmed' : 'reverted'
+  }
+  return { userOpHash, status, receipt }
+}
+
+/** UserOp 提交（按 `AA_BUNDLER_MODE` 选择通道）。
  *
- *  为什么只重试 402：relay 先预扣后广播，402 = 预扣失败且**未广播**（幂等安全）。
- *  典型场景是 ETH 主网 gas 高涨使预扣额顶到 escrow 的 perTx 限额（infraX reply2 §3.7）——
- *  退避后 relay 按当时 gas 重算预扣，gas 回落即可通过；仍不通过则由调用方按常规失败处理
- *  （续订下一轮扫描再试，不会静默成功）。
+ *  legacy 模式仅在 402 时指数退避重试：relay 先预扣后广播，402 = 预扣失败且
+ *  **未广播**（幂等安全）。典型场景是 ETH 主网 gas 高涨使预扣额顶到 escrow 的
+ *  perTx 限额（infraX reply2 §3.7）——退避后 relay 按当时 gas 重算预扣。
+ *  standard（默认）**不重试任何错误**：余额不足是 HTTP 200 + data.httpStatus=402，
+ *  充值后重新提交即可；网关侧由下一轮扫描自然重试。
  *  重试次数/退避基数见 config.aaRelay402Retries / aaRelay402BackoffSec（指数：1×→2×→4×）。 */
 export async function submitUserOp(
   op: any,
@@ -390,10 +463,11 @@ export async function submitUserOp(
     backoffSec?: number
   } = {},
 ): Promise<UserOpSubmission> {
+  if (config.aaBundlerMode !== 'legacy') return submitUserOpStandardOnce(op, opts)
   const { retries = config.aaRelay402Retries, backoffSec = config.aaRelay402BackoffSec } = opts
   for (let attempt = 0; ; attempt++) {
     try {
-      return await submitUserOpOnce(op, opts)
+      return await submitUserOpLegacyOnce(op, opts)
     } catch (err) {
       const retryable = err instanceof RelayRequestError && err.isInsufficientFunds && attempt < retries
       if (!retryable) throw err
@@ -409,7 +483,7 @@ export async function submitUserOp(
  * `ESCROW_ETHEREUM_PER_TX_LIMIT = 0.05 ETH` —— gas ≥ ~14 gwei 时单次预扣即触顶 → 402
  * （infraX reply2 §3.7）。收敛上限可把预扣压在限额内；代价是 gas 高涨期间 UserOp 可能
  * 不被打包，由 `submitUserOp` 的 402 退避重试兜底。
- * 内部测试链 沿用现状（不设上限），需要时再加。
+ * 未配置的链不设上限。
  */
 export function maxFeePerGasCapWei(chain: string): bigint | null {
   const gwei =
@@ -439,7 +513,7 @@ export function applyFeeCap(
 
 /** EIP-1559 fee 估算（失败用兜底，不阻断流程）—— 按链取 gas 市场，再套该链上限。 */
 export async function estimateFees(
-  chain: AaChain = 'oxachain',
+  chain: AaChain = 'bsc',
 ): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
   let fees = { ...DEFAULT_FEE }
   try {
