@@ -354,9 +354,10 @@ export async function bundlerRpc(
 }
 
 /** aa-relay 统一调用（Keel canonical 入口 `https://keel.codes`；code!==0 或非 2xx 抛错）。
- *  鉴权同时带 `X-API-Key` 与 `Authorization: Bearer`：canonical `/v1/wallet/session/*`
- *  只认 `sk_wallet_*` 的 Bearer（X-API-Key 会 401）；`/aa-relay/` 前缀入口两者皆认
- *  （bridge key 走前缀过渡时不受影响）。
+ *  鉴权**只发** `Authorization: Bearer`：canonical `/v1/wallet/session/*` 认 `sk_wallet_*`
+ *  的 Bearer；`/aa-relay/` 前缀入口对 bridge key 同样认 Bearer。
+ *  ⚠️ 不能同时带 `X-API-Key` —— 实测 wallet key 下 Bearer+X-API-Key 会被 X-API-Key
+ *  分支判 401（`{"code":"UNAUTHORIZED"}`）。
  *  timeoutMs：默认 30s；`/v1/wallet/session/revoke`(wait:true) 等同步接口需覆盖 relay 的
  *  charge（escrow 上链 ~12s）+ bundler 模拟/收据轮询（≤120s）总耗时 → 150s。
  *  UserOp 的长耗时广播请走 submitUserOp（异步 202 + 轮询，避免长连接超时）。 */
@@ -368,7 +369,6 @@ export async function relayRequest(path: string, body?: unknown, timeoutMs = 30_
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-api-key': config.aaRelayApiKey,
         authorization: `Bearer ${config.aaRelayApiKey}`,
       },
       body: body === undefined ? undefined : JSON.stringify(body, (_k, v) => (typeof v === 'bigint' ? v.toString() : v)),
