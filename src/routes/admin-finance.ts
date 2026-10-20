@@ -136,9 +136,8 @@ router.get('/payments', async (req: Request, res: Response) => {
 
     const result = {
       stripe: {
-        configured: Boolean(config.stripeSecretKey && config.stripeWebhookSecret),
-        secretKeySet: Boolean(config.stripeSecretKey),
-        webhookSecretSet: Boolean(config.stripeWebhookSecret),
+        // payments 0.3.0 已移除 Stripe rail：只保留历史订阅计数供对账。
+        retired: true,
         subscriptions: fiatSubs.rows[0],
       },
       x402: {

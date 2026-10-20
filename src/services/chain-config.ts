@@ -57,14 +57,6 @@ export function x402ChainKey(): ChainKey {
   return 'bsc'
 }
 
-/** MPP 渠道结算链（配置值 MPP_CHAIN，同上：非法配置回退生产链 并告警）。 */
-export function mppChainKey(): ChainKey {
-  const chain = normalizeChainIn(config.mppChain, SETTLEMENT_CHAINS)
-  if (chain) return chain
-  console.warn(`[chain-config] MPP_CHAIN="${config.mppChain}" 不是已开通的 mpp 链，回退 "bsc"`)
-  return 'bsc'
-}
-
 /** x402 escrow 金库地址（按链；未配置返回空串，表示该链只走 EOA 直转）。 */
 export function x402EscrowFor(chain: ChainKey): string {
   switch (chain) {

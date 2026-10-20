@@ -6,11 +6,11 @@
 // (tables, subscription business) lives in payments-bridge.ts.
 // ---------------------------------------------------------------------------
 
-import { PaymentsService, PgAuthorizationStore, PgMPPSessionStore } from '@0xinfrax/payments'
+import { PaymentsService, PgAuthorizationStore } from '@0xinfrax/payments'
 import { config } from '../config'
 import { getPool } from '../lib/db'
-import { x402ChainKey, x402EscrowFor, mppChainKey, CHAINS } from './chain-config'
-import { actoraPaymentStore, paymentsBridge } from './payments-bridge'
+import { x402ChainKey, x402EscrowFor, CHAINS } from './chain-config'
+import { actoraPaymentStore } from './payments-bridge'
 
 /** x402 结算链（配置值，非法则回退 bsc）——引擎与其 escrow 地址共用同一判定。 */
 const chain = x402ChainKey()
@@ -42,14 +42,6 @@ export const paymentsService = new PaymentsService({
       subscriptionManager: config.subscriptionManagerBase,
     },
   },
-  stripe: config.stripeSecretKey
-    ? {
-        secretKey: config.stripeSecretKey,
-        webhookSecret: config.stripeWebhookSecret,
-        apiBase: config.stripeApiBase,
-        tokenUsdPrice: config.fiatTokenUsdPrice,
-      }
-    : undefined,
   x402: {
     enabled: config.x402Enabled,
     payTo: config.x402PayTo,
@@ -75,29 +67,10 @@ export const paymentsService = new PaymentsService({
           ]
         : undefined,
   },
-  // MPP channels use the generic module-owned payment_sessions tables on the
-  // gateway database. Since @0xinfrax/payments@0.1.3 restored the a2a rail
-  // (intent → settle) and the period-authorization rail, both now run inside
-  // the generic engine (see PROGRESS R17.6 / infrax payments 0.1.3). The
-  // period seam points at the module's PgAuthorizationStore, which owns the
-  // payment_authorizations table created by gateway migration 021.
-  mpp:
-    config.mppEnabled && config.mppDomain && config.mppPayee
-      ? {
-          enabled: true,
-          domain: config.mppDomain,
-          payee: config.mppPayee,
-          chain: mppChainKey(),
-          settleThresholdWei: config.mppSettleThresholdWei,
-          settleIntervalSec: config.mppSettleIntervalSec,
-        }
-      : undefined,
-  mppStore: config.mppEnabled ? new PgMPPSessionStore(getPool()) : undefined,
   // a2a rail: enabled when the x402 verification engine is on (module default).
   a2a: { enabled: config.x402Enabled },
   // Period-authorization seam: module-owned payment_authorizations table.
   authorizations: new PgAuthorizationStore(getPool()),
-  onWebhookEvent: (event) => paymentsBridge.handleWebhookEvent(event),
   logger: {
     info: (msg) => console.log(`[payments] ${msg}`),
     warn: (msg) => console.warn(`[payments] ${msg}`),

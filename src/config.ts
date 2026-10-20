@@ -178,15 +178,8 @@ export const config = {
   chainRpcUrlBase: process.env.CHAIN_RPC_URL_BASE || '',
 
   // ── Fiat subscriptions (A1) ──────────────────────────────────────────────
-  // Empty keys = feature disabled (endpoints respond 503 with a clear hint).
-  stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
-  stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
-  // Stripe API base — override for local mock servers / proxies (default = real Stripe).
-  stripeApiBase: process.env.STRIPE_API_BASE || 'https://api.stripe.com/v1',
-  // Auto-pricing for fiat checkout: when the caller sends planId without
-  // amountCents, the on-chain plan price (wei) is converted with this
-  // native-token → USD price: amountCents = (planWei / 1e18) × price × 100.
-  // Default 1 (placeholder) — production MUST set the real token price.
+  // 2026-10-20：@0xinfrax/payments 0.3.0 移除 Stripe rail，故 STRIPE_* 不再读取；
+  // 仅保留 FIAT_TOKEN_USD_PRICE 供历史收益换算（usdToWei）。
   fiatTokenUsdPrice: parseFloat(process.env.FIAT_TOKEN_USD_PRICE || '1'),
 
   // ── Fiat payout settlement（平台代收 → 链上代付）──────────────────────────
@@ -219,6 +212,15 @@ export const config = {
   x402EscrowAddressBsc: process.env.X402_BSC_ESCROW_ADDRESS || '',
   x402EscrowAddressEthereum: process.env.X402_ETHEREUM_ESCROW_ADDRESS || '',
   x402EscrowAddressBase: process.env.X402_BASE_ESCROW_ADDRESS || '',
+
+  // ── WS9 结算承诺中继（Option A：SettlementRegistry）───────────────────────
+  // 默认关闭。开启后把 PC-4 `getSettlement(reference)` 的记录写入链上
+  // SettlementRegistry，供 PaymentReputationOracle 在非 ERC-8183 轨道上核验。
+  // writer 地址须先由 Oracle 部署脚本 `SETTLEMENT_WRITER` 授权。
+  settlementCommitEnabled: process.env.SETTLEMENT_COMMIT_ENABLED === 'true',
+  settlementRegistryAddress: process.env.SETTLEMENT_REGISTRY_ADDRESS || '',
+  settlementWriterPrivateKey: process.env.SETTLEMENT_WRITER_PRIVATE_KEY || '',
+  settlementCommitChain: process.env.SETTLEMENT_COMMIT_CHAIN || 'bsc',
 
   // ── User Session Key auto-pay（AItrader REQ-1）────────────────────────────
   // 端用户授权 x402-pay Session Key 后，A2A 委派余额不足时经 infraX session-key 引擎
@@ -256,15 +258,8 @@ export const config = {
   periodPriceWei: process.env.PERIOD_PRICE_WEI || '2000000000000000',
   periodMaxPeriods: parseInt(process.env.PERIOD_MAX_PERIODS || '12', 10),
 
-  // ── MPP payment channels (P2) ────────────────────────────────────────────
-  // Payer pre-funds a channel on-chain, then signs cumulative vouchers;
-  // consumption is settled in batch (threshold / interval).
-  mppEnabled: process.env.MPP_ENABLED === 'true',
-  mppDomain: process.env.MPP_DOMAIN || '',
-  mppPayee: process.env.MPP_PAYEE || '',
-  mppChain: process.env.MPP_CHAIN || 'bsc',
-  mppSettleThresholdWei: process.env.MPP_SETTLE_THRESHOLD_WEI || '1000000000000000000',
-  mppSettleIntervalSec: parseInt(process.env.MPP_SETTLE_INTERVAL_SEC || '86400', 10),
+  // ── MPP payment channels（已退役）────────────────────────────────────────
+  // payments 0.3.0 移除 MPP rail；这些键仅保留给历史部署脚本兼容，代码不再读取。
 
   // ── ERC-4337 auto-renew（t9）─────────────────────────────────────────────
   // 自动续订 = 用户 EOA 一次授权（Kernel v3 智能账户 + session key）后，服务端

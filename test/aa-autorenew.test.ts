@@ -174,6 +174,7 @@ import { resolveCurrentSubscription, resumeAutoRenew, runAutoRenewScan, watchFun
 import { resolveExistingSessionId } from '../src/services/aa-account'
 import {
   createAutoRenew,
+  disableAutoRenew,
   enableCallFor,
   erc20ApproveCap,
   isTokenPlan,
@@ -219,6 +220,10 @@ function mockQueries(
     plan?: any[]
     /** fiat_subscriptions 指针查询（x402 轨道的订阅锚点） */
     fiatPointer?: any[]
+    /** 方案 A：同 (subscriber, chain) 已启用计划（session 策略聚合输入） */
+    renewPlans?: any[]
+    /** 方案 A：disable 时同 session 其他活跃计划探测 */
+    sharedActive?: any[]
   } = {},
 ) {
   queryMock.mockImplementation((sql: unknown) => {
@@ -227,6 +232,8 @@ function mockQueries(
     if (sql.includes('subscription_id > $5')) return Promise.resolve({ rows: branches.newer ?? [] })
     if (sql.includes('status IN (1,2)')) return Promise.resolve({ rows: branches.fallback ?? [] })
     if (sql.includes('FROM aa_auto_renew WHERE renew_status')) return Promise.resolve({ rows: branches.enabled ?? [] })
+    if (sql.includes('FROM aa_auto_renew ar')) return Promise.resolve({ rows: branches.renewPlans ?? [] })
+    if (sql.includes('SELECT 1 FROM aa_auto_renew')) return Promise.resolve({ rows: branches.sharedActive ?? [] })
     if (sql.includes('FROM fiat_subscriptions')) {
       // 更新订阅探测（fs.id > $4）→ 空；指针/按 id 查询 → fiatPointer；回退分支 → 空
       if (sql.includes('fs.id > $4')) return Promise.resolve({ rows: [] })
@@ -547,7 +554,7 @@ describe('submitUserOp — 标准 Bundler RPC（AA_BUNDLER_MODE=standard）', ()
 describe('resumeAutoRenew — 暂停恢复', () => {
   beforeEach(() => queryMock.mockReset())
 
-  it('paused 行 → 恢复为 enabled 并重置失败计数', async () => {
+  it('paused / awaiting_gas 行 → 恢复为 enabled 并重置失败计数', async () => {
     queryMock.mockImplementation(async (sql: unknown) => ({
       rows: typeof sql === 'string' && sql.includes('RETURNING plan_id') ? [{ plan_id: 1 }] : [],
     }))
@@ -555,10 +562,10 @@ describe('resumeAutoRenew — 暂停恢复', () => {
     const updateSql = queryMock.mock.calls.map((c: unknown[]) => c[0] as string).find(s => typeof s === 'string' && s.includes('RETURNING plan_id'))
     expect(updateSql).toContain(`renew_status = 'enabled'`)
     expect(updateSql).toContain('renew_fail_count = 0')
-    expect(updateSql).toContain(`AND renew_status = 'paused'`)
+    expect(updateSql).toContain(`AND renew_status IN ('paused', 'awaiting_gas')`)
   })
 
-  it('非 paused 行 → 404 错误（无静默成功）', async () => {
+  it('非 paused / awaiting_gas 行 → 404 错误（无静默成功）', async () => {
     queryMock.mockImplementation(async () => ({ rows: [] }))
     const err = await resumeAutoRenew({ subscriber: EOA, agentId: 1, planId: 1 }).catch((e: Error & { status?: number }) => e)
     expect(err.status).toBe(404)
@@ -976,6 +983,102 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
     expect(err.message).toContain('only supported on the chain rail')
     expect(fetchSpy).not.toHaveBeenCalled() // 未创建 session、未产生任何链上副作用
   })
+
+  it('方案 A — 同链已有原生币计划：单条 subscribe 权限按最高单价 / 合计日限聚合', async () => {
+    mockQueries({
+      pointer: [subRow(10, 1, { amount_wei: '1000000000000000', subscriber: EOA })],
+      plan: [{ plan_id: 2, agent_id: 1, price: '1000000000000000', active: true, pay_token: ZERO_ADDR }],
+      // 已启用的另一个计划（价格更高）：必须并入同一个 session 的策略
+      renewPlans: [{ plan_id: 1, rail: 'chain', price: '2000000000000000', pay_token: ZERO_ADDR }],
+    })
+    const fetchSpy = sessionFetch()
+    await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 2,
+      subscriptionId: 10,
+      planPriceWei: '1000000000000000',
+      chain: 'bsc',
+    })
+    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
+    expect(permissions).toHaveLength(2)
+    expect(permissions[0]).toMatchObject({
+      targets: [SM],
+      selectors: [SUBSCRIBE_SELECTOR],
+      valueLimit: '2000000000000000', // 单笔 = 最高单价
+      dailyLimit: '3000000000000000', // 每天可续订全部计划
+      countLimit: 732, // 366 × 2 个计划
+    })
+    expect(permissions[1].selectors).toEqual(['0x8da5cb5b'])
+    expect(aaState.benignCall.data).toBe('0x8da5cb5b')
+  })
+
+  it('方案 A — 同 token 多计划：一次性授信额度 = Σ(price × 最大续订次数)', async () => {
+    mockQueries({
+      pointer: [subRow(10, 1, { amount_wei: '1000000', subscriber: EOA })],
+      plan: [{ plan_id: 2, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+      renewPlans: [{ plan_id: 1, rail: 'chain', price: '2000000', pay_token: USDC }],
+    })
+    const fetchSpy = sessionFetch()
+    await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 2,
+      subscriptionId: 10,
+      planPriceWei: '1000000',
+      chain: 'bsc',
+    })
+    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
+    expect(permissions[0].tokenLimits).toEqual([
+      { token: USDC.toLowerCase(), maxPerTx: '1098000000', maxDaily: '1098000000' },
+    ])
+    expect(permissions[0].countLimit).toBe(1)
+    expect(permissions[1].countLimit).toBe(732)
+    expect(decodeFunctionData({ abi: APPROVE_ABI, data: aaState.benignCall.data }).args[1]).toBe(1_098_000_000n)
+  })
+
+  it('方案 A — 同链出现第二个 ERC-20 token（一笔良性调用无法预授信两个）→ 422', async () => {
+    const USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7'
+    mockQueries({
+      pointer: [subRow(10, 1, { amount_wei: '1000000', subscriber: EOA })],
+      plan: [{ plan_id: 2, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+      renewPlans: [{ plan_id: 1, rail: 'chain', price: '1000000', pay_token: USDT }],
+    })
+    const fetchSpy = sessionFetch()
+    const err = await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 2,
+      subscriptionId: 10,
+      planPriceWei: '1000000',
+      chain: 'bsc',
+    }).catch((e: Error & { status?: number }) => e)
+    expect(err.status).toBe(422)
+    expect(err.message).toContain('only one ERC-20 token')
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('方案 A — disable：共享 session 仍被其他计划使用时不得撤销链上 session', () => {
+  beforeEach(() => queryMock.mockReset())
+
+  it('同 session 仍有 enabled 计划 → 只本地停用，不构造撤销 draft', async () => {
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (typeof sql !== 'string') return { rows: [] }
+      if (sql.includes('SELECT account_address, session_id FROM aa_auto_renew')) {
+        return { rows: [{ account_address: ACCOUNT, session_id: '0x' + 'dd'.repeat(32) }] }
+      }
+      if (sql.includes('SELECT 1 FROM aa_auto_renew')) return { rows: [{ ok: 1 }] }
+      return { rows: [] }
+    })
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+    const r = await disableAutoRenew({ subscriber: EOA, agentId: 1, planId: 2, chain: 'bsc' })
+    expect(r.sessionId).toBe('0x' + 'dd'.repeat(32))
+    expect(r.disableUserOpHash).toBeUndefined()
+    expect(fetchSpy).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
 })
 
 describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pull）', () => {
@@ -1072,5 +1175,26 @@ describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pu
     expect(paused).toBeDefined()
     const params = (paused as unknown[])[1] as string[]
     expect(params.some((v) => String(v).includes('ERC-20 priced plans are only supported on the chain rail'))).toBe(true)
+  })
+
+  it('资金不足 → 挂起 awaiting_gas（不计失败、不暂停），不发起 UserOp', async () => {
+    mockQueries({
+      enabled: [enabledRow('chain')],
+      pointer: [subRow(10, 1, { expires_at: expiresSoon(), amount_wei: '1000000' })],
+      plan: [{ price: '1000000', period: 'month', active: true, pay_token: USDC }],
+    })
+    fundingMock.native = 0n
+    fundingMock.epDeposit = 0n
+    fundingMock.escrow = 0n
+    const r = await runAutoRenewScan()
+    expect(r).toEqual({ checked: 1, renewed: 0, failed: 0, alerts: 0 })
+    expect(aaState.sessionCall).toBeNull()
+    const sqls = queryMock.mock.calls.map((c) => String(c[0]))
+    // 扫描必须覆盖 awaiting_gas，充值到位后自动恢复
+    expect(sqls.some((s) => s.includes(`renew_status IN ('enabled', 'awaiting_gas')`))).toBe(true)
+    expect(sqls.some((s) => s.includes(`renew_status = 'awaiting_gas'`))).toBe(true)
+    // 资金不足属可自愈：不递增失败计数、不暂停
+    expect(sqls.some((s) => s.includes('renew_fail_count = renew_fail_count + 1'))).toBe(false)
+    expect(sqls.some((s) => s.includes(`renew_status = 'paused'`))).toBe(false)
   })
 })

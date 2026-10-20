@@ -17,7 +17,6 @@ import type {
   PaymentIntentInput,
   PaymentIntentStatus,
   PaymentStore,
-  WebhookEvent,
 } from '@0xinfrax/payments'
 import { getPool } from '../lib/db'
 import { PERIOD_SECONDS } from '../lib/constants'
@@ -26,26 +25,7 @@ import { chainDataReader, log } from './chain-data-reader'
 import { PENDING_RAIL } from './a2a-pay-log'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
-import { normalizeChain, type ChainKey as LocalChainKey } from './chain-config'
-
-// ── Platform fee (basis points) with a short TTL cache ─────────────────────
-let platformFeeBpsCache: { bps: number; at: number } | null = null
-const PLATFORM_FEE_BPS_TTL_MS = 5 * 60_000
-const PLATFORM_FEE_BPS_FALLBACK = 250
-
-async function resolvePlatformFeeBps(): Promise<number> {
-  const now = Date.now()
-  if (platformFeeBpsCache && now - platformFeeBpsCache.at < PLATFORM_FEE_BPS_TTL_MS) {
-    return platformFeeBpsCache.bps
-  }
-  try {
-    const bps = await chainDataReader.platformFeeBps('bsc')
-    platformFeeBpsCache = { bps, at: now }
-    return bps
-  } catch {
-    return PLATFORM_FEE_BPS_FALLBACK
-  }
-}
+import { type ChainKey as LocalChainKey } from './chain-config'
 
 // ── Access sub-decisions (PC-1/AX-5 injected composer sources) ─────────────
 // 宿主只提供「子判定来源」，OR 组合与优先级交由引擎默认组合器执行。
@@ -204,103 +184,10 @@ export class ActoraPaymentStore implements PaymentStore {
 export const actoraPaymentStore = new ActoraPaymentStore()
 
 // ── Payments bridge: business callbacks from the generic engine ────────────
+// 注：payments 0.3.0 起引擎移除 fiat（Stripe）与 MPP 两条 rail，宿主侧不再有
+// webhook 回调；fiat_subscriptions / fiat_payouts 仅保留历史只读查询与 x402 记账。
 
 export class PaymentsBridge {
-  /** Normalized provider webhook event → Actora fiat_subscriptions state. */
-  async handleWebhookEvent(event: WebhookEvent): Promise<void> {
-    const pool = getPool()
-    const obj = event.object
-
-    switch (event.type) {
-      case 'checkout.session.completed': {
-        const ref = String(obj.client_reference_id ?? '').split('|')
-        const subscriber = ref[0] ?? ''
-        // R19.3 / D11: clientReference shape `${subscriber}|0|${planId}|tenant-plan`
-        // — bind the purchased platform plan onto the tenant instead of an agent sub.
-        if (ref[3] === 'tenant-plan') {
-          const planId = ref[2] ?? ''
-          if (!subscriber || !planId) break
-          await this.bindTenantPlan({ subscriber, planId, reference: String(obj.id ?? '') })
-          break
-        }
-        const agentId = Number(ref[1] ?? 0)
-        if (!subscriber || !agentId) break
-        const amountCents = Number(obj.amount_total ?? 0)
-        // 下单链（引擎把 checkout metadata 回传到 session.metadata）：法币收益按
-        // agent 所在链付原生币，必须随订阅一起记下来（结算时按链出金）。
-        const chainMeta = String(obj.metadata?.chain ?? '').trim().toLowerCase()
-        const chain = chainMeta ? normalizeChain(chainMeta) : null
-        await pool.query(
-          `INSERT INTO fiat_subscriptions (subscriber, agent_id, provider, provider_sub_id, status, currency, amount_cents, chain, starts_at)
-           VALUES ($1, $2, 'stripe', $3, 'active', $4, $5, $6, NOW())
-           ON CONFLICT (provider_sub_id) DO UPDATE
-             SET status = 'active',
-                 chain = COALESCE(EXCLUDED.chain, fiat_subscriptions.chain),
-                 updated_at = NOW()`,
-          [subscriber, agentId, String(obj.subscription ?? ''), String(obj.currency ?? 'usd'), amountCents, chain]
-        )
-        log.info(`webhook checkout.session.completed (subscriber=${subscriber}, agentId=${agentId}, amountCents=${amountCents}, chain=${chain ?? '-'})`)
-        break
-      }
-      case 'invoice.paid': {
-        const subId = String(obj.subscription ?? '')
-        if (!subId) break
-        const line = Array.isArray(obj.lines?.data) ? obj.lines.data[0] : null
-        const periodEnd = line?.period?.end ? new Date(line.period.end * 1000) : null
-        const amountCents = Number(obj.amount_paid ?? 0)
-        // Prefer the real buyer row created by checkout.session.completed.
-        const { rows: existing } = await pool.query(
-          'SELECT id, subscriber, agent_id, chain FROM fiat_subscriptions WHERE provider_sub_id = $1',
-          [subId]
-        )
-        let sub = existing[0] ?? null
-        if (sub) {
-          await pool.query(
-            `UPDATE fiat_subscriptions SET status='active', amount_cents=$2, expires_at=$3, updated_at=NOW()
-             WHERE provider_sub_id = $1`,
-            [subId, amountCents, periodEnd]
-          )
-        } else {
-          const { rows: inserted } = await pool.query(
-            `INSERT INTO fiat_subscriptions (subscriber, agent_id, provider, provider_sub_id, status, currency, amount_cents, starts_at, expires_at)
-             VALUES ('', 0, 'stripe', $1, 'active', $2, $3, NOW(), $4)
-             ON CONFLICT (provider_sub_id) DO NOTHING
-             RETURNING id, subscriber, agent_id`,
-            [subId, String(obj.currency ?? 'usd'), amountCents, periodEnd]
-          )
-          sub = inserted[0] ?? null
-        }
-        // Per-period payout row for creator/platform reconciliation.
-        // creator 按 (agent_id, chain) 解析 —— plan_id/agent_id 只在链内唯一
-        // （migration 035），跨链同名 agent_id 不能串价/串人。
-        if (sub && Number(sub.agent_id) > 0) {
-          const creator = await pool.query(
-            `SELECT creator FROM subscription_plans
-             WHERE agent_id = $1 AND ($2::text IS NULL OR chain = $2)
-             LIMIT 1`,
-            [sub.agent_id, sub.chain ?? null]
-          )
-          const platformCut = Math.floor((amountCents * await resolvePlatformFeeBps()) / 10000)
-          await pool.query(
-            `INSERT INTO fiat_payouts (subscription_id, creator, agent_id, amount_cents, currency, platform_cut_cents, invoice_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-            [sub.id, creator.rows[0]?.creator ?? null, sub.agent_id, amountCents, String(obj.currency ?? 'usd'), platformCut, String(obj.id ?? '')]
-          )
-        }
-        log.info(`webhook invoice.paid (sub=${subId}, amountCents=${amountCents}, periodEnd=${periodEnd?.toISOString() ?? '-'})`)
-        break
-      }
-      case 'customer.subscription.deleted': {
-        const subId = String(obj.id ?? '')
-        await pool.query(`UPDATE fiat_subscriptions SET status='cancelled', updated_at=NOW() WHERE provider_sub_id = $1`, [subId])
-        log.info(`webhook customer.subscription.deleted (sub=${subId})`)
-        break
-      }
-      default:
-        break
-    }
-  }
-
   /** Register/refresh an x402 (native-token period) subscription. */
   async registerX402Subscription(input: {
     subscriber: string

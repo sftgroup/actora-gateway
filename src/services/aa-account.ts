@@ -180,6 +180,15 @@ export async function resolveExistingSessionId(
     [subscriber.toLowerCase(), agentId, planId, chain],
   )
   if (rows[0]?.session_id) return String(rows[0].session_id)
+  // 方案 A：session 在 (subscriber, chain) 维度共享 —— 本次计划尚未登记（如开启第 2 个计划
+  // 先触发 L12 撤销）时，用同链其他计划的 session_id 解析链上残留。
+  const shared = await getPool().query(
+    `SELECT session_id FROM aa_auto_renew
+     WHERE subscriber = $1 AND chain = $2 AND session_id IS NOT NULL AND session_id <> ''
+     ORDER BY updated_at DESC LIMIT 1`,
+    [subscriber.toLowerCase(), chain],
+  )
+  if (shared.rows[0]?.session_id) return String(shared.rows[0].session_id)
   try {
     const list = await relayRequest(
       `/v1/wallet/session?chain=${encodeURIComponent(relayChainFor(chain))}&product=${AA_RELAY_PRODUCT}&account=${accountAddress}`,

@@ -8,11 +8,12 @@
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "migration:inventory": "node scripts/migration-inventory.mjs"
   },
   "dependencies": {
     "@0xinfrax/aa-sdk": "^0.2.1",
-    "@0xinfrax/payments": "^0.2.2",
+    "@0xinfrax/payments": "^0.3.0",
     "@actora/sdk": "^0.20.5",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",

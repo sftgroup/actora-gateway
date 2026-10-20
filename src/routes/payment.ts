@@ -22,6 +22,7 @@ import {
   normalizeReference,
   recordSettlement,
 } from '../services/payment-settlements'
+import { commitSettlementByReference } from '../services/settlement-commit'
 
 const router = Router()
 
@@ -102,6 +103,8 @@ router.post('/x402/verify', async (req: Request, res: Response, next: NextFuncti
       txHash,
     })
     res.json({ ...record, idempotent: !created })
+    // WS9 Option A：新结算异步上链（不阻塞响应；未开启或缺少 metadata.agentId 时自动跳过）
+    if (created) void commitSettlementByReference(reference)
   } catch (err) {
     if (err instanceof SettlementError) {
       res.status(err.status).json({ error: err.message })

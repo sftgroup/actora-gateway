@@ -157,7 +157,7 @@ export class A2APeriodService {
     if (BigInt(amountWei) !== BigInt(periodPriceWei) * BigInt(periods)) {
       throw new PaymentError('INVALID_INPUT', 'period: amountWei must equal periodPriceWei × periods', 400)
     }
-    const verified = await paymentsService.verifyPayment(txHash, chain)
+    const verified = (await paymentsService.x402?.verifyAndCredit(txHash, chain)) ?? null
     if (!verified) {
       throw new PaymentError('INVALID_INPUT', 'period: transaction is not a valid payment to the platform wallet', 422)
     }

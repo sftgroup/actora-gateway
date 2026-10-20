@@ -22,6 +22,10 @@
 //   revoke  owner 签名 disable UserOp 上链撤销（L12 残留自愈）
 //   list    我的自动续订登记列表
 // 续订 cron / daemon / 资金巡检在 aa-renewal；账户部署 / 残留检测在 aa-account。
+//
+// 方案 A（2026-10-21）：Keel 口径 **每智能账户每链仅 1 个活跃 session**，故 session
+// 与计划解耦 —— 同一 (subscriber, chain) 的所有计划共用一个 session，策略按该链全部
+// 启用计划聚合（详见「方案 A」段）。登记表仍是每计划一行（续订锚点按计划维度）。
 // ---------------------------------------------------------------------------
 
 import {
@@ -161,19 +165,171 @@ export function enableCallFor(
   payToken: string | null | undefined,
   planPriceWei: bigint,
 ): { target: Address; value: bigint; data: Hex } {
-  const sm = subscriptionManagerFor(chain)
   if (!isTokenPlan(payToken)) {
-    return { target: sm, value: 0n, data: OWNER_SELECTOR }
+    // 原生币计划：SubscriptionManager.owner()（无副作用，历史口径）
+    return { target: subscriptionManagerFor(chain), value: 0n, data: OWNER_SELECTOR }
   }
+  return approveCall(chain, String(payToken), erc20ApproveCap(planPriceWei))
+}
+
+/** `token.approve(SubscriptionManager, cap)` —— 一次性授信的唯一表达方式。 */
+function approveCall(chain: string, token: string, cap: bigint): { target: Address; value: bigint; data: Hex } {
   return {
-    target: String(payToken).toLowerCase() as Address,
+    target: token.toLowerCase() as Address,
     value: 0n,
     data: encodeFunctionData({
       abi: ERC20_APPROVE_ABI,
       functionName: 'approve',
-      args: [sm, erc20ApproveCap(planPriceWei)],
+      args: [subscriptionManagerFor(chain), cap],
     }),
   }
+}
+
+// ============================================================================
+// 方案 A：单 session 覆盖多计划（session 与计划解耦）
+// ============================================================================
+// 旧实现按 (subscriber, agentId, planId, chain) 各建一个 session；Keel 每账户每链只允许
+// 1 个活跃 session，于是同一用户开启第 2 个计划会顶掉第 1 个 → 静默不续订。现在：
+//   · 登记表仍每计划一行（续订锚点 current_subscription_id 必须按计划维度）；
+//   · session_id / session_signer / session_key_enc / policy_json 在
+//     (subscriber, chain) 维度完全共享，策略按该链全部 enabled/pending 计划聚合：
+//       - subscribe：统一白名单，valueLimit = 最高单价，dailyLimit = 单日全部合计；
+//       - escrow.deposit（x402）：同上；
+//       - ERC-20 一次性授信：按 token 汇总额度（Σ price × 最大续订次数）。ENABLE-mode
+//         只有一笔良性调用 ⇒ 同一 session 只能预授信一个 token，第二个 token 显式 422。
+//   · 新增计划 = 策略变更 ⇒ 必须 revoke 旧 session 后重建（复用 needsSessionRevoke 流程）。
+// ============================================================================
+
+/** 聚合策略的计划维度条目。 */
+export interface RenewPlanEntry {
+  planId: number
+  priceWei: bigint
+  payToken: string | null
+  rail: AutoRenewRail
+}
+
+/**
+ * 该 session 需要覆盖的计划集合 = 同 (subscriber, chain) 的 enabled/pending 登记行
+ * + 本次计划（可能尚未登记 / 刚被重新启用）。按 plan_id 排序，保证策略稳定。
+ */
+export async function loadRenewPlanSet(
+  subscriber: string,
+  chain: AaChain,
+  current: RenewPlanEntry,
+): Promise<RenewPlanEntry[]> {
+  const { rows } = await getPool().query(
+    `SELECT ar.plan_id, ar.rail, sp.price, sp.pay_token
+     FROM aa_auto_renew ar
+     JOIN subscription_plans sp ON sp.plan_id = ar.plan_id AND sp.chain = ar.chain
+     WHERE ar.subscriber = $1 AND ar.chain = $2 AND ar.renew_status IN ('enabled', 'pending')
+     ORDER BY ar.plan_id`,
+    [subscriber.toLowerCase(), chain],
+  )
+  const byPlan = new Map<number, RenewPlanEntry>()
+  for (const r of rows) {
+    byPlan.set(Number(r.plan_id), {
+      planId: Number(r.plan_id),
+      priceWei: BigInt(String(r.price)),
+      payToken: r.pay_token ?? null,
+      rail: r.rail === 'x402' ? 'x402' : 'chain',
+    })
+  }
+  byPlan.set(current.planId, current)
+  return [...byPlan.values()].sort((a, b) => a.planId - b.planId)
+}
+
+/** token → 一次性授信总额度（Σ price × 最大续订次数）。 */
+function tokenApproveCaps(plans: RenewPlanEntry[]): Map<string, bigint> {
+  const caps = new Map<string, bigint>()
+  for (const p of plans) {
+    if (p.rail !== 'chain' || !isTokenPlan(p.payToken)) continue
+    const token = String(p.payToken).toLowerCase()
+    caps.set(token, (caps.get(token) ?? 0n) + erc20ApproveCap(p.priceWei))
+  }
+  return caps
+}
+
+/**
+ * ENABLE-mode 的唯一一笔良性调用（enable 与 confirm 必须逐字节一致）：
+ *   · 计划集合含 ERC-20 计划 → `token.approve(SM, 聚合额度)`（顺带完成一次性授信）；
+ *   · 全是原生币计划 → `SM.owner()`。
+ */
+export function sessionBenignCall(
+  chain: string,
+  plans: RenewPlanEntry[],
+): { target: Address; value: bigint; data: Hex } {
+  const caps = tokenApproveCaps(plans)
+  if (caps.size === 0) return enableCallFor(chain, null, 0n)
+  const [token, cap] = [...caps.entries()][0]!
+  return approveCall(chain, token, cap)
+}
+
+/** 按聚合后的计划集合生成 session 策略（targets / selectors / 限额）。 */
+export function buildSessionPermissions(chain: AaChain, plans: RenewPlanEntry[]): any[] {
+  const caps = tokenApproveCaps(plans)
+  if (caps.size > 1) {
+    const err = new Error(
+      `a single auto-renew session can pre-approve only one ERC-20 token (got ${[...caps.keys()].join(', ')}); ` +
+        'keep token-priced plans on one stablecoin, or use native-priced plans',
+    ) as Error & { status?: number }
+    err.status = 422
+    throw err
+  }
+  const chainPlans = plans.filter((p) => p.rail === 'chain')
+  const nativePlans = chainPlans.filter((p) => !isTokenPlan(p.payToken))
+  const x402Plans = plans.filter((p) => p.rail === 'x402')
+  const permissions: any[] = []
+
+  // ① 一次性授信（每个 token 一条；最多一个 token —— 见上）
+  for (const [token, cap] of caps) {
+    permissions.push({
+      targets: [token as Address],
+      selectors: [ERC20_APPROVE_SELECTOR],
+      valueLimit: 1n, // SDK 约定 0n = 不限，故用 1 wei 表达「必须为 0」
+      countLimit: 1,
+      dailyLimit: 0n,
+      tokenLimits: [{ token: token as Address, maxPerTx: cap, maxDaily: cap }],
+    })
+  }
+  // ② 链上续订：subscribe(planId) 统一白名单（多计划共用同一 SubscriptionManager）
+  if (chainPlans.length > 0) {
+    const maxNative = nativePlans.reduce((m, p) => (p.priceWei > m ? p.priceWei : m), 0n)
+    permissions.push({
+      targets: [subscriptionManagerFor(chain)],
+      selectors: [SUBSCRIBE_SELECTOR],
+      // ERC-20 计划合约强制 msg.value == 0，故下限 1 wei；原生币计划取最高单价
+      valueLimit: maxNative > 1n ? maxNative : 1n,
+      countLimit: config.aaAutoRenewMaxCount * chainPlans.length,
+      dailyLimit: nativePlans.reduce((s, p) => s + p.priceWei, 0n),
+    })
+  }
+  // ③ benignCall = SM.owner() 时必须有对应白名单条目
+  if (caps.size === 0) {
+    permissions.push({
+      targets: [subscriptionManagerFor(chain)],
+      selectors: [OWNER_SELECTOR],
+      valueLimit: 0n,
+      countLimit: 1,
+      dailyLimit: 0n,
+    })
+  }
+  // ④ x402：escrow.deposit()
+  if (x402Plans.length > 0) {
+    const escrow = escrowFor(chain)
+    if (!escrow) {
+      throw new Error(
+        `x402 escrow address is not configured on '${chain}' (X402_<CHAIN>_ESCROW_ADDRESS missing)`,
+      )
+    }
+    permissions.push({
+      targets: [escrow],
+      selectors: [ESCROW_DEPOSIT_SELECTOR],
+      valueLimit: x402Plans.reduce((m, p) => (p.priceWei > m ? p.priceWei : m), 0n),
+      countLimit: config.aaAutoRenewMaxCount * x402Plans.length,
+      dailyLimit: x402Plans.reduce((s, p) => s + p.priceWei, 0n),
+    })
+  }
+  return permissions
 }
 
 // ============================================================================
@@ -448,61 +604,18 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const now = Math.floor(Date.now() / 1000)
   const validUntil = now + config.aaAutoRenewSessionDays * 86400
   const priceWei = BigInt(planPriceWei)
-  const sm = subscriptionManagerFor(chain)
-  const escrow = escrowFor(chain)
-  if (rail === 'x402' && !escrow) {
+  if (rail === 'x402' && !escrowFor(chain)) {
     throw new Error(`x402 escrow address is not configured on '${chain}' (X402_<CHAIN>_ESCROW_ADDRESS missing)`)
   }
-  const renewTarget: Address = rail === 'x402' ? (escrow as Address) : sm
-  const renewSelector: Hex = rail === 'x402' ? ESCROW_DEPOSIT_SELECTOR : SUBSCRIBE_SELECTOR
-  const approveCap = erc20ApproveCap(priceWei)
-  const permissions = tokenPlan
-    ? [
-        {
-          // 轨 A 一次性授信：enable 时那笔 `token.approve(SM, cap)`（benignCall）。
-          // `valueLimit` 取 1 wei 而非 0 —— SDK 约定 0n = 不限，无法表达「必须为 0」。
-          targets: [String(plan.pay_token).toLowerCase() as Address],
-          selectors: [ERC20_APPROVE_SELECTOR],
-          valueLimit: 1n,
-          countLimit: 1, // 只允许这一笔 approve（session key 无法再自行提额）
-          dailyLimit: 0n,
-          // 金额级链上约束：tokenLimits 仅在「本次 call 的 target == token 合约」时生效，
-          // 故正好卡住这笔 approve 的金额（续订那笔的 target 是 SM，不适用）。
-          tokenLimits: [
-            {
-              token: String(plan.pay_token).toLowerCase() as Address,
-              maxPerTx: approveCap,
-              maxDaily: approveCap,
-            },
-          ],
-        },
-        {
-          // 续订：subscribe(planId)。ERC-20 计划合约强制 msg.value == 0，故 valueLimit 取 1 wei
-          targets: [renewTarget],
-          selectors: [renewSelector],
-          valueLimit: 1n,
-          countLimit: config.aaAutoRenewMaxCount, // 总调用上限（2 年窗口保护）
-          dailyLimit: 0n,
-        },
-      ]
-    : [
-        {
-          targets: [renewTarget],
-          selectors: [renewSelector],
-          valueLimit: priceWei, // 单笔限额 = 订阅价
-          countLimit: config.aaAutoRenewMaxCount, // 总调用上限（2 年窗口保护）
-          dailyLimit: priceWei, // 每天最多续订一次
-        },
-        {
-          // ENABLE-mode 良性调用白名单（无副作用）：benignCall 必须命中白名单，
-          // 否则 Session Module 校验失败 → FailedOp AA24（见 aa-session 头注）。
-          targets: [sm],
-          selectors: [OWNER_SELECTOR],
-          valueLimit: 0n,
-          countLimit: 1,
-          dailyLimit: 0n,
-        },
-      ]
+  // 方案 A：策略按该 (subscriber, chain) 上全部启用计划聚合（不只是本次计划）
+  const planSet = await loadRenewPlanSet(p.subscriber, chain, {
+    planId: p.planId,
+    priceWei,
+    payToken: plan.pay_token ?? null,
+    rail,
+  })
+  const permissions = buildSessionPermissions(chain, planSet)
+  const benignCall = sessionBenignCall(chain, planSet)
   // ④ session key 自持：网关本地生成 keypair，只把 signer **地址**交给 Keel
   //    （relay 不生成、不落库私钥，keyCustody=client）。私钥仅加密存于
   //    aa_auto_renew.session_key_enc，供后台离线签发续订 UserOp。
@@ -544,7 +657,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     chainConfig: cfg,
     account: accountAddress as Address,
     policy,
-    benignCall: enableCallFor(chain, plan.pay_token, BigInt(planPriceWei)),
+    benignCall,
     gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
 
@@ -586,8 +699,27 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
       stringifyPolicy(policy),
     ],
   )
+  // 方案 A：session 在 (subscriber, chain) 维度共享 —— 把新 session 写回该链所有
+  // enabled/pending 登记行，并统一置 pending（链上 ENABLE 确认后由 confirm 一起置 enabled）。
+  // 只动 session 四列 + 状态，不动各计划的续订锚点（current_subscription_id 等）。
+  await pool.query(
+    `UPDATE aa_auto_renew
+        SET account_address = $3, session_id = $4, session_signer = $5, session_key_enc = $6,
+            policy_json = $7::jsonb, renew_status = 'pending', last_renew_err = NULL,
+            disabled_at = NULL, updated_at = NOW()
+      WHERE subscriber = $1 AND chain = $2 AND renew_status IN ('enabled', 'pending')`,
+    [
+      p.subscriber.toLowerCase(),
+      chain,
+      accountAddress.toLowerCase(),
+      sessionId,
+      sessionSigner.toLowerCase(),
+      encKey,
+      stringifyPolicy(policy),
+    ],
+  )
   log.info(
-    `[aa-session] session created: rail=${rail} chain=${chain} sub=${p.subscriber} plan=${p.planId} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
+    `[aa-session] session created: rail=${rail} chain=${chain} sub=${p.subscriber} plan=${p.planId} plans=${planSet.length} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
   )
 
   return {
@@ -623,7 +755,7 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   const chain = resolveAutoRenewChain(p.chain)
   const pool = getPool()
   const { rows } = await pool.query(
-    `SELECT account_address, session_id, session_signer, session_key_enc, policy_json
+    `SELECT account_address, session_id, session_signer, session_key_enc, policy_json, rail
      FROM aa_auto_renew
      WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4 AND renew_status = 'pending'
      ORDER BY updated_at DESC LIMIT 1`,
@@ -632,15 +764,20 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   if (!rows[0]) throw new Error('no pending auto-renew session (call enable first)')
   const row = rows[0]
 
-  // ERC-20 计划（轨 A）的良性调用是 `token.approve(SM, price × N)`，**金额依赖套餐单价** ⇒
-  // 必须与 createAutoRenew 读到同一 (chain, plan_id) 的 pay_token/price，否则重建的 callData
-  // 与用户已签名的 digest 不一致（报 409 失配）。
+  // 方案 A：良性调用由**聚合后的计划集合**决定（含 ERC-20 汇总额度），必须与
+  // createAutoRenew 读到同一集合，否则重建的 callData 与用户已签名的 digest 失配（409）。
   const planRes = await pool.query(
     `SELECT pay_token, price FROM subscription_plans WHERE plan_id = $1 AND chain = $2`,
     [p.planId, chain],
   )
   if (!planRes.rows[0]) throw new Error(`plan #${p.planId} not found on ${chain}`)
   const planRow = planRes.rows[0]
+  const planSet = await loadRenewPlanSet(p.subscriber, chain, {
+    planId: p.planId,
+    priceWei: BigInt(String(planRow.price)),
+    payToken: planRow.pay_token ?? null,
+    rail: row.rail === 'x402' ? 'x402' : 'chain',
+  })
 
   const aa = await loadAaSdk()
   const cfg = getAaChainConfig(chain)
@@ -652,8 +789,7 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
     policy,
     // 与 createAutoRenew 一致的良性调用，否则重建的 UserOp 执行调用不在白名单 →
     // FailedOp AA24；digest 亦因 callData 不同而失配。
-    // 原生币计划 = SM.owner()；ERC-20 计划 = token.approve(SM, cap)（金额 = price × N）。
-    benignCall: enableCallFor(chain, planRow.pay_token, BigInt(String(planRow.price))),
+    benignCall: sessionBenignCall(chain, planSet),
     gas: { ...AA_GAS, ...(await estimateFees(chain)) },
   })
   const sessionKey = decryptApiKey(row.session_key_enc, config.masterEncryptionKey)
@@ -671,11 +807,12 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
 
   const receiptSuccess = result.status === 'confirmed' && Boolean(result.receipt?.success)
   if (receiptSuccess) {
+    // 方案 A：session 覆盖多计划 → 按 session 置 enabled（而非单个 plan 行）
     await pool.query(
       `UPDATE aa_auto_renew SET renew_status = 'enabled', last_renew_err = NULL,
          renew_fail_count = 0, paused_reason = NULL, paused_at = NULL, updated_at = NOW()
-       WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
-      [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
+       WHERE subscriber = $1 AND chain = $2 AND session_id = $3`,
+      [p.subscriber.toLowerCase(), chain, row.session_id],
     )
     log.info(`[aa-session] enabled: chain=${chain} sub=${p.subscriber} plan=${p.planId} op=${result?.userOpHash}`)
   } else {
@@ -683,8 +820,8 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
     const reason = `enable UserOp failed on-chain (op=${result?.userOpHash ?? 'n/a'})`
     await pool.query(
       `UPDATE aa_auto_renew SET last_renew_err = $1, updated_at = NOW()
-       WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4 AND chain = $5`,
-      [reason, p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
+       WHERE subscriber = $2 AND chain = $3 AND session_id = $4`,
+      [reason, p.subscriber.toLowerCase(), chain, row.session_id],
     )
     log.warn(`[aa-session] enable failed: chain=${chain} sub=${p.subscriber} plan=${p.planId} → ${reason}`)
   }
@@ -733,6 +870,22 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
   let disableUserOpHash: string | undefined
   const accountAddress = rows[0].account_address ? String(rows[0].account_address) : undefined
   const sessionId = rows[0].session_id ? String(rows[0].session_id) : undefined
+  // 方案 A：session 在 (subscriber, chain) 维度共享 —— 还有其他计划在用时**只做本地停用**，
+  // 绝不能撤销链上 session（否则会把其他计划的自动续订一起废掉）。
+  if (sessionId) {
+    const { rows: shared } = await pool.query(
+      `SELECT 1 FROM aa_auto_renew
+       WHERE subscriber = $1 AND chain = $2 AND session_id = $3
+         AND renew_status IN ('enabled', 'pending') LIMIT 1`,
+      [p.subscriber.toLowerCase(), chain, sessionId],
+    )
+    if (shared.length > 0) {
+      log.info(
+        `[aa-session] disabled (session kept for other plans): chain=${chain} sub=${p.subscriber} plan=${p.planId} session=${sessionId.slice(0, 10)}…`,
+      )
+      return { accountAddress, sessionId }
+    }
+  }
   try {
     const relay = await relayRequest('/v1/wallet/session/disable', {
       chain: relayChainFor(chain),

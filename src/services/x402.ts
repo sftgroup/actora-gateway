@@ -124,7 +124,8 @@ async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<b
  * @returns credited amount in wei, or null when the tx is not a valid payment.
  */
 export async function verifyAndCredit(txHash: string, chain?: ChainKey): Promise<bigint | null> {
-  const verified = await paymentsService.verifyPayment(txHash, chain)
+  // payments 0.3.0：PaymentsService.verifyPayment 下沉到 X402Adapter.verifyAndCredit。
+  const verified = (await paymentsService.x402?.verifyAndCredit(txHash, chain)) ?? null
   if (verified) return BigInt(verified.creditedWei)
   return creditAaEscrowDeposit(txHash, chain ?? resolveChain())
 }

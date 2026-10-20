@@ -33,8 +33,8 @@ vi.mock('../src/config', () => ({
 
 vi.mock('../src/services/payments', () => ({
   paymentsService: {
-    verifyPayment: verifyPaymentMock,
-    x402: { chain: () => 'bsc', priceWei: () => PRICE },
+    // payments 0.3.0：verifyPayment 下沉到 X402Adapter.verifyAndCredit。
+    x402: { chain: () => 'bsc', priceWei: () => PRICE, verifyAndCredit: verifyPaymentMock },
   },
 }))
 

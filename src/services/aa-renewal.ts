@@ -74,6 +74,7 @@ export const autoRenewStats = {
   lastScanAt: null as string | null,
   lastScan: { checked: 0, renewed: 0, failed: 0, alerts: 0 },
   pausedCount: 0,
+  awaitingGasCount: 0,
 }
 
 export function getAutoRenewStats(): typeof autoRenewStats {
@@ -252,7 +253,30 @@ async function markRenewError(
   }
 }
 
-/** resume：用户充值后恢复被暂停的自动续订（重置失败计数） */
+/**
+ * 挂起为 awaiting_gas：链上资金（escrow / EntryPoint deposit / native）不足。
+ *  - 不计入 renew_fail_count、不触发暂停护栏（充值即自愈）；
+ *  - 扫描仍会复查该行（renew_status IN ('enabled','awaiting_gas')），到位后自动续订；
+ *  - 可由用户 resume 手动恢复。
+ */
+async function markAwaitingGas(
+  subscriber: string,
+  agentId: number,
+  planId: number,
+  chain: string,
+  reason: string,
+): Promise<void> {
+  await getPool().query(
+    `UPDATE aa_auto_renew SET renew_status = 'awaiting_gas', last_renew_err = $1,
+       last_renew_at = NULL, updated_at = NOW()
+     WHERE subscriber = $2 AND agent_id = $3 AND plan_id = $4 AND chain = $5`,
+    [reason, subscriber.toLowerCase(), agentId, planId, chain],
+  )
+  autoRenewStats.awaitingGasCount++
+  log.warn(`[aa-renewal] awaiting_gas ${subscriber}:${agentId}:${planId}:${chain} → ${reason}`)
+}
+
+/** resume：用户充值后恢复被挂起（awaiting_gas）或暂停的自动续订（重置失败计数） */
 export async function resumeAutoRenew(p: {
   subscriber: string
   agentId: number
@@ -265,12 +289,15 @@ export async function resumeAutoRenew(p: {
   const { rows } = await pool.query(
     `UPDATE aa_auto_renew SET renew_status = 'enabled', paused_reason = NULL, paused_at = NULL,
        renew_fail_count = 0, last_renew_err = NULL, updated_at = NOW()
-     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4 AND renew_status = 'paused'
+     WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4
+       AND renew_status IN ('paused', 'awaiting_gas')
      RETURNING plan_id`,
     [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   if (!rows[0]) {
-    const err = new Error('no paused auto-renew to resume (call enable first)') as Error & { status?: number }
+    const err = new Error('no paused or awaiting_gas auto-renew to resume (call enable first)') as Error & {
+      status?: number
+    }
     err.status = 404
     throw err
   }
@@ -493,7 +520,8 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
     { escrowMargin: 1n, requirePrice: false },
   )
   if (fundingShortages.length > 0) {
-    await markRenewError(subscriber, agentId, planId, chain, fundingShortages.join('; '))
+    // 资金不足属可自愈状态：挂起 awaiting_gas，不计数失败、不暂停
+    await markAwaitingGas(subscriber, agentId, planId, chain, fundingShortages.join('; '))
     return null
   }
 
@@ -595,13 +623,13 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
   return false
 }
 
-/** 全量扫描：先做资金巡检（e4 提前告警），再对每个 enabled 登记做到期续订 */
+/** 全量扫描：先做资金巡检（e4 提前告警），再对每个 enabled / awaiting_gas 登记做到期续订 */
 export async function runAutoRenewScan(): Promise<{ checked: number; renewed: number; failed: number; alerts: number }> {
   if (!isAutoRenewEnabled()) return { checked: 0, renewed: 0, failed: 0, alerts: 0 }
   const { rows } = await getPool().query(
     `SELECT subscriber, agent_id, plan_id, chain, account_address, session_id, session_key_enc, policy_json,
             rail, current_subscription_id, current_fiat_subscription_id, last_renew_at
-     FROM aa_auto_renew WHERE renew_status = 'enabled'`,
+     FROM aa_auto_renew WHERE renew_status IN ('enabled', 'awaiting_gas')`,
   )
   const nowSec = Math.floor(Date.now() / 1000)
   const windowSec = config.aaAutoRenewWindowSec

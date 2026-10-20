@@ -2,17 +2,16 @@
 // Actora Gateway — Payment intent orchestration (P3-6)
 // ---------------------------------------------------------------------------
 // `POST /api/v1/payments` 的业务分支（purpose 分发：tenant-plan / token-pack /
-// agent-subscription；method 分发：fiat / chain / x402 / mpp / a2a）从路由层
+// agent-subscription；method 分发：chain / x402 / a2a；fiat 与 mpp 已于
+// payments 0.3.0 退役，调用返回 410）从路由层
 // 下沉到服务层，路由只负责参数解析与 HTTP 响应映射。业务编排涉及：
-//   - paymentsService   （fiat / chain / mpp 通用引擎调用）
+//   - paymentsService   （chain 通用引擎调用）
 //   - paymentsBridge    （x402 订阅注册、平台套餐绑定）
 //   - buyTokenPack      （token 包激活）
 //   - a2aPeriodService  （a2a intent）
 // ---------------------------------------------------------------------------
 
 import type { ChainKey, PaymentPeriod } from '@0xinfrax/payments'
-import { config } from '../config'
-import { getPool } from '../lib/db'
 import { paymentsService } from './payments'
 import { paymentsBridge } from './payments-bridge'
 import { a2aPeriodService } from './payments-a2a-period'
@@ -25,24 +24,6 @@ export class PaymentIntentError extends Error {
     super(message)
     this.name = 'PaymentIntentError'
   }
-}
-
-/**
- * 中心化 Agent（负 ID）的计划只存在于 `central_plans`（无链上 plan），通用引擎的
- * fiat 自动定价（读链上 getPlan）必然失败 → 网关按 `price_wei × FIAT_TOKEN_USD_PRICE`
- * 折算成美分后显式传给引擎（换算口径与引擎 `_fiatCheckout` 的自动定价一致）。
- * @returns 美分；计划不存在 / 未启用 / 价格非正时返回 null。
- */
-async function resolveCentralPlanAmountCents(agentId: number, planId: number): Promise<number | null> {
-  const { rows } = await getPool().query(
-    `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
-    [planId, agentId]
-  )
-  if (!rows.length) return null
-  const priceWei = BigInt(String(rows[0].price_wei))
-  if (priceWei <= BigInt(0)) return null
-  const nativeTokens = Number(priceWei) / 1e18
-  return Math.max(1, Math.round(nativeTokens * config.fiatTokenUsdPrice * 100))
 }
 
 export interface CreatePaymentIntentParams {
@@ -140,23 +121,11 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       throw new PaymentIntentError(400, 'tenant-plan: subscriber and tenantPlanId are required')
     }
     if (method === 'fiat') {
-      const result = await paymentsService.createPayment({
-        method: 'fiat',
-        subscriber,
-        period: period ?? 'month',
-        currency: currency ?? 'usd',
-        chain,
-        amountCents: amountCents !== undefined ? Number(amountCents) : undefined,
-        metadata: { purpose, tenantPlanId, resourceLabel: `tenant plan ${tenantPlanId}` },
-        clientReference: `${subscriber}|0|${tenantPlanId}|tenant-plan`,
-        successUrl,
-        cancelUrl,
-      })
-      if (result.method !== 'fiat') throw new Error('Unexpected fiat payment result')
-      return { kind: 'fiat', purpose, paymentId: result.paymentId, sessionUrl: result.sessionUrl, sessionId: result.sessionId }
+      // payments 0.3.0 移除 Stripe rail。
+      throw new PaymentIntentError(410, 'tenant-plan: fiat (Stripe) rail was retired; use chain or x402')
     }
     if (method !== 'chain' && method !== 'x402') {
-      throw new PaymentIntentError(400, 'tenant-plan: unsupported method (use fiat | chain | x402)')
+      throw new PaymentIntentError(400, 'tenant-plan: unsupported method (use chain | x402)')
     }
     if (!txHash) {
       throw new PaymentIntentError(400, 'tenant-plan: txHash is required (chain | x402)')
@@ -217,32 +186,8 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
 
   switch (method) {
     case 'fiat': {
-      if (!subscriber || !agentId || (!amountCents && planId === undefined)) {
-        throw new PaymentIntentError(400, 'fiat: subscriber, agentId and amountCents (or planId for auto-pricing) are required')
-      }
-      // 中心化 Agent（负 ID）无链上计划 → 引擎无法自动定价，网关按 central_plans 折算美分。
-      let resolvedAmountCents = amountCents !== undefined ? Number(amountCents) : undefined
-      if (resolvedAmountCents === undefined && planId !== undefined && agentId < 0) {
-        const cents = await resolveCentralPlanAmountCents(agentId, planId)
-        if (cents === null) throw new PaymentIntentError(404, `central plan #${planId} not found or inactive`)
-        resolvedAmountCents = cents
-      }
-      const result = await paymentsService.createPayment({
-        method: 'fiat',
-        subscriber,
-        period: period ?? 'month',
-        currency: currency ?? 'usd',
-        chain,
-        amountCents: resolvedAmountCents,
-        // 已按 central_plans 折算时不再传 planId，避免引擎重复走链上自动定价。
-        pricing: planId !== undefined && resolvedAmountCents === undefined ? { planId } : undefined,
-        metadata: { agentId, planId, resourceLabel: `agent #${agentId}` },
-        clientReference: `${subscriber}|${agentId}|${planId ?? ''}`,
-        successUrl,
-        cancelUrl,
-      })
-      if (result.method !== 'fiat') throw new Error('Unexpected fiat payment result')
-      return { kind: 'fiat', purpose, paymentId: result.paymentId, sessionUrl: result.sessionUrl, sessionId: result.sessionId }
+      // payments 0.3.0 移除 Stripe rail。
+      throw new PaymentIntentError(410, 'fiat (Stripe) rail was retired; use chain or x402')
     }
     case 'chain': {
       if (!subscriber || planId === undefined) {
@@ -289,21 +234,8 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       }
     }
     case 'mpp': {
-      const depositWei = valueWei !== undefined ? valueWei : metadata?.valueWei
-      if (!subscriber || !depositWei || !salt || !txHash) {
-        throw new PaymentIntentError(400, 'mpp: subscriber, valueWei (deposit), salt and txHash are required')
-      }
-      const result = await paymentsService.createPayment({
-        method: 'mpp',
-        subscriber,
-        valueWei: String(depositWei),
-        salt: String(salt),
-        txHash: String(txHash),
-        chain,
-        metadata,
-      })
-      if (result.method !== 'mpp') throw new Error('Unexpected mpp payment result')
-      return { kind: 'mpp', channelId: result.channelId, depositWei: result.depositWei, payee: result.payee }
+      // payments 0.3.0 移除 MPP rail。
+      throw new PaymentIntentError(410, 'mpp rail was retired; use chain or x402')
     }
     case 'a2a': {
       const a2aAmount = valueWei ?? metadata?.valueWei ?? amountWei
@@ -321,6 +253,6 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       return { kind: 'a2a', paymentId: result.paymentId, amountWei: result.amountWei, payee: result.payee }
     }
     default:
-      throw new PaymentIntentError(400, `Unsupported payment method "${method}" (use fiat | chain | x402 | mpp | a2a)`)
+      throw new PaymentIntentError(400, `Unsupported payment method "${method}" (use chain | x402 | a2a)`)
   }
 }

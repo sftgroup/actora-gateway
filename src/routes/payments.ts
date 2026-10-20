@@ -188,7 +188,7 @@ router.post('/verify', async (req: Request, res: Response, next) => {
       return
     }
     const chain = resolveChain(req.body?.chain)
-    const verified = await paymentsService.verifyPayment(txHash, chain)
+    const verified = (await paymentsService.x402?.verifyAndCredit(txHash, chain)) ?? null
     if (!verified) {
       res.status(422).json({ error: 'Transaction is not a valid payment to the platform wallet' })
       return
@@ -275,18 +275,18 @@ router.get('/info', (_req: Request, res: Response) => {
   // 发现端点不因单条配置写错而 500：配置级归一化（非法值告警 + 回退生产链）。
   const chain = x402ChainKey()
   const x402 = paymentsService.x402
-  const mpp = paymentsService.mpp
   // payments 0.2.2（P3 形状变更）：单币 `stablecoinAsset()` → 多币 `stablecoinEntries()`。
   // 响应保留原 `asset`/`chain` 字段（取首币，向后兼容），并新增 `entries` 供多币消费方。
   const stablecoinEntries = x402?.stablecoinAvailable() ? x402.stablecoinEntries() : []
   res.json({
     rails: {
-      fiat: { enabled: Boolean(config.stripeSecretKey) },
+      // fiat（Stripe）与 MPP 两条 rail 已在 payments 0.3.0 移除。
+      fiat: { enabled: false },
       chain: { enabled: true },
       x402: { enabled: x402Available() },
       stablecoin: x402?.stablecoinAvailable() ?? false,
       period: Boolean(config.periodEnabled),
-      mpp: mpp?.available() ?? false,
+      mpp: false,
     },
     x402: x402
       ? {
@@ -307,7 +307,6 @@ router.get('/info', (_req: Request, res: Response) => {
           entries: stablecoinEntries,
         }
       : { enabled: false },
-    mpp: mpp?.available() ? { enabled: true, payee: mpp.payeeOf(), chain: mpp.chain() } : { enabled: false },
     chains: { chain, chainId: CHAINS[chain].chainId },
   })
 })
@@ -343,163 +342,6 @@ router.get('/quote', async (req: Request, res: Response, next) => {
     res.json({ free: true, status: resp.status })
   } catch (err) {
     log.error(`payments quote failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// POST /api/v1/payments/webhook — provider webhook (fiat; signature verified in-engine)
-router.post('/webhook', async (req: Request, res: Response, next) => {
-  try {
-    if (!config.stripeWebhookSecret) {
-      res.status(503).json({ error: 'Fiat webhook is not configured (STRIPE_WEBHOOK_SECRET missing)' })
-      return
-    }
-    const signature = req.headers['stripe-signature']
-    const rawBody: Buffer | undefined = (req as any).rawBody
-    if (!signature || !rawBody) {
-      res.status(400).json({ error: 'Invalid signature' })
-      return
-    }
-    await paymentsService.handleWebhook(rawBody.toString(), String(signature))
-    res.json({ received: true })
-  } catch (err) {
-    if (isPaymentError(err) && err.code === 'INVALID_SIGNATURE') {
-      res.status(400).json({ error: 'Invalid signature' })
-      return
-    }
-    log.error(`payments webhook failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// ── MPP payment channels (P2) ────────────────────────────────────────────────
-
-// POST /api/v1/payments/mpp/open — open a channel (verify the deposit tx)
-router.post('/mpp/open', async (req: Request, res: Response, next) => {
-  try {
-    const body = req.body ?? {}
-    const { payer, depositWei, salt, txHash } = body
-    if (!payer || !depositWei || !salt || !txHash) {
-      res.status(400).json({ error: 'payer, depositWei, salt and txHash are required' })
-      return
-    }
-    const result = await paymentsService.createPayment({
-      method: 'mpp',
-      subscriber: String(payer),
-      valueWei: String(depositWei),
-      salt: String(salt),
-      txHash: String(txHash),
-      chain: resolveChain(body.chain),
-      metadata: body.metadata,
-    })
-    if (result.method !== 'mpp') throw new Error('Unexpected mpp result')
-    res.json({ method: 'mpp', channelId: result.channelId, depositWei: result.depositWei, payee: result.payee })
-  } catch (err) {
-    if (sendPaymentError(res, err)) return
-    log.error(`mpp open failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// POST /api/v1/payments/mpp/voucher — submit a cumulative voucher (EIP-712)
-router.post('/mpp/voucher', async (req: Request, res: Response, next) => {
-  try {
-    const { channelId, cumulativeAmount, signature } = req.body ?? {}
-    if (!channelId || !cumulativeAmount || !signature) {
-      res.status(400).json({ error: 'channelId, cumulativeAmount and signature are required' })
-      return
-    }
-    const result = await paymentsService.mppVoucher({
-      channelId: String(channelId),
-      cumulativeAmount: String(cumulativeAmount),
-      signature: String(signature),
-    })
-    res.json(result)
-  } catch (err) {
-    if (sendPaymentError(res, err)) return
-    log.error(`mpp voucher failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// POST /api/v1/payments/mpp/topup — top up a channel
-router.post('/mpp/topup', async (req: Request, res: Response, next) => {
-  try {
-    const { channelId, txHash, additionalWei } = req.body ?? {}
-    if (!channelId || !txHash || !additionalWei) {
-      res.status(400).json({ error: 'channelId, txHash and additionalWei are required' })
-      return
-    }
-    const result = await paymentsService.mppTopUp({
-      channelId: String(channelId),
-      txHash: String(txHash),
-      additionalWei: String(additionalWei),
-    })
-    res.json(result)
-  } catch (err) {
-    if (sendPaymentError(res, err)) return
-    log.error(`mpp topup failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// POST /api/v1/payments/mpp/settle — batch-deduct un-settled consumption
-router.post('/mpp/settle', async (req: Request, res: Response, next) => {
-  try {
-    const channelId = String(req.body?.channelId ?? '')
-    if (!channelId) {
-      res.status(400).json({ error: 'channelId is required' })
-      return
-    }
-    const result = await paymentsService.mppSettle(channelId)
-    res.json(result)
-  } catch (err) {
-    if (sendPaymentError(res, err)) return
-    log.error(`mpp settle failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// POST /api/v1/payments/mpp/close — close a channel (settles the tail first)
-router.post('/mpp/close', async (req: Request, res: Response, next) => {
-  try {
-    const channelId = String(req.body?.channelId ?? '')
-    if (!channelId) {
-      res.status(400).json({ error: 'channelId is required' })
-      return
-    }
-    const result = await paymentsService.mppClose(channelId)
-    res.json(result)
-  } catch (err) {
-    if (sendPaymentError(res, err)) return
-    log.error(`mpp close failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// GET /api/v1/payments/mpp/session?channelId= — current channel state
-router.get('/mpp/session', async (req: Request, res: Response, next) => {
-  try {
-    const channelId = String(req.query.channelId ?? '')
-    if (!channelId) {
-      res.status(400).json({ error: 'channelId is required' })
-      return
-    }
-    const session = await paymentsService.mppSession(channelId)
-    if (!session) {
-      res.status(404).json({ error: 'MPP session not found' })
-      return
-    }
-    res.json({
-      channelId: session.channelId,
-      status: session.status,
-      currentCum: session.currentCum,
-      spentWei: session.spentWei,
-      depositWei: session.depositWei,
-      autoSettle: session.autoSettle,
-    })
-  } catch (err) {
-    log.error(`mpp session failed: ${(err as Error).message}`)
     next(err)
   }
 })
