@@ -312,7 +312,7 @@ export const config = {
   aaRelayServiceFeeWei: process.env.AA_RELAY_SERVICE_FEE_WEI || '2460000000000000',
   // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局值来自旧链实测，
   // 直接套到 ETH 主网会低估 gas。
-  // 取值口径待 infraX 给（按链单次预扣上限，见 docs/aa-multichain-requirements-infrax.md AA-MC-6）。
+  // 口径：取该链 PER_TX_LIMIT（BSC 0.1 / ETH 0.2 / BASE 0.01）；AA-MC-6 已按 reply2 §4.3 关单。
   aaRelayServiceFeeBscWei: process.env.AA_RELAY_SERVICE_FEE_BSC_WEI || '',
   aaRelayServiceFeeEthereumWei: process.env.AA_RELAY_SERVICE_FEE_ETHEREUM_WEI || '',
   aaRelayServiceFeeBaseWei: process.env.AA_RELAY_SERVICE_FEE_BASE_WEI || '',
