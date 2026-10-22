@@ -17,6 +17,8 @@ export interface FundingCheckOptions {
   escrowMargin?: bigint
   /** 是否要求 native 余额 ≥ 订阅价（e4 告警口径 true；续订护栏历史口径仅要求非零） */
   requirePrice?: boolean
+  /** 是否要求账户自备 gas（false = token paymaster 代付，账户无需 EP deposit / native） */
+  requireGas?: boolean
 }
 
 /**
@@ -43,7 +45,7 @@ export function checkFundingSufficiency(
     if (funding.nativeWei + funding.epDepositWei < priceWei) {
       shortages.push(`native+gas存款 ${funding.nativeWei + funding.epDepositWei} wei < 订阅费 ${priceWei} wei`)
     }
-  } else if (funding.epDepositWei <= 0n && funding.nativeWei <= 0n) {
+  } else if (opts.requireGas !== false && funding.epDepositWei <= 0n && funding.nativeWei <= 0n) {
     shortages.push('智能账户未注资（EP deposit 与 native 均为 0）')
   }
   return shortages

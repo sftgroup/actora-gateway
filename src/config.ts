@@ -21,33 +21,6 @@ function aaStackFromEnv(prefix: string) {
   }
 }
 
-/**
- * Session Key 旧引擎（infraX `projects/session-key`，原 :3500）已于 2026-10-16
- * 整体下线，其旧域名仍会解析到旧实例（行为与现网不一致，且会持续请求已失效的
- * `/api/v1/sessions`）。这里把指向旧域名的配置**视为未配置** → 能力禁用，
- * A2A 委派自动退回人工付款；即使生产 `.env` 尚未清理也能止血。
- */
-const RETIRED_SESSION_KEY_HOSTS = ['sk.0xainet.top', 'infrax.0xainet.top']
-
-export function resolveSessionKeyServerUrl(raw: string | undefined): string {
-  const url = (raw ?? '').trim()
-  if (!url) return ''
-  let host: string
-  try {
-    host = new URL(url).hostname.toLowerCase()
-  } catch {
-    // 非法 URL 保持原样，由下游 fetch 报错（不静默改变调用方配置）
-    return url
-  }
-  if (RETIRED_SESSION_KEY_HOSTS.includes(host)) {
-    console.warn(
-      `[config] SESSION_KEY_SERVER_URL 指向已下线的 session-key 旧入口 (${url})，按未配置处理`,
-    )
-    return ''
-  }
-  return url
-}
-
 export const config = {
   port: parseInt(process.env.PORT || '3090', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -135,7 +108,7 @@ export const config = {
   identityRegistryBsc: process.env.IDENTITY_REGISTRY_BSC || '0xeF96D883e1082E3e102d925c8190A13EEC1ffF33',
   subscriptionManagerBsc: process.env.SUBSCRIPTION_MANAGER_BSC || '0x6f18Aa693e5062Ef98bBA5A865F225f2e652DF6b',
   a2aProtocolBsc: process.env.A2A_PROTOCOL_BSC || '0x842F0B9E85f5aBd9752B5ea20Cc888b94dBb5E16',
-  reputationRegistryBsc: process.env.REPUTATION_REGISTRY_BSC || '0xBaDB0F3956252DE6e31aE749245E8bA6Fda288ee',
+  reputationRegistryBsc: process.env.REPUTATION_REGISTRY_BSC || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
   configurationRegistryBsc: process.env.CONFIGURATION_REGISTRY_BSC || '0xd9B984cF591dc1C3663991e7D75c44C2bDE1a9BB',
   multiEndpointBsc: process.env.MULTI_ENDPOINT_BSC || '0x80Bc36634693d7935109f5cdbc95E64a9c1bdA6a',
 
@@ -150,7 +123,7 @@ export const config = {
   identityRegistryEthereum: process.env.IDENTITY_REGISTRY_ETHEREUM || ZERO_ADDRESS,
   subscriptionManagerEthereum: process.env.SUBSCRIPTION_MANAGER_ETHEREUM || ZERO_ADDRESS,
   a2aProtocolEthereum: process.env.A2A_PROTOCOL_ETHEREUM || ZERO_ADDRESS,
-  reputationRegistryEthereum: process.env.REPUTATION_REGISTRY_ETHEREUM || ZERO_ADDRESS,
+  reputationRegistryEthereum: process.env.REPUTATION_REGISTRY_ETHEREUM || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
   configurationRegistryEthereum: process.env.CONFIGURATION_REGISTRY_ETHEREUM || ZERO_ADDRESS,
   multiEndpointEthereum: process.env.MULTI_ENDPOINT_ETHEREUM || ZERO_ADDRESS,
   rpcUrlBase: process.env.RPC_URL_BASE || 'https://base-rpc.publicnode.com',
@@ -161,9 +134,39 @@ export const config = {
   identityRegistryBase: process.env.IDENTITY_REGISTRY_BASE || ZERO_ADDRESS,
   subscriptionManagerBase: process.env.SUBSCRIPTION_MANAGER_BASE || ZERO_ADDRESS,
   a2aProtocolBase: process.env.A2A_PROTOCOL_BASE || ZERO_ADDRESS,
-  reputationRegistryBase: process.env.REPUTATION_REGISTRY_BASE || ZERO_ADDRESS,
+  reputationRegistryBase: process.env.REPUTATION_REGISTRY_BASE || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
   configurationRegistryBase: process.env.CONFIGURATION_REGISTRY_BASE || ZERO_ADDRESS,
   multiEndpointBase: process.env.MULTI_ENDPOINT_BASE || ZERO_ADDRESS,
+
+  // ── ERC-8004 官方 canonical 单例（BSC / ETH / Base 三链同址）─────────────
+  // 身份层唯一来源；扩展合约（Oracle / Validation / Settlement）以它为构造依赖。
+  canonicalIdentityRegistry:
+    process.env.CANONICAL_IDENTITY_REGISTRY || '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
+  canonicalReputationRegistry:
+    process.env.CANONICAL_REPUTATION_REGISTRY || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
+
+  // ── canonical ReputationRegistry 索引起始块（0 = 从最新块起，避免全量回溯）──
+  reputationSyncFromBlockBsc: parseInt(process.env.REPUTATION_SYNC_FROM_BLOCK_BSC || '0', 10),
+  reputationSyncFromBlockEthereum: parseInt(process.env.REPUTATION_SYNC_FROM_BLOCK_ETHEREUM || '0', 10),
+  reputationSyncFromBlockBase: parseInt(process.env.REPUTATION_SYNC_FROM_BLOCK_BASE || '0', 10),
+
+  // ── PaymentReputationOracle（P4：B2 运营闭环；空 = 该链未部署）─────────────
+  paymentReputationOracleAddress: process.env.PAYMENT_REPUTATION_ORACLE || '',
+  paymentReputationOracleBsc: process.env.PAYMENT_REPUTATION_ORACLE_BSC || '',
+  paymentReputationOracleEthereum: process.env.PAYMENT_REPUTATION_ORACLE_ETHEREUM || '',
+  paymentReputationOracleBase: process.env.PAYMENT_REPUTATION_ORACLE_BASE || '',
+
+  // ── ValidationRegistry（P5：三链自部署 verbatim；空 = 未部署）─────────────
+  validationRegistryAddress: process.env.VALIDATION_REGISTRY || '',
+  validationRegistryBsc: process.env.VALIDATION_REGISTRY_BSC || '',
+  validationRegistryEthereum: process.env.VALIDATION_REGISTRY_ETHEREUM || '',
+  validationRegistryBase: process.env.VALIDATION_REGISTRY_BASE || '',
+
+  // ── SettlementRegistry（WS9；逐链地址，回退单地址 SETTLEMENT_REGISTRY_ADDRESS）──
+  settlementRegistryBsc: process.env.SETTLEMENT_REGISTRY_BSC || process.env.SETTLEMENT_REGISTRY_ADDRESS || '',
+  settlementRegistryEthereum:
+    process.env.SETTLEMENT_REGISTRY_ETHEREUM || process.env.SETTLEMENT_REGISTRY_ADDRESS || '',
+  settlementRegistryBase: process.env.SETTLEMENT_REGISTRY_BASE || process.env.SETTLEMENT_REGISTRY_ADDRESS || '',
 
   // ── WS3: Chain RPC (:9130) 下沉入口 ──────────────────────────────────────
   // 设置后覆盖各链默认公共节点（读/写/AA 全走该入口）。
@@ -176,6 +179,17 @@ export const config = {
   chainRpcUrlBsc: process.env.CHAIN_RPC_URL_BSC || '',
   chainRpcUrlEthereum: process.env.CHAIN_RPC_URL_ETHEREUM || '',
   chainRpcUrlBase: process.env.CHAIN_RPC_URL_BASE || '',
+
+  // ── Keel Chain RPC 鉴权（2026-10-22）─────────────────────────────────────
+  // Keel 的 chain-rpc 网关要求 `X-Service-Key`（另兼容 X-API-Key / Bearer）。
+  //   - CHAIN_RPC_KEY：统一 key；CHAIN_RPC_KEY_<CHAIN> 按链覆盖（优先级更高）。
+  // 仅当该链 RPC 走 CHAIN_RPC_URL* 下沉入口时才随请求发送；走公共节点时**不发送**，
+  // 避免把 key 泄露给第三方节点。解析见 services/chain-config.ts 的 rpcHeadersFor()。
+  chainRpcKey: process.env.CHAIN_RPC_KEY || '',
+  chainRpcKeySepolia: process.env.CHAIN_RPC_KEY_SEPOLIA || '',
+  chainRpcKeyBsc: process.env.CHAIN_RPC_KEY_BSC || '',
+  chainRpcKeyEthereum: process.env.CHAIN_RPC_KEY_ETHEREUM || '',
+  chainRpcKeyBase: process.env.CHAIN_RPC_KEY_BASE || '',
 
   // ── Fiat subscriptions (A1) ──────────────────────────────────────────────
   // 2026-10-20：@0xinfrax/payments 0.3.0 移除 Stripe rail，故 STRIPE_* 不再读取；
@@ -201,8 +215,19 @@ export const config = {
   // micropayments; verify endpoints credit x402_balances.
   x402Enabled: process.env.X402_ENABLED === 'true',
   x402PayTo: process.env.X402_PAY_TO || '',
-  x402PriceWei: process.env.X402_PRICE_WEI || '1000000000000000', // 0.001 native by default
+  x402PriceWei: process.env.X402_PRICE_WEI || '5000000000000000', // 0.005 native（2026-10-22 口径 #6）
   x402Chain: process.env.X402_CHAIN || 'bsc',
+  // P6.1 三链收款人/单价/单笔上限（逐链显式声明；**非缺省链缺配 → 409**）。
+  // PAY_TO / PRICE_WEI 必须成组：只配一半视为该链未开通（不静默回退顶层值）。
+  x402PayToBsc: process.env.X402_BSC_PAY_TO || '',
+  x402PriceWeiBsc: process.env.X402_BSC_PRICE_WEI || '',
+  x402MaxAmountWeiBsc: process.env.X402_BSC_MAX_AMOUNT_WEI || '',
+  x402PayToEthereum: process.env.X402_ETHEREUM_PAY_TO || '',
+  x402PriceWeiEthereum: process.env.X402_ETHEREUM_PRICE_WEI || '',
+  x402MaxAmountWeiEthereum: process.env.X402_ETHEREUM_MAX_AMOUNT_WEI || '',
+  x402PayToBase: process.env.X402_BASE_PAY_TO || '',
+  x402PriceWeiBase: process.env.X402_BASE_PRICE_WEI || '',
+  x402MaxAmountWeiBase: process.env.X402_BASE_MAX_AMOUNT_WEI || '',
   // 逐链 escrow 金库（多链）。**键名对齐 infraX 口径 `X402_<CHAIN>_ESCROW_ADDRESS`**
   // （infraX 回执 §4.2；旧写法 `X402_ESCROW_ADDRESS_<CHAIN>` 已废弃，勿再使用 ——
   // 该地址必须与 payments 引擎做 `tx.to == escrow` 判定时用的地址**同值**）。
@@ -222,31 +247,25 @@ export const config = {
   settlementWriterPrivateKey: process.env.SETTLEMENT_WRITER_PRIVATE_KEY || '',
   settlementCommitChain: process.env.SETTLEMENT_COMMIT_CHAIN || 'bsc',
 
-  // ── User Session Key auto-pay（AItrader REQ-1）────────────────────────────
-  // 端用户授权 x402-pay Session Key 后，A2A 委派余额不足时经 infraX session-key 引擎
-  // 自动代签转账 payTo 补足 ledger。依赖引擎（projects/session-key）部署并配置
-  // SESSION_KEY_SERVER_URL；未配置（或仍指向已下线的旧域名，见上）时能力禁用，
-  // A2A 委派余额不足走现状人工付款。
-  // 仅 EOA payTo 路径可用（未配置 escrow，见 user-session-payer.ts）。
-  sessionKeyServerUrl: resolveSessionKeyServerUrl(process.env.SESSION_KEY_SERVER_URL),
-  sessionKeyApiToken: process.env.SESSION_KEY_API_TOKEN || '',
+  // ── 按次付费结算链（session key）──────────────────────────────────────────
+  // infraX session-key 引擎已下线，配置项随之移除；授权 / 撤销统一走 Keel v1
+  // （spend-policy 端点 + owner 两阶段 revoke）。此处只保留结算链选择。
   sessionKeyChain: process.env.SESSION_KEY_CHAIN || 'bsc',
-  /** 浏览器可直连的引擎 baseUrl（创建会话等公开端点用）；缺省回退 SESSION_KEY_SERVER_URL。
-   *  同样过滤已下线的旧域名，避免把死地址下发前端。 */
-  sessionKeyPublicUrl: resolveSessionKeyServerUrl(process.env.SESSION_KEY_PUBLIC_URL),
-  /** 生产链 ID（EIP-712 签名域 chainId）。 */
+  /** 生产链 ID。 */
   sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 56),
-  /** infraX 已交付「撤销时余额退回主钱包」（SESSION_KEY_BALANCE_RETURN=true）时为 true；
-   *  对应需求见 docs/session-key-balance-return-requirement-infrax.md。false 时前端
-   *  禁用「撤销并提取」，避免用户误撤销后 sessionAddress 余额被锁。 */
-  sessionKeyBalanceReturn: process.env.SESSION_KEY_BALANCE_RETURN === 'true',
+
+  // ── P6.2 花费策略（WS8）──────────────────────────────────────────────────
+  // 开启后在 A2A 委派自动代付前强制校验用户花费策略（超限拒绝 / 超额进审批队列）。
+  // 默认关，保持既有「无策略即放行」行为。策略与 caveat 映射见 services/spend-policy.ts。
+  spendPolicyEnabled: process.env.SPEND_POLICY_ENABLED === 'true',
 
   // ── Stablecoin accept/verify (P3, x402 rail) ─────────────────────────────
   // When configured, the x402 v2 challenge also advertises an `exact` accept
   // paid in the token; verification scans the token's Transfer event.
   stablecoinEnabled: process.env.STABLECOIN_ENABLED === 'true',
   stablecoinAsset: process.env.STABLECOIN_ASSET || '',
-  stablecoinDecimals: parseInt(process.env.STABLECOIN_DECIMALS || '6', 10),
+  /** 显式覆盖稳定币精度；缺省按结算链取 Keel 内置值（BSC 的 Binance-Peg USDC = 18，ETH/Base = 6）。 */
+  stablecoinDecimals: process.env.STABLECOIN_DECIMALS ? parseInt(process.env.STABLECOIN_DECIMALS, 10) : undefined,
   stablecoinPriceWei: process.env.STABLECOIN_PRICE_WEI || '1000000',
   stablecoinDomainName: process.env.STABLECOIN_DOMAIN_NAME || '',
   stablecoinPermit2: process.env.STABLECOIN_PERMIT2 || '',
@@ -278,6 +297,12 @@ export const config = {
   aaBundlerMode: (process.env.AA_BUNDLER_MODE || 'standard') as 'standard' | 'legacy',
   aaBundlerUrl: process.env.AA_BUNDLER_URL || 'https://keel.codes',
   aaBundlerApiKey: process.env.AA_BUNDLER_API_KEY || '',
+  // gas 代付：true = 走 KeelTokenPaymaster（稳定币扣 gas，账户无需预存原生币）；
+  // false = 智能账户自付（EP deposit / native）。默认 false —— 需账户先对
+  // paymaster 完成稳定币授信后才可开启，否则每笔都会在 postOp 失败。
+  aaTokenPaymaster: process.env.AA_TOKEN_PAYMASTER === 'true',
+  // 结算币种（缺省用 SDK 内置的该链 USDC；BSC 为 18 位 Binance-Peg USDC）
+  aaTokenPaymasterToken: process.env.AA_TOKEN_PAYMASTER_TOKEN || '',
   // 多链 AA 栈（EntryPoint v0.7 + Kernel v3 三件套）。只有**配齐**的链才允许
   // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到其他链，否则会在
   // 错误的链上发 UserOp）。BSC / Ethereum / Base 均走缺省 0.3.1。

@@ -10,10 +10,10 @@
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response, NextFunction } from 'express'
-import { NATIVE_ASSET } from '@0xinfrax/payments'
+import { NATIVE_ASSET } from '@keelcodes/payments'
 import { config } from '../config'
 import { getPool } from '../lib/db'
-import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
+import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey, x402CollectorFor } from '../services/chain-config'
 import { log } from '../services/chain-data-reader'
 import { verifyAndCredit, x402Available } from '../services/x402'
 import {
@@ -41,7 +41,7 @@ router.get('/x402/supported', (_req: Request, res: Response) => {
     settle: false,
     x402Versions: [1, 2],
     schemes: ['exact', 'upto'],
-    chains: SETTLEMENT_CHAINS.map((chain) => ({
+    chains: SETTLEMENT_CHAINS.filter((chain) => x402CollectorFor(chain) !== null).map((chain) => ({
       chain,
       chainId: CHAINS[chain].chainId,
       network: `eip155:${CHAINS[chain].chainId}`,
@@ -64,6 +64,10 @@ router.post('/x402/verify', async (req: Request, res: Response, next: NextFuncti
     const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
     if (!chain) {
       res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
+      return
+    }
+    if (x402CollectorFor(chain) === null) {
+      res.status(409).json({ error: 'NOT_CONFIGURED', message: `x402 collector not configured for chain "${chain}"` })
       return
     }
 

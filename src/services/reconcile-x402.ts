@@ -18,11 +18,11 @@
 // X402_RECONCILE_INTERVAL_SEC（默认 1800s）。
 // ---------------------------------------------------------------------------
 
-import { createPublicClient, http } from 'viem'
+import { createPublicClient } from 'viem'
 import type { Address } from 'viem'
 import { getPool } from '../lib/db'
 import { config } from '../config'
-import { CHAINS, x402ChainKey, x402EscrowFor } from './chain-config'
+import { CHAINS, rpcTransport, x402ChainKey, x402EscrowFor } from './chain-config'
 import { escrowReadAbi } from '../lib/escrow-abi'
 
 const DEFAULT_TOLERANCE_WEI = '100000000000000000' // 0.1 native
@@ -72,7 +72,7 @@ export async function runX402Reconciliation(): Promise<ReconcileResult> {
   result.ledgerTotalWei = ledgerTotal.toString()
   result.holders = Number(rows[0].holders)
 
-  const publicClient = createPublicClient({ transport: http(CHAINS[x402ChainKey()].rpcUrl) })
+  const publicClient = createPublicClient({ transport: rpcTransport(x402ChainKey()) })
 
   // 2. 链上资产侧（资产锚）。
   const escrow = x402EscrowFor(x402ChainKey()).toLowerCase()

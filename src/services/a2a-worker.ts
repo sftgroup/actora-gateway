@@ -26,7 +26,7 @@
 //     → Agent A's LLM aggregates all results → final output
 // ---------------------------------------------------------------------------
 
-import { createPublicClient, createWalletClient, http } from 'viem'
+import { createPublicClient, createWalletClient } from 'viem'
 import type { Address } from 'viem'
 import { A2AProtocol } from '@actora/sdk'
 import type { A2ATaskStatus } from '@actora/sdk'
@@ -38,7 +38,15 @@ import { resolveDelegationPayer, AwaitingPaymentError, assertTopLevelTaskAccess 
 import { emitA2ATaskEvent } from './a2a-events'
 import type { A2APaymentLogInfo } from './a2a-events'
 import { a2aTaskRef, loadTaskPayments } from './a2a-pay-log'
-import { CHAINS } from './chain-config'
+import { rpcTransport } from './chain-config'
+import { rankAgentsByPaymentReputation, type RankedAgent } from './a2a-ranking'
+import { readOracleReputation } from './reputation-chain'
+
+/** 委派候选排序使用的信誉链（A2A 合约与 Agent ID 均在 BSC）。 */
+const A2A_REPUTATION_CHAIN = 'bsc' as const
+
+/** P4.5 纯排序函数（单测入口；实现见 services/a2a-ranking.ts）。 */
+export { rankAgentsByPaymentReputation } from './a2a-ranking'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -87,6 +95,40 @@ export function stopA2AWorker(): void {
 
 export function getWorkerStatus(): { running: boolean; processingSetSize: number; totalOrchestrated: number } {
   return { running: pollingTimer !== null, processingSetSize: processingSet.size, totalOrchestrated }
+}
+
+// ── Candidate ranking (P4.5) ──────────────────────────────────────────────
+
+/**
+ * 读取候选 agent 的支付信誉并按「weight → settledCount → baseScore」排序。
+ * Oracle 未部署 / 读取失败一律按 0 处理（readOracleReputation 内部不抛错），
+ * 排序绝不阻断委派主流程。
+ */
+async function rankAccessibleAgents(agents: AgentInfo[]): Promise<Array<RankedAgent<AgentInfo>>> {
+  const candidates = await Promise.all(
+    agents.map(async (agent) => {
+      const rep = await readOracleReputation(A2A_REPUTATION_CHAIN, agent.id)
+      return {
+        ...agent,
+        agentId: agent.id,
+        weight: rep?.weight ?? 0n,
+        settledCount: rep?.settledCount ?? 0,
+      }
+    }),
+  )
+  const ranked = rankAgentsByPaymentReputation(candidates)
+  for (const r of ranked) {
+    console.log(
+      `[a2a-ranking] ${JSON.stringify({
+        agentId: r.agentId,
+        weight: r.weight,
+        settledCount: r.settledCount,
+        score: r.score,
+        reason: r.reason,
+      })}`,
+    )
+  }
+  return ranked
 }
 
 // ── Core Logic ─────────────────────────────────────────────────────────────
@@ -314,8 +356,17 @@ async function processTask(
               toolResult = 'No accessible agents. Agents you own or have an active subscription to will appear here.'
               break
             }
-            const list = accessible.map(a => `#${a.id} "${a.name}" — ${a.description || '(no description)'}`).join('\n')
-            toolResult = `Accessible agents (yours or subscribed):\n${list}`
+            // P4.5：候选按支付信誉排序（weight → settledCount → 原规则兜底），
+            // 排序依据一并展示给 LLM，便于「可解释」地选择目标 agent。
+            const ranked = await rankAccessibleAgents(accessible)
+            const list = ranked
+              .map(
+                (r) =>
+                  `#${r.agent.id} "${r.agent.name}" — ${r.agent.description || '(no description)'} ` +
+                  `[reputation: weight=${r.weight}, settled=${r.settledCount}, score=${r.score}]`,
+              )
+              .join('\n')
+            toolResult = `Accessible agents (yours or subscribed), sorted by payment reputation:\n${list}`
             break
           }
 
@@ -335,14 +386,14 @@ async function processTask(
 
             // Access boundary (R19.7): the task client may delegate to agents
             // they own or have an active subscription to; otherwise a
-            // pay-per-call via the x402 ledger balance (service-side deduct)
-            // grants access for this single delegation. No subscription AND no
-            // balance → resolveDelegationPayer tries user Session Key auto-pay
-            // first, and only if it fails is the delegation suspended as
-            // awaiting_payment (manual top-up).
-            const { access } = await resolveDelegationPayer(task.clientAddress, targetId, refId)
+            // pay-per-call covered by the client's session authorization
+            // (spend policy) grants access for this single delegation and is
+            // recorded for later batch settlement. No subscription AND no
+            // valid authorization → suspended as awaiting_payment (the user
+            // must create/renew the session authorization or approve).
+            const { access, spend } = await resolveDelegationPayer(task.clientAddress, targetId, refId)
             if (!access.allowed) {
-              // 自动代付未生效/不足 → 任务挂起为 awaiting_payment（不失败），等待充值后 resume。
+              // 未授权 / 超限 / 待审批 → 任务挂起为 awaiting_payment（不失败）。
               if (access.insufficient && access.payment) {
                 throw new AwaitingPaymentError({
                   rootTaskId: rootTaskId ?? task.taskId,
@@ -351,6 +402,19 @@ async function processTask(
                   payTo: access.payment.payTo,
                   priceWei: access.payment.priceWei,
                   refId,
+                  ...(spend
+                    ? {
+                        payOptions: {
+                          prepay: false,
+                          sessionKey: true,
+                          spendPolicy: {
+                            code: spend.code,
+                            reason: spend.reason,
+                            ...(spend.approvalId ? { approvalId: spend.approvalId } : {}),
+                          },
+                        },
+                      }
+                    : {}),
                 })
               }
               toolResult = `Error: no access to Agent #${targetId} "${targetName}". ${access.reason ?? 'Only agents you own or have an active subscription to can be delegated to.'}`
@@ -495,9 +559,9 @@ let a2aReadonly: A2AProtocol | null = null
 
 function getA2AReadonly(): A2AProtocol {
   if (!a2aReadonly) {
-    const publicClient = createPublicClient({ transport: http(CHAINS.bsc.rpcUrl) })
+    const publicClient = createPublicClient({ transport: rpcTransport('bsc') })
     // No account — never signs; only readContract paths are exercised.
-    const walletClient = createWalletClient({ transport: http(CHAINS.bsc.rpcUrl) })
+    const walletClient = createWalletClient({ transport: rpcTransport('bsc') })
     a2aReadonly = new A2AProtocol({
       contractAddress: config.a2aProtocolBsc as Address,
       publicClient,

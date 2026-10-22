@@ -8,7 +8,7 @@
 // buyTokenPack 激活（reference 幂等防重复）。余额/消耗全部走 DB 持久化。
 // ---------------------------------------------------------------------------
 
-import type { ChainKey } from '@0xinfrax/payments'
+import type { ChainKey } from '@keelcodes/payments'
 import { getPool } from '../lib/db'
 import { usdToWei } from '../lib/money'
 import { log } from './chain-data-reader'

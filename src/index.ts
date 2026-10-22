@@ -9,7 +9,7 @@ import rateLimit from 'express-rate-limit'
 import { ethers } from 'ethers'
 import { config } from './config'
 import { getPool, closePool } from './lib/db'
-import { CHAINS } from './services/chain-config'
+import { CHAINS, rpcFetchRequestFor } from './services/chain-config'
 import { getChallenge, verifyChallenge, authMiddleware, getApiKey, apiKeyAuth } from './middleware/auth'
 import { tenantRateLimiter } from './middleware/rate-limiter'
 import { globalErrorHandler } from './middleware/error-handler'
@@ -40,7 +40,16 @@ import agentsCentralRouter from './routes/agents-central'
 import agentPayloadKeysRouter from './routes/agent-payload-keys'
 import autoRenewRouter from './routes/auto-renew'
 import bundlerRouter from './routes/bundler'
+import agentClaimsRouter from './routes/agent-claims'
+import agentListingsRouter from './routes/agent-listings'
+import reputationLensRouter from './routes/reputation-lens'
+import reputationSubmitRouter from './routes/reputation-submit'
+import proofsRouter, { validationRouter } from './routes/proofs'
+import spendPolicyRouter from './routes/spend-policy'
 import { startBackgroundJobs, stopBackgroundJobs } from './services/background-jobs'
+import { startAgentDiscovery, stopAgentDiscovery } from './services/agent-discovery'
+import { startReputationIndexer } from './services/reputation-indexer'
+import { startReputationMirror, stopReputationMirror } from './services/reputation-mirror'
 
 const app = express()
 
@@ -91,7 +100,7 @@ app.get('/api/v1/health', async (_req, res) => {
   }
 
   const [block, poolResult, autoRenewResult] = await Promise.allSettled([
-    new ethers.JsonRpcProvider(CHAINS.bsc.rpcUrl).getBlockNumber(),
+    new ethers.JsonRpcProvider(rpcFetchRequestFor('bsc')).getBlockNumber(),
     getPool().query('SELECT COUNT(*) AS total, MAX(synced_at) AS last_sync FROM agents'),
     import('./services/aa-autorenew').then((m) => m.getAutoRenewStats()),
   ])
@@ -178,6 +187,21 @@ app.use('/api/v1/skills', skillsRouter)
 
 app.use('/api/v1/a2a', a2aRouter)
 
+// ── ERC-8004 外部 agent：认领 / 上架 / 信誉透镜（P2 / P3）──────────────────
+// agent-claims：公开（靠链上 owner + 一次性签名挑战鉴权，无 JWT）。
+// agent-listings：GET 公开；PUT/DELETE/probe 由路由内部套 apiKeyAuth + authMiddleware。
+// reputation-lens：公开只读。
+app.use('/api/v1/agent-claims', agentClaimsRouter)
+app.use('/api/v1/agent-listings', agentListingsRouter)
+app.use('/api/v1/reputation-lens', reputationLensRouter)
+// P4.2：结算提交（付款方 EIP-712 签名即鉴权，公开）。
+app.use('/api/v1/reputation', reputationSubmitRouter)
+// P5.4：执行证明校验 + ValidationRegistry request/response（路由内部鉴权）。
+app.use('/api/v1/proofs', proofsRouter)
+app.use('/api/v1/validation', validationRouter)
+// P6.2：花费策略 + 超额审批队列（路由内部 apiKeyAuth + authMiddleware）。
+app.use('/api/v1/spend-policy', spendPolicyRouter)
+
 // ── Standard ERC-4337 Bundler RPC proxy (public; server holds sk_wallet_*) ─
 // 移动端 / Web 不能内置 Keel wallet key，统一经此转发；方法白名单见 routes/bundler.ts。
 
@@ -251,6 +275,8 @@ function shutdown(signal: string): void {
   console.log(`[Actora Gateway] ${signal} received — shutting down`)
   Promise.allSettled([
     stopBackgroundJobs(),
+    Promise.resolve(stopAgentDiscovery()),
+    Promise.resolve(stopReputationMirror()),
     closePool(),
   ]).finally(() => process.exit(0))
 }
@@ -274,4 +300,23 @@ app.listen(config.port, () => {
 
   // Start all process-lifetime background workers/timers (see services/background-jobs.ts)
   startBackgroundJobs()
+
+  // ERC-8004 外部 agent 发现器 + canonical 信誉索引器（P2.1 / P3.4）。
+  // 均在内部吞异常、interval 可配 0 关闭；启动失败不影响网关主流程。
+  try {
+    startAgentDiscovery()
+  } catch (err: any) {
+    console.error('[Actora Gateway] agent discovery failed to start:', err?.message)
+  }
+  try {
+    startReputationIndexer()
+  } catch (err: any) {
+    console.error('[Actora Gateway] reputation indexer failed to start:', err?.message)
+  }
+  // P4.3：Oracle → canonical 信誉镜像补偿（REPUTATION_MIRROR_INTERVAL_SEC=0 关闭）。
+  try {
+    startReputationMirror()
+  } catch (err: any) {
+    console.error('[Actora Gateway] reputation mirror failed to start:', err?.message)
+  }
 })

@@ -15,12 +15,12 @@
 //     失败时**绝不回退成 pending**（否则重试会重复付款），留 processing 待人工核对。
 // ---------------------------------------------------------------------------
 
-import { createPublicClient, createWalletClient, http, type Address, type Hex } from 'viem'
+import { createPublicClient, createWalletClient, type Address, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { config } from '../config'
 import { getPool } from '../lib/db'
 import { log } from './chain-data-reader'
-import { CHAINS } from './chain-config'
+import { CHAINS, rpcTransport } from './chain-config'
 import { NATIVE_SYMBOL } from '../lib/aa-relay'
 
 /** 允许出金的链（对外生产链；内部测试链/测试网原生币无价值，一律拒绝）。 */
@@ -207,8 +207,8 @@ async function sendNative(chain: PayoutChain, to: Address, value: bigint): Promi
     rpcUrls: { default: { http: [info.rpcUrl] } },
   }
   const account = privateKeyToAccount(config.payoutPrivateKey as Hex)
-  const wallet = createWalletClient({ chain: chainObj as any, transport: http(info.rpcUrl) })
-  const publicClient = createPublicClient({ chain: chainObj as any, transport: http(info.rpcUrl) })
+  const wallet = createWalletClient({ chain: chainObj as any, transport: rpcTransport(chain) })
+  const publicClient = createPublicClient({ chain: chainObj as any, transport: rpcTransport(chain) })
   const hash = await wallet.sendTransaction({ chain: chainObj as any, account, to, value })
   const receipt = await publicClient.waitForTransactionReceipt({ hash })
   if (receipt.status !== 'success') throw new Error(`payout tx reverted (${hash})`)

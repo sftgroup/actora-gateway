@@ -10,8 +10,8 @@
 // The public HTTP contract and the SDK client signatures are unchanged, so
 // B-side callers see zero change.
 // ---------------------------------------------------------------------------
-import { PaymentError, isPaymentError } from '@0xinfrax/payments'
-import type { ChainKey } from '@0xinfrax/payments'
+import { PaymentError, isPaymentError } from '@keelcodes/payments'
+import type { ChainKey } from '@keelcodes/payments'
 import { getPool } from '../lib/db'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { config } from '../config'

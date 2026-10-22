@@ -18,7 +18,12 @@ export interface A2ATaskPaymentInfo {
   targetAgentId: number
   ref: string
   /** AItrader REQ-2：任务挂起时可用的付款选项，供前端渲染支付引导。 */
-  payOptions?: { prepay: boolean; sessionKey: boolean }
+  payOptions?: {
+    prepay: boolean
+    sessionKey: boolean
+    /** P6.2：花费策略拦截信息（超限 / 待审批 / 已拒绝）。 */
+    spendPolicy?: { code: string; reason: string; approvalId?: number }
+  }
 }
 
 /** AItrader REQ-4：单笔实际扣费明细（源自 a2a_pay_log 审计表）。 */

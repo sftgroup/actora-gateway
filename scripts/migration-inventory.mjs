@@ -11,6 +11,8 @@
 //   node scripts/migration-inventory.mjs
 //   node scripts/migration-inventory.mjs --out /tmp/inventory.json
 // 环境变量：RPC_URL_{BSC,ETHEREUM,BASE}、IDENTITY_REGISTRY_{BSC,ETHEREUM,BASE}、DATABASE_URL
+//   - 走 Keel Chain RPC 时用 CHAIN_RPC_URL_<CHAIN> 覆盖 URL，并以 CHAIN_RPC_KEY(_<CHAIN>)
+//     作为 X-Service-Key 鉴权头（与网关 chain-config.ts 的口径一致）。
 // ---------------------------------------------------------------------------
 import 'dotenv/config'
 import { ethers } from 'ethers'
@@ -26,22 +28,32 @@ const IDENTITY_ABI = [
   'function agentExists(uint256 agentId) view returns (bool)',
 ]
 
+/** RPC 解析：CHAIN_RPC_URL_<CHAIN>（Keel）优先，否则 RPC_URL_<CHAIN> / 默认公共节点。 */
+function rpcFor(name, fallback) {
+  const upper = name.toUpperCase()
+  const gatewayUrl = process.env[`CHAIN_RPC_URL_${upper}`]
+  if (gatewayUrl) {
+    return { url: gatewayUrl, key: process.env[`CHAIN_RPC_KEY_${upper}`] || process.env.CHAIN_RPC_KEY || '' }
+  }
+  return { url: process.env[`RPC_URL_${upper}`] || fallback, key: '' }
+}
+
 const CHAINS = {
   bsc: {
     chainId: 56,
-    rpc: process.env.RPC_URL_BSC || 'https://bsc-rpc.publicnode.com',
+    ...rpcFor('bsc', 'https://bsc-rpc.publicnode.com'),
     identity: process.env.IDENTITY_REGISTRY_BSC || '0xeF96D883e1082E3e102d925c8190A13EEC1ffF33',
     expectedAgents: 22,
   },
   ethereum: {
     chainId: 1,
-    rpc: process.env.RPC_URL_ETHEREUM || 'https://ethereum-rpc.publicnode.com',
+    ...rpcFor('ethereum', 'https://ethereum-rpc.publicnode.com'),
     identity: process.env.IDENTITY_REGISTRY_ETHEREUM || ethers.ZeroAddress,
     expectedAgents: 0,
   },
   base: {
     chainId: 8453,
-    rpc: process.env.RPC_URL_BASE || 'https://base-rpc.publicnode.com',
+    ...rpcFor('base', 'https://base-rpc.publicnode.com'),
     identity: process.env.IDENTITY_REGISTRY_BASE || ethers.ZeroAddress,
     expectedAgents: 1,
   },
@@ -52,6 +64,8 @@ const CANONICAL_IDENTITY = '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432'
 
 const outArg = process.argv.indexOf('--out')
 const OUT = outArg > -1 ? process.argv[outArg + 1] : 'migration-inventory.json'
+// --no-db：只扫链上（无 DATABASE_URL 时也能产出 M0 的链上部分）
+const NO_DB = process.argv.includes('--no-db')
 
 /** bytes → 可读字符串（非 UTF-8 则回退 hex）。 */
 function decodeValue(value) {
@@ -76,7 +90,9 @@ async function scanChain(name, cfg) {
     )
     return result
   }
-  const provider = new ethers.JsonRpcProvider(cfg.rpc)
+  const request = new ethers.FetchRequest(cfg.url)
+  if (cfg.key) request.setHeader('X-Service-Key', cfg.key)
+  const provider = new ethers.JsonRpcProvider(request)
   const registry = new ethers.Contract(cfg.identity, IDENTITY_ABI, provider)
 
   let lastId = 0n
@@ -139,22 +155,28 @@ function reconcile(chainReport, dbAgents) {
   return { onchain: onchain.size, db: db.size, missingInDb, extraInDb, mismatch }
 }
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL || 'postgresql://localhost:5432/actora_gateway' })
+const pool = NO_DB
+  ? null
+  : new pg.Pool({ connectionString: process.env.DATABASE_URL || 'postgresql://localhost:5432/actora_gateway' })
 const report = { generatedAt: new Date().toISOString(), canonicalIdentity: CANONICAL_IDENTITY, chains: {}, db: null }
 let failed = false
 
 try {
-  const db = await scanDb(pool)
-  report.db = {
-    agents: db.agents.length,
-    plans: db.plans.length,
-    subscriptions: db.subscriptions.length,
+  const db = NO_DB ? { agents: [], plans: [], subscriptions: [] } : await scanDb(pool)
+  if (!NO_DB) {
+    report.db = {
+      agents: db.agents.length,
+      plans: db.plans.length,
+      subscriptions: db.subscriptions.length,
+    }
   }
   for (const [name, cfg] of Object.entries(CHAINS)) {
     const chainReport = await scanChain(name, cfg)
-    chainReport.reconcile = reconcile(chainReport, db.agents.filter((a) => a.chain === name))
-    chainReport.plans = db.plans.filter((p) => p.chain === name).length
-    chainReport.subscriptions = db.subscriptions.filter((s) => s.chain === name).length
+    if (!NO_DB) {
+      chainReport.reconcile = reconcile(chainReport, db.agents.filter((a) => a.chain === name))
+      chainReport.plans = db.plans.filter((p) => p.chain === name).length
+      chainReport.subscriptions = db.subscriptions.filter((s) => s.chain === name).length
+    }
     chainReport.legacyToCanonical = Object.fromEntries(chainReport.agents.map((a) => [a.agentId, null]))
     report.chains[name] = chainReport
   }
@@ -167,7 +189,7 @@ try {
   failed = true
   console.error('inventory failed:', err.message)
 } finally {
-  await pool.end()
+  if (pool) await pool.end()
 }
 
 fs.writeFileSync(OUT, JSON.stringify(report, null, 2))

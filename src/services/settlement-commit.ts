@@ -18,7 +18,6 @@
 
 import {
   createWalletClient,
-  http,
   keccak256,
   stringToHex,
   type Address,
@@ -26,7 +25,7 @@ import {
 } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { config } from '../config'
-import { CHAINS, normalizeChain, type ChainKey } from './chain-config'
+import { CHAINS, normalizeChain, rpcTransport, type ChainKey } from './chain-config'
 import { log } from './chain-data-reader'
 import { getSettlement, type SettlementRecord } from './payment-settlements'
 
@@ -118,7 +117,7 @@ export async function commitSettlementByReference(reference: string): Promise<Se
     rpcUrls: { default: { http: [info.rpcUrl] } },
   }
   const account = privateKeyToAccount(config.settlementWriterPrivateKey as Hex)
-  const wallet = createWalletClient({ chain: chainObj as any, transport: http(info.rpcUrl) })
+  const wallet = createWalletClient({ chain: chainObj as any, transport: rpcTransport(chain) })
 
   const settlementRef = keccak256(stringToHex(record.reference))
   const settledAt = BigInt(Math.floor(Date.parse(record.settledAt) / 1000))

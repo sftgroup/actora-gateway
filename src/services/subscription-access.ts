@@ -10,7 +10,7 @@
 // default composer (accessComposer) — "off-chain fiat/x402 first, then on-chain".
 // ---------------------------------------------------------------------------
 
-import type { ChainKey as PaymentsChainKey } from '@0xinfrax/payments'
+import type { ChainKey as PaymentsChainKey } from '@keelcodes/payments'
 import type { ChainKey } from './chain-config'
 import { paymentsService } from './payments'
 import { accessComposer } from './payments-bridge'

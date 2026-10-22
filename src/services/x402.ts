@@ -9,51 +9,107 @@
 
 import { randomUUID } from 'node:crypto'
 import { Request } from 'express'
-import { createPublicClient, http, parseEventLogs } from 'viem'
-import type { ChainKey, PaymentRequiredBody } from '@0xinfrax/payments'
-import { NATIVE_ASSET, encodeHeader, escrowDepositAbi } from '@0xinfrax/payments'
+import { createPublicClient, parseEventLogs } from 'viem'
+import type { ChainKey, X402PaymentRequired } from '@keelcodes/payments'
+import { NATIVE_ASSET, encodeHeader, escrowDepositAbi } from '@keelcodes/payments'
 import { config } from '../config'
-import { CHAINS, x402ChainKey, x402EscrowFor, type ChainKey as GatewayChainKey } from './chain-config'
+import {
+  CHAINS,
+  rpcTransport,
+  SETTLEMENT_CHAINS,
+  normalizeChainIn,
+  x402ChainKey,
+  x402CollectorFor,
+  x402EscrowFor,
+  type ChainKey as GatewayChainKey,
+} from './chain-config'
 import { log } from './chain-data-reader'
 import { paymentsService } from './payments'
 import { actoraPaymentStore } from './payments-bridge'
 
-/** Resolve which chain x402 payments are verified on. */
+/** Resolve which chain x402 payments are verified on (default chain). */
 function resolveChain(): ChainKey {
   return (paymentsService.x402?.chain() as GatewayChainKey | undefined) ?? x402ChainKey()
 }
 
-export function priceWei(): bigint {
+/**
+ * P6.1：请求指定的收款链。
+ *   取值优先级：`X-Payment-Chain` 头 > `?chain=` > body.chain > 默认链。
+ * 返回 null 表示链名非法/未注册（调用方必须 400，不得回退默认链）。
+ */
+export function chainFromRequest(req: Request): ChainKey | null {
+  const raw =
+    (req.headers['x-payment-chain'] as string | undefined) ??
+    (req.query?.chain as string | undefined) ??
+    (req.body as { chain?: unknown } | undefined)?.chain
+  return normalizeChainIn(raw, SETTLEMENT_CHAINS, resolveChain() as GatewayChainKey)
+}
+
+/** 该链是否已配置收款人（缺配 → 调用方 409 NOT_CONFIGURED）。 */
+export function chainCollectorConfigured(chain: ChainKey): boolean {
+  return x402CollectorFor(chain as GatewayChainKey) !== null
+}
+
+/** 已开通的逐链收款配置（发现面：/x402/info、能力协商）。 */
+export function collectorEntries(): Array<{
+  chain: string
+  payTo: string
+  priceWei: string
+  maxAmountWei: string
+  escrow: string | null
+  source: 'per-chain' | 'default'
+}> {
+  const fromEngine = paymentsService.x402?.collectorEntries?.() ?? []
+  return fromEngine.map((entry) => ({
+    chain: entry.chain,
+    payTo: entry.payTo,
+    priceWei: entry.priceWei,
+    maxAmountWei: entry.maxAmountWei,
+    escrow: entry.escrow,
+    source: (x402CollectorFor(entry.chain as GatewayChainKey)?.source ?? 'default') as 'per-chain' | 'default',
+  }))
+}
+
+/** 单次价格（wei）。传 chain 时取该链 collector（未配置会抛 NOT_CONFIGURED）。 */
+export function priceWei(chain?: ChainKey): bigint {
+  if (chain) return paymentsService.x402?.priceWei(chain) ?? 0n
   return paymentsService.x402?.priceWei() ?? 0n
 }
 
 /** HTTP 402 response headers per the x402 protocol (v2 challenge + v1 compat). */
-export function paymentRequired(res: { status: (code: number) => any; set: (h: Record<string, string>) => any }, _chain: ChainKey, resource?: string) {
+export function paymentRequired(res: { status: (code: number) => any; set: (h: Record<string, string>) => any }, chain: ChainKey, resource?: string) {
   res.status(402)
-  res.set(paymentsService.x402?.paymentRequiredHeaders(resource) ?? {})
+  res.set(paymentsService.x402?.paymentRequiredHeaders(resource, chain) ?? {})
 }
 
 /**
- * AX-7/PC-3: 结构化 402 body（前端可直接渲染付款卡片）。
- * 字段：priceWei / payTo / resource / resumeRef / mode（topup | subscribe）/ network / asset。
- * `resumeRef` 由宿主传入待付款闭环关联键（如 a2a paymentId）；`mode` 二选一。
- * 引擎未配置时回落最小 body，保证 402 契约在前端始终可解析。
+ * x402 v2 challenge (`{ x402Version: 2, resource, accepts[] }`) for a resource.
+ * `accepts[]` carries every payable option — native (exact) plus each configured
+ * stablecoin (USDC / USDT). 引擎未配置时回落单条原生币 accept，保证 402 契约
+ * 在前端始终可解析。
  */
-export function paymentRequiredBody(
-  chain: ChainKey,
-  resource?: string,
-  opts?: { resumeRef?: string; mode?: 'topup' | 'subscribe' },
-): PaymentRequiredBody {
-  if (paymentsService.x402) return paymentsService.x402.paymentRequiredBody(resource ?? '', opts, chain)
+export function paymentRequiredChallenge(chain: ChainKey, resource?: string): X402PaymentRequired {
+  if (paymentsService.x402) return paymentsService.x402.paymentRequired(resource, chain)
+  const slot = chain as GatewayChainKey
   return {
-    priceWei: priceWei().toString(),
-    payTo: config.x402PayTo,
-    resource: resource ?? '',
-    resumeRef: opts?.resumeRef ?? '',
-    mode: opts?.mode ?? 'topup',
-    network: '',
-    asset: NATIVE_ASSET,
+    x402Version: 2,
+    ...(resource ? { resource: { url: resource } } : {}),
+    accepts: [
+      {
+        scheme: 'exact',
+        network: `eip155:${CHAINS[slot].chainId}`,
+        amount: priceWei(chain).toString(),
+        asset: NATIVE_ASSET,
+        payTo: x402CollectorFor(slot)?.payTo ?? config.x402PayTo,
+        maxTimeoutSeconds: 300,
+      },
+    ],
   }
+}
+
+/** 已配置的稳定币收款选项（发现面：/x402/info）。 */
+export function stablecoinEntries(chain: ChainKey) {
+  return paymentsService.x402?.stablecoinEntries(chain) ?? []
 }
 
 /** x402 / AA escrow 入账所需的链 RPC。未注册链一律拒绝（不回退到其他链）。 */
@@ -87,7 +143,7 @@ async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<b
   const target = X402_CHAIN_RPC[chain]
   if (!escrow || !target?.rpcUrl) return null
   try {
-    const client = createPublicClient({ transport: http(target.rpcUrl) })
+    const client = createPublicClient({ transport: rpcTransport(chain as GatewayChainKey) })
     const receipt = await client
       .getTransactionReceipt({ hash: txHash as `0x${string}` })
       .catch(() => null)
@@ -100,7 +156,7 @@ async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<b
     if (logs.length === 0) return null
     const { user, amount, token } = logs[0].args
     if (String(token).toLowerCase() !== NATIVE_ASSET) return null
-    if (amount < priceWei()) return null
+    if (amount < priceWei(chain)) return null
     await actoraPaymentStore.credit({
       reference: txHash.toLowerCase(),
       payer: String(user).toLowerCase(),
@@ -130,11 +186,6 @@ export async function verifyAndCredit(txHash: string, chain?: ChainKey): Promise
   return creditAaEscrowDeposit(txHash, chain ?? resolveChain())
 }
 
-/** Current balance (wei) of an address. */
-export async function balanceOf(address: string): Promise<bigint> {
-  return paymentsService.balanceOf(address)
-}
-
 /** Deduct one payment unit; returns true when the balance covered it. */
 export async function deduct(address: string, amount = priceWei()): Promise<boolean> {
   return paymentsService.deduct(address, amount)
@@ -144,30 +195,43 @@ export async function deduct(address: string, amount = priceWei()): Promise<bool
  * Core x402 pay-per-request gate for a single request. Resolution order:
  *   1. `PAYMENT-SIGNATURE` (x402 v2, EIP-712 + native verifyOnly)
  *   2. `X-PAYMENT: <txHash>` (v1, verify-and-allow)
- *   3. ledger balance → deduct one unit
- *   4. reply HTTP 402 with the v2 challenge headers
- * `identity` is the charging dimension for the balance path (e.g. tenant
- * api-key holder / end user).
+ *   3. reply HTTP 402 with the v2 challenge headers
+ *
+ * 预充值余额轨道已下线：不再按地址余额扣减，也不再有「先充值再调用」。
+ * 按次付费改由调用方以 session key 直付收款方（见 agent-access-pay.ts）。
  *
  * @returns `true` when the request is paid through (also sets `req.x402Access`
  *          so downstream business checks can exempt the caller), or `false`
  *          after replying HTTP 402 with the payment challenge.
  */
 export async function x402Satisfied(req: Request, res: any): Promise<boolean> {
-  const chain = resolveChain()
+  // P6.1：链可由调用方指定（X-Payment-Chain / ?chain= / body.chain）。
+  // 非法链名 → 400；合法但该链未配收款人 → 409 NOT_CONFIGURED（不回落默认链）。
+  const chain = chainFromRequest(req)
+  if (!chain) {
+    res.status(400).json({ error: 'INVALID_CHAIN', message: `chain must be one of: ${SETTLEMENT_CHAINS.join(' | ')}` })
+    return false
+  }
+  if (!chainCollectorConfigured(chain)) {
+    res.status(409).json({
+      error: 'NOT_CONFIGURED',
+      message: `x402 collector not configured for chain "${chain}" (set X402_${String(chain).toUpperCase()}_PAY_TO / _PRICE_WEI)`,
+    })
+    return false
+  }
   const headerPayment = String(req.headers['x-payment'] ?? '')
   const sigHeader = String(req.headers['payment-signature'] ?? '')
 
   // ── v2: PAYMENT-SIGNATURE (EIP-712 proof + native verifyOnly tx) ───────
   if (sigHeader && paymentsService.x402) {
-    const expected = paymentsService.x402.paymentRequired(String(req.originalUrl))
+    const expected = paymentsService.x402.paymentRequired(String(req.originalUrl), chain)
     const result = await paymentsService.x402.verifyPaymentSignature(sigHeader, expected)
     if (result && (await paymentsService.deduct(result.payer, result.settledAmount))) {
       res.set('payment-response', encodeHeader({
         status: 'success',
         reference: `req:${randomUUID()}`,
         settledAmount: result.settledAmount.toString(),
-        network: paymentsService.x402.network(),
+        network: paymentsService.x402.network(result.chain ?? chain),
         payer: result.payer,
       }))
       log.info(`x402Guard allow via PAYMENT-SIGNATURE (scheme=${result.accepted.scheme}, amount=${result.settledAmount}, payer=${result.payer.slice(0, 10)})`)
@@ -186,21 +250,9 @@ export async function x402Satisfied(req: Request, res: any): Promise<boolean> {
       return true
     }
   }
-  const identity = (String(req.headers['x-end-user-id'] ?? '') || String((req as any).user?.address ?? '')).toLowerCase()
-  if (!identity) {
-    paymentRequired(res, chain, String(req.originalUrl))
-    res.json(paymentRequiredBody(chain, String(req.originalUrl)))
-    return false
-  }
-  const balance = await balanceOf(identity)
-  if (balance >= priceWei() && (await deduct(identity))) {
-    log.info(`x402Guard allow via balance (identity=${identity}, remaining=${(balance - priceWei()).toString()})`)
-    ;(req as any).x402Access = true
-    return true
-  }
-  log.info(`x402Guard 402 (identity=${identity || 'unknown'}, balance=${balance.toString()})`)
+  log.info(`x402Guard 402 (resource=${String(req.originalUrl)})`)
   paymentRequired(res, chain, String(req.originalUrl))
-  res.json(paymentRequiredBody(chain, String(req.originalUrl)))
+  res.json(paymentRequiredChallenge(chain, String(req.originalUrl)))
   return false
 }
 

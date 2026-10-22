@@ -37,6 +37,34 @@ function resolveChainParam(raw: unknown, fallback: string): string {
   return CHAIN_VALUES.has(v) ? v : fallback
 }
 
+/**
+ * 市场可见性（P1.13 + P2.5）：
+ *   - 中心化 agent 始终可见（平台自建，chain='central'）；
+ *   - 链上 agent 必须在 platform_agents 白名单内（未确权的 90 万+ 外部 agent 不可见）；
+ *   - 外部认领（source='claimed'）的 agent 还必须有 live + public 的上架记录。
+ * 用 `agents.` 前缀，保证可安全拼进任意单表查询。
+ */
+const MARKET_VISIBILITY_SQL = `(
+  agents.source = 'central'
+  OR (
+    EXISTS (
+      SELECT 1 FROM platform_agents pa
+       WHERE pa.chain = agents.chain AND pa.agent_id = agents.id
+    )
+    AND (
+      NOT EXISTS (
+        SELECT 1 FROM platform_agents pc
+         WHERE pc.chain = agents.chain AND pc.agent_id = agents.id AND pc.source = 'claimed'
+      )
+      OR EXISTS (
+        SELECT 1 FROM agent_listings l
+         WHERE l.chain = agents.chain AND l.agent_id = agents.id
+           AND l.status = 'live' AND l.visibility = 'public'
+      )
+    )
+  )
+)`
+
 // ── List agents (filter + pagination) ───────────────────────────────────────
 
 router.get('/', async (req: Request, res: Response) => {
@@ -59,7 +87,7 @@ router.get('/', async (req: Request, res: Response) => {
     const page = Math.max(1, parseIntOptional(req.query.page) ?? 1)
     const pageSize = Math.min(100, Math.max(1, parseIntOptional(req.query.pageSize) ?? 50))
 
-    const where: string[] = []
+    const where: string[] = [MARKET_VISIBILITY_SQL]
     const params: unknown[] = []
 
     if (activeOnly) {
@@ -124,20 +152,26 @@ router.get('/count', async (req: Request, res: Response) => {
   try {
     const pool = getPool()
     const chain = resolveChainParam(req.query.chain, '')
-    const chainWhere = chain ? 'WHERE chain = $1' : ''
-    const chainParams = chain ? [chain] : []
+    const visibilityWhere = MARKET_VISIBILITY_SQL
+    const whereParts: string[] = [visibilityWhere]
+    const chainParams: unknown[] = []
+    if (chain) {
+      chainParams.push(chain)
+      whereParts.push(`chain = $${chainParams.length}`)
+    }
+    const whereSql = `WHERE ${whereParts.join(' AND ')}`
     const { rows } = await pool.query(
       `SELECT
          COUNT(*) AS total,
          COUNT(*) FILTER (WHERE is_active) AS active
-       FROM agents ${chainWhere}`,
+       FROM agents ${whereSql}`,
       chainParams
     )
     // Category counts are derived from the dedicated `category` column
     // (application category written at publish / indexed from chain).
     const { rows: catRows } = await pool.query(
       `SELECT category, COUNT(*) AS cnt
-       FROM agents ${chainWhere}
+       FROM agents ${whereSql}
        GROUP BY category
        ORDER BY cnt DESC`,
       chainParams
@@ -218,11 +252,11 @@ router.get('/:id', async (req: Request, res: Response) => {
       chain
         ? `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
                   source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
-           FROM agents WHERE id = $1 AND chain = $2
+           FROM agents WHERE id = $1 AND chain = $2 AND ${MARKET_VISIBILITY_SQL}
            LIMIT 1`
         : `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
                   source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
-           FROM agents WHERE id = $1
+           FROM agents WHERE id = $1 AND ${MARKET_VISIBILITY_SQL}
            ORDER BY array_position($2::text[], chain) NULLS LAST, chain
            LIMIT 1`,
       chain ? [id, chain] : [id, CHAIN_PRIORITY]

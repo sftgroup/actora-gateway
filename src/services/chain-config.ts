@@ -6,6 +6,9 @@
 // executor so the two stacks never drift on addresses.
 // ---------------------------------------------------------------------------
 
+import { http } from 'viem'
+import type { Transport } from 'viem'
+import { FetchRequest } from 'ethers'
 import { config } from '../config'
 
 export type ChainKey = 'sepolia' | 'bsc' | 'ethereum' | 'base'
@@ -20,8 +23,11 @@ export const MARKET_CHAINS: ChainKey[] = ['bsc', 'ethereum', 'base']
  */
 export const PAYMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc', 'ethereum', 'base']
 
-/** x402 收款 / MPP 渠道结算实际开通的链（测试网 sepolia + 生产 BSC）。 */
-export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc']
+/**
+ * x402 收款 / MPP 渠道实际开通的链（P6.1：三链一次接齐，sepolia 保留作测试）。
+ * 逐链收款人/单价由 `x402CollectorFor()` 判定：非缺省链缺配 → 409 NOT_CONFIGURED。
+ */
+export const SETTLEMENT_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc', 'ethereum', 'base']
 
 /**
  * 链名归一化 —— 全网关唯一入口（审查 #12）。
@@ -73,8 +79,52 @@ export function x402EscrowFor(chain: ChainKey): string {
   }
 }
 
+/**
+ * 该链的 x402 收款配置（P6.1）。
+ *
+ * 语义（2026-10-22 口径 #5）：
+ *   - 逐链显式声明 `X402_<CHAIN>_PAY_TO` + `_PRICE_WEI`；**成组**才算开通；
+ *   - 缺省链（`X402_CHAIN`）允许回退顶层 `X402_PAY_TO` / `X402_PRICE_WEI`（历史行为）；
+ *   - 其它链缺配 → 返回 null，调用方必须回 409（绝不拿默认链收款人顶替）。
+ * `PRICE_WEI` 必须是纯十进制整数串；非法视为未配置。
+ */
+export interface X402Collector {
+  payTo: string
+  priceWei: string
+  maxAmountWei: string
+  /** 配置来源：per-chain（逐链显式）或 default（缺省链回退顶层）。 */
+  source: 'per-chain' | 'default'
+}
+
+export function x402CollectorFor(chain: ChainKey): X402Collector | null {
+  const perChain: Record<ChainKey, { payTo: string; priceWei: string; maxAmountWei: string }> = {
+    sepolia: { payTo: config.x402PayTo, priceWei: config.x402PriceWei, maxAmountWei: '' },
+    bsc: { payTo: config.x402PayToBsc, priceWei: config.x402PriceWeiBsc, maxAmountWei: config.x402MaxAmountWeiBsc },
+    ethereum: {
+      payTo: config.x402PayToEthereum,
+      priceWei: config.x402PriceWeiEthereum,
+      maxAmountWei: config.x402MaxAmountWeiEthereum,
+    },
+    base: { payTo: config.x402PayToBase, priceWei: config.x402PriceWeiBase, maxAmountWei: config.x402MaxAmountWeiBase },
+  }
+  const cfg = perChain[chain]
+  const valid = (c: { payTo: string; priceWei: string }) =>
+    /^0x[0-9a-fA-F]{40}$/.test(c.payTo) && /^\d+$/.test(c.priceWei) && BigInt(c.priceWei) > 0n
+
+  if (valid(cfg)) {
+    return { ...cfg, source: 'per-chain' }
+  }
+  if (chain === x402ChainKey()) {
+    const fallback = { payTo: config.x402PayTo, priceWei: config.x402PriceWei, maxAmountWei: '' }
+    if (valid(fallback)) return { ...fallback, source: 'default' }
+  }
+  return null
+}
+
 export interface ChainInfo {
   rpcUrl: string
+  /** 该链 RPC 的鉴权头（Keel Chain RPC 的 `X-Service-Key`；走公共节点时为空对象）。 */
+  rpcHeaders: Record<string, string>
   chainId: number
   identityRegistry: string
   subscriptionManager: string
@@ -82,12 +132,20 @@ export interface ChainInfo {
   reputationRegistry: string
   configurationRegistry: string
   multiEndpoint: string
+  /** PaymentReputationOracle（P4；空 = 该链未部署，能力关闭）。 */
+  paymentReputationOracle: string
+  /** ValidationRegistry（P5；空 = 该链未部署，能力关闭）。 */
+  validationRegistry: string
+  /** SettlementRegistry（WS9 结算承诺中继；空 = 该链不开通）。 */
+  settlementRegistry: string
   /** PlanCreated 历史扫描起始块（0 = genesis；部署后建议设为 SubscriptionManager 部署块）。 */
   plansSyncFromBlock: number
   /** Subscribed 历史扫描起始块（0 = genesis；部署后建议设为 SubscriptionManager 部署块）。 */
   subscriptionsSyncFromBlock: number
   /** IdentityRegistry 日志（Registered/Transfer）扫描起始块（0 = genesis；canonical 注册表建议设为部署块）。 */
   identitySyncFromBlock: number
+  /** canonical ReputationRegistry `NewFeedback` 扫描起始块（0 = 从最新块开始）。 */
+  reputationSyncFromBlock: number
 }
 
 /** 各链的默认（公共节点）RPC —— WS3 前的直连口径，留作回滚兜底。 */
@@ -117,9 +175,63 @@ export function rpcUrlFor(chain: ChainKey): string {
   return DEFAULT_RPC_URL[chain]
 }
 
+/**
+ * 该链是否走 CHAIN_RPC_URL* 下沉入口（而非默认公共节点）。
+ * 鉴权头只对下沉入口发送 —— 公共节点不需要、也不应拿到我们的 key。
+ */
+function usesChainRpcGateway(chain: ChainKey): boolean {
+  const perChain: Record<ChainKey, string> = {
+    sepolia: config.chainRpcUrlSepolia,
+    bsc: config.chainRpcUrlBsc,
+    ethereum: config.chainRpcUrlEthereum,
+    base: config.chainRpcUrlBase,
+  }
+  return Boolean(perChain[chain] || config.chainRpcUrl)
+}
+
+/**
+ * 该链 RPC 的鉴权头。
+ *   优先级：CHAIN_RPC_KEY_<CHAIN> > CHAIN_RPC_KEY；均未配置或走公共节点 → `{}`。
+ * Keel chain-rpc 以 `X-Service-Key` 鉴权（同一把 key 亦可用 `X-API-Key` / Bearer）。
+ */
+export function rpcHeadersFor(chain: ChainKey): Record<string, string> {
+  if (!usesChainRpcGateway(chain)) return {}
+  const perChain: Record<ChainKey, string> = {
+    sepolia: config.chainRpcKeySepolia,
+    bsc: config.chainRpcKeyBsc,
+    ethereum: config.chainRpcKeyEthereum,
+    base: config.chainRpcKeyBase,
+  }
+  const key = perChain[chain] || config.chainRpcKey
+  return key ? { 'X-Service-Key': key } : {}
+}
+
+/**
+ * 构建带鉴权头的 viem transport —— 所有 viem 客户端（public / wallet / AA SDK 注入）
+ * 都应经此创建，避免下沉到 Keel 后因缺 `X-Service-Key` 收到 401。
+ */
+export function rpcTransport(chain: ChainKey): Transport {
+  const headers = rpcHeadersFor(chain)
+  return http(
+    rpcUrlFor(chain),
+    Object.keys(headers).length > 0 ? { fetchOptions: { headers } } : undefined,
+  )
+}
+
+/**
+ * 构建带鉴权头的 ethers `FetchRequest` —— 供 `new JsonRpcProvider(request)` 使用
+ * （ethers v6 的 provider 接受 FetchRequest，替代只支持 URL 的字符串重载）。
+ */
+export function rpcFetchRequestFor(chain: ChainKey): FetchRequest {
+  const request = new FetchRequest(rpcUrlFor(chain))
+  for (const [name, value] of Object.entries(rpcHeadersFor(chain))) request.setHeader(name, value)
+  return request
+}
+
 export const CHAINS: Record<ChainKey, ChainInfo> = {
   sepolia: {
     rpcUrl: rpcUrlFor('sepolia'),
+    rpcHeaders: rpcHeadersFor('sepolia'),
     chainId: config.chainId,
     identityRegistry: config.identityRegistry,
     subscriptionManager: config.subscriptionManager,
@@ -127,12 +239,17 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     reputationRegistry: config.reputationRegistry,
     configurationRegistry: config.configurationRegistry,
     multiEndpoint: config.multiEndpoint,
+    paymentReputationOracle: '',
+    validationRegistry: '',
+    settlementRegistry: '',
     plansSyncFromBlock: config.plansSyncFromBlock,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlock,
     identitySyncFromBlock: config.identitySyncFromBlock,
+    reputationSyncFromBlock: 0,
   },
   bsc: {
     rpcUrl: rpcUrlFor('bsc'),
+    rpcHeaders: rpcHeadersFor('bsc'),
     chainId: config.chainIdBsc,
     identityRegistry: config.identityRegistryBsc,
     subscriptionManager: config.subscriptionManagerBsc,
@@ -140,13 +257,18 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     reputationRegistry: config.reputationRegistryBsc,
     configurationRegistry: config.configurationRegistryBsc,
     multiEndpoint: config.multiEndpointBsc,
+    paymentReputationOracle: config.paymentReputationOracleBsc,
+    validationRegistry: config.validationRegistryBsc,
+    settlementRegistry: config.settlementRegistryBsc,
     plansSyncFromBlock: config.plansSyncFromBlockBsc,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBsc,
     identitySyncFromBlock: config.identitySyncFromBlockBsc,
+    reputationSyncFromBlock: config.reputationSyncFromBlockBsc,
   },
   // ── 预留：Ethereum / Base（合约未部署，地址为 ZERO_ADDRESS → watcher 自动跳过）──
   ethereum: {
     rpcUrl: rpcUrlFor('ethereum'),
+    rpcHeaders: rpcHeadersFor('ethereum'),
     chainId: config.chainIdEthereum,
     identityRegistry: config.identityRegistryEthereum,
     subscriptionManager: config.subscriptionManagerEthereum,
@@ -154,12 +276,17 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     reputationRegistry: config.reputationRegistryEthereum,
     configurationRegistry: config.configurationRegistryEthereum,
     multiEndpoint: config.multiEndpointEthereum,
+    paymentReputationOracle: config.paymentReputationOracleEthereum,
+    validationRegistry: config.validationRegistryEthereum,
+    settlementRegistry: config.settlementRegistryEthereum,
     plansSyncFromBlock: config.plansSyncFromBlockEthereum,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockEthereum,
     identitySyncFromBlock: config.identitySyncFromBlockEthereum,
+    reputationSyncFromBlock: config.reputationSyncFromBlockEthereum,
   },
   base: {
     rpcUrl: rpcUrlFor('base'),
+    rpcHeaders: rpcHeadersFor('base'),
     chainId: config.chainIdBase,
     identityRegistry: config.identityRegistryBase,
     subscriptionManager: config.subscriptionManagerBase,
@@ -167,9 +294,13 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     reputationRegistry: config.reputationRegistryBase,
     configurationRegistry: config.configurationRegistryBase,
     multiEndpoint: config.multiEndpointBase,
+    paymentReputationOracle: config.paymentReputationOracleBase,
+    validationRegistry: config.validationRegistryBase,
+    settlementRegistry: config.settlementRegistryBase,
     plansSyncFromBlock: config.plansSyncFromBlockBase,
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBase,
     identitySyncFromBlock: config.identitySyncFromBlockBase,
+    reputationSyncFromBlock: config.reputationSyncFromBlockBase,
   },
 }
 

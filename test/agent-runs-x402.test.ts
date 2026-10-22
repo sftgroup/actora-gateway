@@ -1,8 +1,7 @@
-// Actora Gateway — /agent/runs x402 gating scope unit tests.
-// Regression for the AITRADER_AGENT_RUNS_402_REQ issue: the x402 pay-per-request
-// gate must apply ONLY to conversations targeting an UNSUBSCRIBED agent
-// (hasAgentId && !hasInline && no subscription). Pure-inline requests and
-// subscribed/owned-agent conversations must never be 402'd or charged.
+// Actora Gateway — /agent/runs 按次付费门禁范围单元测试。
+// 口径：按次付费只对「未订阅的 agent 会话」生效（hasAgentId && !hasInline && 无订阅）。
+// 纯 inline 请求与已订阅/自有 agent 会话绝不收费、绝不 402。
+// 未订阅时由 canAccessAgentOrPay 用 session key 凭证完成支付（预充值余额已下线）。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
@@ -10,30 +9,22 @@ import request from 'supertest'
 const state = vi.hoisted(() => ({
   config: { masterEncryptionKey: 'test-key' },
   canAccess: true,
-  x402Enabled: true,
-  x402Paid: false,
-  x402SatisfiedCalls: 0,
-  canAccessAgent: vi.fn(async () => state.canAccess),
+  payCalls: 0,
+  payResult: { allowed: false, mode: 'denied', amountWei: '0' } as Record<string, unknown>,
 }))
 
 vi.mock('../src/config', () => ({ config: state.config }))
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: async () => ({ rows: [] }) }) }))
 vi.mock('../src/lib/crypto', () => ({ decryptApiKey: (k: string) => k }))
 vi.mock('../src/services/agent-access', () => ({
-  canAccessAgent: state.canAccessAgent,
   resolveAgentAccess: async () => ({ chain: 'bsc', granted: state.canAccess }),
   resolveAccessSubject: (wallet: string, _kind?: string, endUserId?: string) =>
     endUserId && /^0x[0-9a-fA-F]{40}$/.test(endUserId) ? endUserId.toLowerCase() : wallet || 'unknown',
 }))
-vi.mock('../src/services/x402', () => ({
-  x402Available: vi.fn(() => state.x402Enabled),
-  x402Satisfied: vi.fn(async (_req: any, res: any) => {
-    state.x402SatisfiedCalls += 1
-    if (!state.x402Paid) {
-      res.status(402).json({ error: 'Payment required' })
-      return false
-    }
-    return true
+vi.mock('../src/services/agent-access-pay', () => ({
+  canAccessAgentOrPay: vi.fn(async () => {
+    state.payCalls += 1
+    return state.payResult
   }),
 }))
 vi.mock('../src/services/conversation-proxy', () => ({
@@ -60,59 +51,70 @@ app.use('/api/v1/agent', (req, _res, next) => {
 
 beforeEach(() => {
   state.canAccess = true
-  state.x402Enabled = true
-  state.x402Paid = false
-  state.x402SatisfiedCalls = 0
-  state.canAccessAgent.mockClear()
+  state.payCalls = 0
+  state.payResult = { allowed: false, mode: 'denied', amountWei: '0' }
 })
 
-describe('POST /api/v1/agent/runs — x402 gating scope', () => {
-  it('pure inline (no agentId) never consults x402, even when enabled', async () => {
+describe('POST /api/v1/agent/runs — 按次付费门禁范围', () => {
+  it('纯 inline（无 agentId）不触发付费判定', async () => {
     const res = await request(app)
       .post('/api/v1/agent/runs')
       .send({ message: 'hi', prompt: 'You are a helper', skills: [] })
     expect(res.status).toBe(200)
-    expect(state.x402SatisfiedCalls).toBe(0)
-    expect(state.canAccessAgent).not.toHaveBeenCalled()
+    expect(state.payCalls).toBe(0)
   })
 
-  it('subscribed agent → passes through, x402 never consulted', async () => {
+  it('已订阅 agent → 直接放行，不触发付费判定', async () => {
     state.canAccess = true
     const res = await request(app)
       .post('/api/v1/agent/runs')
       .send({ message: 'hi', agentId: 1 })
     expect(res.status).toBe(200)
-    expect(state.x402SatisfiedCalls).toBe(0)
+    expect(state.payCalls).toBe(0)
   })
 
-  it('unsubscribed agent + x402 enabled + no balance → 402 (intended pay-per-request)', async () => {
+  it('未订阅 + 无 session 授权 → 402（带 payment 要求）', async () => {
     state.canAccess = false
-    state.x402Paid = false
+    state.payResult = {
+      allowed: false,
+      mode: 'denied',
+      amountWei: '0',
+      insufficient: true,
+      payment: { payTo: '0xpayee', priceWei: '1000' },
+      reason: '未授权：请先创建受花费策略约束的 session key',
+      spendCode: 'NO_SESSION_AUTH',
+    }
     const res = await request(app)
       .post('/api/v1/agent/runs')
       .send({ message: 'hi', agentId: 1 })
     expect(res.status).toBe(402)
-    expect(state.x402SatisfiedCalls).toBe(1)
+    expect(res.body.code).toBe('NO_SESSION_AUTH')
+    expect(res.body.payment).toEqual({ payTo: '0xpayee', priceWei: '1000' })
+    expect(state.payCalls).toBe(1)
   })
 
-  it('unsubscribed agent + x402 enabled + paid → passes through', async () => {
+  it('未订阅 + session key 签付成功 → 放行', async () => {
     state.canAccess = false
-    state.x402Paid = true
+    state.payResult = {
+      allowed: true,
+      mode: 'pay-per-call',
+      amountWei: '1000',
+      credential: { txHash: '0xtx', userOpHash: '0xuserop' },
+    }
     const res = await request(app)
       .post('/api/v1/agent/runs')
       .send({ message: 'hi', agentId: 1 })
     expect(res.status).toBe(200)
-    expect(state.x402SatisfiedCalls).toBe(1)
+    expect(state.payCalls).toBe(1)
   })
 
-  it('unsubscribed agent + x402 disabled → 403 (unchanged)', async () => {
+  it('未订阅 + 无可用付费 rail → 403', async () => {
     state.canAccess = false
-    state.x402Enabled = false
+    state.payResult = { allowed: false, mode: 'denied', amountWei: '0', reason: 'unknown subscriber' }
     const res = await request(app)
       .post('/api/v1/agent/runs')
       .send({ message: 'hi', agentId: 1 })
     expect(res.status).toBe(403)
     expect(res.body.code).toBe('AGENT_ACCESS_DENIED')
-    expect(state.x402SatisfiedCalls).toBe(0)
   })
 })

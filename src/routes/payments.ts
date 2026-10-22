@@ -21,8 +21,8 @@
 import { Router, Request, Response } from 'express'
 import { config } from '../config'
 import { isEvmAddress } from '../lib/address'
-import { decodeHeader, isPaymentError } from '@0xinfrax/payments'
-import type { X402PaymentRequired } from '@0xinfrax/payments'
+import { decodeHeader, isPaymentError } from '@keelcodes/payments'
+import type { X402PaymentRequired } from '@keelcodes/payments'
 import { paymentsService } from '../services/payments'
 import { a2aPeriodService } from '../services/payments-a2a-period'
 import { x402Available } from '../services/x402'
@@ -31,7 +31,7 @@ import { getPool } from '../lib/db'
 import { log } from '../services/chain-data-reader'
 import { CHAINS, PAYMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
 import { accessComposer } from '../services/payments-bridge'
-import type { ChainKey } from '@0xinfrax/payments'
+import type { ChainKey } from '@keelcodes/payments'
 
 const router = Router()
 

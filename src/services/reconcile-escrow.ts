@@ -12,12 +12,12 @@
 // "显著偏低/偏高"告警（maxRatio=3 已给足余量，误报率低）。
 // ---------------------------------------------------------------------------
 
-import { createPublicClient, http, type Address } from 'viem'
+import { createPublicClient, type Address } from 'viem'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { sendAlert } from '../lib/alert'
 import { log } from './chain-data-reader'
-import { CHAINS } from './chain-config'
+import { CHAINS, rpcTransport } from './chain-config'
 
 /** 计费相关事件面（只同步 charged/refunded，deposited/withdrawn 不参与对账） */
 const chargeEventAbi = [
@@ -78,7 +78,7 @@ export interface EscrowReconcileResult {
 /** 增量同步 escrow Charged/Refunded 事件到 aa_escrow_events（幂等，tx+log 唯一） */
 export async function syncEscrowEvents(): Promise<EscrowSyncResult> {
   const pool = getPool()
-  const client = createPublicClient({ transport: http(CHAINS.bsc.rpcUrl) })
+  const client = createPublicClient({ transport: rpcTransport('bsc') })
   const head = Number(await client.getBlockNumber())
   const { rows } = await pool.query(`SELECT last_block FROM aa_escrow_sync WHERE id = 1`)
   const lastBlock = Number(rows[0]?.last_block ?? 0)

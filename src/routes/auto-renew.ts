@@ -97,19 +97,14 @@ router.post('/auto-renew/enable', requireEnabled, async (req: Request, res: Resp
       return
     }
     const subscriber = req.tenant.walletAddress as string
-    const { agentId, planId, subscriptionId, planPriceWei, rail } = req.body ?? {}
+    const { agentId, planId, subscriptionId, planPriceWei } = req.body ?? {}
     if (!agentId || !planId || !subscriptionId) {
       res.status(400).json({ error: 'agentId, planId, subscriptionId required' })
       return
     }
-    // rail='chain'（默认）锚点 = chain_subscriptions.subscription_id，需带一期价格；
-    // rail='x402' 锚点 = fiat_subscriptions.id，价格由网关按 subscription_plans.price 自取
-    if (rail && rail !== 'chain' && rail !== 'x402') {
-      res.status(400).json({ error: "rail must be 'chain' or 'x402'" })
-      return
-    }
-    if ((!rail || rail === 'chain') && !planPriceWei) {
-      res.status(400).json({ error: 'planPriceWei required for chain rail' })
+    // 锚点 = chain_subscriptions.subscription_id，需带一期价格
+    if (!planPriceWei) {
+      res.status(400).json({ error: 'planPriceWei required' })
       return
     }
     const result = await createAutoRenew({
@@ -117,8 +112,7 @@ router.post('/auto-renew/enable', requireEnabled, async (req: Request, res: Resp
       agentId: Number(agentId),
       planId: Number(planId),
       subscriptionId: Number(subscriptionId),
-      ...(planPriceWei ? { planPriceWei: String(planPriceWei) } : {}),
-      ...(rail ? { rail: rail as 'chain' | 'x402' } : {}),
+      planPriceWei: String(planPriceWei),
       ...optionalChain(req.body),
     })
     res.json(result)

@@ -1,6 +1,6 @@
 // Actora Gateway — WS3 Chain RPC (:9130) 下沉开关单测。
 // 覆盖：默认回退公共节点、CHAIN_RPC_URL（含 {chain} 占位）、CHAIN_RPC_URL_<CHAIN> 按链优先、
-// CHAINS 生效。全部留空 = 现状（回滚语义）。
+// CHAINS 生效、Keel 鉴权头（X-Service-Key）只在走下沉入口时发送。全部留空 = 现状（回滚语义）。
 import { describe, it, expect, vi, afterEach } from 'vitest'
 
 const MANAGED = [
@@ -8,6 +8,9 @@ const MANAGED = [
   'CHAIN_RPC_URL',
   'CHAIN_RPC_URL_BSC',
   'CHAIN_RPC_URL_BASE',
+  'CHAIN_RPC_KEY',
+  'CHAIN_RPC_KEY_BSC',
+  'CHAIN_RPC_KEY_BASE',
 ]
 const saved: Record<string, string | undefined> = {}
 for (const k of MANAGED) saved[k] = process.env[k]
@@ -54,5 +57,56 @@ describe('rpcUrlFor — Chain RPC 下沉覆盖', () => {
   it('CHAINS[chain].rpcUrl 使用覆盖值', async () => {
     const { CHAINS } = await loadChainConfig({ CHAIN_RPC_URL_BASE: 'https://base-chain-rpc' })
     expect(CHAINS.base.rpcUrl).toBe('https://base-chain-rpc')
+  })
+})
+
+describe('rpcHeadersFor — Keel Chain RPC 鉴权头', () => {
+  it('走下沉入口 + 统一 key → X-Service-Key', async () => {
+    const { rpcHeadersFor, CHAINS } = await loadChainConfig({
+      CHAIN_RPC_URL: 'https://keel.codes/v1/rpc/{chain}',
+      CHAIN_RPC_KEY: 'rx_unified',
+      CHAIN_RPC_KEY_BSC: undefined,
+      CHAIN_RPC_KEY_BASE: undefined,
+    })
+    expect(rpcHeadersFor('bsc')).toEqual({ 'X-Service-Key': 'rx_unified' })
+    expect(CHAINS.bsc.rpcHeaders).toEqual({ 'X-Service-Key': 'rx_unified' })
+  })
+
+  it('CHAIN_RPC_KEY_<CHAIN> 优先于统一 key', async () => {
+    const { rpcHeadersFor } = await loadChainConfig({
+      CHAIN_RPC_URL: 'https://keel.codes/v1/rpc/{chain}',
+      CHAIN_RPC_KEY: 'rx_unified',
+      CHAIN_RPC_KEY_BSC: 'bx_bsc',
+    })
+    expect(rpcHeadersFor('bsc')).toEqual({ 'X-Service-Key': 'bx_bsc' })
+    expect(rpcHeadersFor('base')).toEqual({ 'X-Service-Key': 'rx_unified' })
+  })
+
+  it('未配置 key → 空头', async () => {
+    const { rpcHeadersFor } = await loadChainConfig({
+      CHAIN_RPC_URL: 'https://keel.codes/v1/rpc/{chain}',
+      CHAIN_RPC_KEY: undefined,
+      CHAIN_RPC_KEY_BSC: undefined,
+    })
+    expect(rpcHeadersFor('bsc')).toEqual({})
+  })
+
+  it('走公共节点时不下发 key（避免泄露给第三方 RPC）', async () => {
+    const { rpcHeadersFor } = await loadChainConfig({
+      CHAIN_RPC_URL: undefined,
+      CHAIN_RPC_URL_BASE: undefined,
+      CHAIN_RPC_KEY: 'rx_unified',
+    })
+    expect(rpcHeadersFor('base')).toEqual({})
+  })
+
+  it('rpcFetchRequestFor 把鉴权头写进 ethers FetchRequest', async () => {
+    const { rpcFetchRequestFor } = await loadChainConfig({
+      CHAIN_RPC_URL_BSC: 'https://keel.codes/v1/rpc/bsc',
+      CHAIN_RPC_KEY_BSC: 'rx_bsc',
+    })
+    const request = rpcFetchRequestFor('bsc')
+    expect(request.url).toBe('https://keel.codes/v1/rpc/bsc')
+    expect(request.getHeader('x-service-key')).toBe('rx_bsc')
   })
 })

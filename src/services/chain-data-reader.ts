@@ -17,11 +17,11 @@
 //     agent-indexer behaviour (malformed base64 / unterminated JSON repaired).
 // ---------------------------------------------------------------------------
 
-import { createPublicClient, createWalletClient, http } from 'viem'
+import { createPublicClient, createWalletClient } from 'viem'
 import type { Address, PublicClient, WalletClient } from 'viem'
 import { AgentRegistry, SubscriptionManager, subscribeToEvents } from '@actora/sdk'
 import type { AgentSummary, ActoraChainEvent, ActoraEventType, PlanDetail, SubscriptionDetail } from '@actora/sdk'
-import { CHAINS } from './chain-config'
+import { CHAINS, rpcTransport } from './chain-config'
 import type { ChainInfo, ChainKey } from './chain-config'
 import { ZERO_ADDRESS } from '../lib/constants'
 
@@ -81,7 +81,7 @@ export class ChainDataReader {
   getPublicClient(chain: ChainKey): PublicClient {
     const key = this.resolve(chain)
     if (!this.clients[chain]) {
-      this.clients[chain] = createPublicClient({ transport: http(key.rpcUrl) }) as unknown as PublicClient
+      this.clients[chain] = createPublicClient({ transport: rpcTransport(chain) }) as unknown as PublicClient
       log.info(`public client created (chain=${chain}, rpc=${key.rpcUrl})`)
     }
     return this.clients[chain]!
@@ -90,8 +90,8 @@ export class ChainDataReader {
   // SDK requires a WalletClient at construction; we never sign, so the client
   // is created without an account. Casts: viem's factory functions return a
   // wider type than the SDK's (account=undefined) PublicClient/WalletClient.
-  private makeReadonlyWallet(rpcUrl: string): WalletClient {
-    return createWalletClient({ transport: http(rpcUrl) }) as unknown as WalletClient
+  private makeReadonlyWallet(chain: ChainKey): WalletClient {
+    return createWalletClient({ transport: rpcTransport(chain) }) as unknown as WalletClient
   }
 
   /** Current block number of a chain. */
@@ -107,7 +107,7 @@ export class ChainDataReader {
       this.registries[chain] = new AgentRegistry({
         contractAddress: info.identityRegistry as Address,
         publicClient: this.getPublicClient(chain),
-        walletClient: createWalletClient({ transport: http(info.rpcUrl) }),
+        walletClient: createWalletClient({ transport: rpcTransport(chain) }),
         // canonical ERC-8004 无全量视图，日志派生（Registered/Transfer）从部署块起扫
         fromBlock: info.identitySyncFromBlock,
       })
@@ -122,7 +122,7 @@ export class ChainDataReader {
       this.subscriptions[chain] = new SubscriptionManager({
         contractAddress: info.subscriptionManager as Address,
         publicClient: this.getPublicClient(chain),
-        walletClient: this.makeReadonlyWallet(info.rpcUrl),
+        walletClient: this.makeReadonlyWallet(chain),
       })
       log.info(`SubscriptionManager ready (chain=${chain}, address=${info.subscriptionManager})`)
     }

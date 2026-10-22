@@ -17,7 +17,7 @@ import type {
   PaymentIntentInput,
   PaymentIntentStatus,
   PaymentStore,
-} from '@0xinfrax/payments'
+} from '@keelcodes/payments'
 import { getPool } from '../lib/db'
 import { PERIOD_SECONDS } from '../lib/constants'
 import { usdToWei } from '../lib/money'

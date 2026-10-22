@@ -1,13 +1,26 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — x402 verification & balance API
+// Actora Gateway — x402 v2 verification & discovery API
+// ---------------------------------------------------------------------------
+// 预充值余额轨道已下线：不再有 /balance，也不再有「先充值再调用」。
+// 按次付费由调用方以受花费策略约束的 session key 直付收款方（见 agent-access-pay.ts）。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { config } from '../config'
-import { balanceOf, verifyAndCredit, priceWei, x402Available, paymentRequired, paymentRequiredBody, x402Guard } from '../services/x402'
-import { decodeHeader } from '@0xinfrax/payments'
-import type { X402PaymentRequired } from '@0xinfrax/payments'
+import {
+  verifyAndCredit,
+  priceWei,
+  x402Available,
+  paymentRequired,
+  paymentRequiredChallenge,
+  stablecoinEntries,
+  x402Guard,
+  collectorEntries,
+  chainCollectorConfigured,
+} from '../services/x402'
+import { decodeHeader } from '@keelcodes/payments'
+import type { X402PaymentRequired } from '@keelcodes/payments'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
 import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey, x402EscrowFor } from '../services/chain-config'
@@ -15,23 +28,30 @@ import { PERIOD_SECONDS } from '../lib/constants'
 
 const router = Router()
 
-// GET /api/v1/x402/info — protocol discovery (price / pay-to / network / escrow)
+// GET /api/v1/x402/info — protocol discovery (v2 accepts[] / pay-to / network)
 router.get('/info', (_req: Request, res: Response) => {
   const chain = x402ChainKey()
+  const collectors = collectorEntries()
+  const own = collectors.find((c) => c.chain === chain)
   res.json({
     enabled: x402Available(),
-    priceWei: priceWei().toString(),
-    payTo: config.x402PayTo,
-    // OE-5: escrow 金库地址（配置时存在）。前端充值应调 escrow.deposit()（emit
-    // Deposited 事件，verify 走金库判定入账）；未配置时直转 payTo（EOA）。
-    escrowAddress: x402EscrowFor(chain) || undefined,
+    priceWei: (own ? BigInt(own.priceWei) : priceWei()).toString(),
+    payTo: own?.payTo ?? config.x402PayTo,
+    // OE-5: escrow 金库地址（配置时存在）。
+    escrowAddress: own?.escrow ?? (x402EscrowFor(chain) || undefined),
     network: `eip155:${CHAINS[chain].chainId}`,
     chain,
+    // x402 v2：本资源可选的付款方式（原生币 exact + 已配置稳定币）。
+    accepts: paymentRequiredChallenge(chain, '/api/v1/x402/info').accepts,
+    stablecoins: stablecoinEntries(chain),
+    // P6.1：三链逐链收款配置（payTo / priceWei / maxAmountWei / escrow / 来源）。
+    collectors,
   })
 })
 
-// POST /api/v1/x402/verify — verify an on-chain payment tx and credit balance
+// POST /api/v1/x402/verify — verify an on-chain payment tx (stateless proof)
 // body: { txHash, chain? }
+// 只回执「该 tx 是否为有效付款」；不再有余额入账/查询语义。
 router.post('/verify', async (req: Request, res: Response, next) => {
   try {
     const { txHash } = req.body || {}
@@ -44,6 +64,10 @@ router.post('/verify', async (req: Request, res: Response, next) => {
       res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
       return
     }
+    if (!chainCollectorConfigured(chain)) {
+      res.status(409).json({ error: 'NOT_CONFIGURED', message: `x402 collector not configured for chain "${chain}"` })
+      return
+    }
     const credited = await verifyAndCredit(String(txHash), chain)
     if (credited === null) {
       res.status(422).json({ error: 'Transaction is not a valid x402 payment to the platform wallet' })
@@ -51,25 +75,16 @@ router.post('/verify', async (req: Request, res: Response, next) => {
     }
     const { rows } = await getPool().query('SELECT from_address FROM x402_payments WHERE tx_hash = $1', [String(txHash).toLowerCase()])
     const payer = rows[0]?.from_address ?? ''
-    const balance = await balanceOf(payer)
-    res.json({ verified: true, creditedWei: credited.toString(), payer, balanceWei: balance.toString() })
+    res.json({
+      verified: true,
+      txHash: String(txHash).toLowerCase(),
+      payer,
+      settledAmount: credited.toString(),
+      chain,
+      network: `eip155:${CHAINS[chain].chainId}`,
+    })
   } catch (err) {
     log.error(`x402/verify failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// GET /api/v1/x402/balance?address= — current balance of an address
-router.get('/balance', async (req: Request, res: Response, next) => {
-  try {
-    const address = String(req.query.address ?? '')
-    if (!address) {
-      res.status(400).json({ error: 'address is required' })
-      return
-    }
-    res.json({ address, balanceWei: (await balanceOf(address)).toString() })
-  } catch (err) {
-    log.error(`x402/balance failed: ${(err as Error).message}`)
     next(err)
   }
 })
@@ -79,14 +94,11 @@ router.get('/paywall', (_req: Request, res: Response) => {
   const chain = x402ChainKey()
   const resource = '/api/v1/x402/paywall'
   paymentRequired(res, chain, resource)
-  res.json({
-    ...paymentRequiredBody(chain, resource),
-    payWith: `Send ${priceWei().toString()} wei to ${config.x402PayTo}, then retry with X-PAYMENT header or top up via /api/v1/x402/verify`,
-  })
+  res.json(paymentRequiredChallenge(chain, resource))
 })
 
 // GET /api/v1/x402/echo — pay-per-request demo/protected endpoint.
-// Behind x402Guard: v2 PAYMENT-SIGNATURE → v1 X-PAYMENT → balance → 402.
+// Behind x402Guard: v2 PAYMENT-SIGNATURE → v1 X-PAYMENT → 402 (accepts[])。
 router.get('/echo', x402Guard, (_req: Request, res: Response) => {
   res.json({ ok: true, protected: 'x402 v2' })
 })
@@ -155,6 +167,10 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
     const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
     if (!chain) {
       res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
+      return
+    }
+    if (!chainCollectorConfigured(chain)) {
+      res.status(409).json({ error: 'NOT_CONFIGURED', message: `x402 collector not configured for chain "${chain}"` })
       return
     }
 

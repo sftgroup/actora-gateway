@@ -4,26 +4,26 @@
 // GET   /api/v1/a2a/pending-tasks?agentId=X     → tasks ready for agent to complete
 // GET   /api/v1/a2a/task-result/:taskId          → single task LLM result
 // GET   /api/v1/a2a/worker-status                 → A2A worker health
-// POST  /api/v1/a2a/tasks/:id/resume              → 充值后恢复 awaiting_payment 任务
+// POST  /api/v1/a2a/tasks/:id/resume              → 授权 session 后恢复 awaiting_payment 任务
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { isAdminRequest } from '../lib/admin-key'
-import { isEvmAddress } from '../lib/address'
 import { config } from '../config'
-import { paymentsService } from '../services/payments'
 import { getWorkerStatus } from '../services/a2a-worker'
 import { emitA2ATaskEvent, subscribeA2ATaskEvents, getA2ATaskEvent } from '../services/a2a-events'
-import { isUserSessionPayerEnabled, revokeUserX402PaySession } from '../services/user-session-payer'
-import { loadTaskPayments, PENDING_RAIL } from '../services/a2a-pay-log'
+import { canAccessAgentOrPay } from '../services/agent-access-pay'
+import { isSpendPolicyEnabled } from '../services/spend-policy'
+import { loadTaskPayments } from '../services/a2a-pay-log'
 
 const router = Router()
 
-// ── Resume an awaiting_payment task after top-up ───────────────────────────
+// ── Resume an awaiting_payment task after authorizing a spend session ──────
 // 调用者：payment_payer（X-End-User-Id: 0x…）本人 或 Admin（X-Admin-Key）。
-// 流程：校验任务挂起 → 余额足够则经引擎 deductForAccess 扣费（审计+幂等 ref）→
-// 状态回 processing → a2a-worker 下一轮重放任务（canAccessAgentOrPay 命中已付记录放行）。
+// 流程：校验任务挂起 → canAccessAgentOrPay 用 session key 签付一笔并 verify
+// （同一 ref 幂等，不重复付款）→ 状态回 processing → a2a-worker 下一轮重放任务。
+// 预充值余额轨道已下线：未授权 / 超限 → 402 要求先创建 session 授权或走审批。
 router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
   try {
     const taskId = parseInt(req.params.id)
@@ -57,35 +57,23 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
     }
 
     const payer = String(task.payment_payer).toLowerCase()
-    const amountWei = BigInt(task.payment_amount_wei || '0')
     if (!task.payment_ref || !task.payment_target_agent_id) {
       res.status(409).json({ error: 'Task is missing payment ref/target agent', taskId })
       return
     }
-    const balance = await paymentsService.balanceOf(payer)
-    if (balance < amountWei) {
-      res.status(402).json({
-        error: 'Insufficient x402 balance — top up first',
-        payment: { payTo: task.payment_pay_to ?? '', priceWei: amountWei.toString(), balance: balance.toString() },
-      })
-      return
-    }
 
-    // PC-2：引擎按次扣费（审计占位 + ref 幂等 + 原子扣减）。
-    // ref 与委派扣费同一 ref（task:<rootTaskId>）→ 重放时 canAccessAgentOrPay 命中已付记录放行。
+    // 按次付费：ref 与委派扣费同一 ref（task:<rootTaskId>）→ 幂等，重放不重复付款。
     const agentId = Number(task.payment_target_agent_id)
     const refId = String(task.payment_ref)
-    const charged = await paymentsService.deductForAccess(payer, String(agentId), amountWei, { ref: refId })
-    if (!charged.ok) {
-      res.status(402).json({ error: 'Insufficient x402 balance — top up first', payment: { payTo: task.payment_pay_to ?? '', priceWei: amountWei.toString() } })
+    const access = await canAccessAgentOrPay(payer, agentId, { refId })
+    if (!access.allowed) {
+      res.status(402).json({
+        error: access.reason ?? 'Payment required',
+        code: access.spendCode ?? 'PAYMENT_REQUIRED',
+        ...(access.payment ? { payment: access.payment } : {}),
+        ...(access.approvalId ? { approvalId: access.approvalId } : {}),
+      })
       return
-    }
-    // 回填真实 rail（本路由为用户预存 ledger 扣费）；幂等短路（ref 已结算）时不回填。
-    if (!charged.idempotent) {
-      await pool.query(
-        `UPDATE a2a_pay_log SET rail = $4 WHERE payer = $1 AND agent_id = $2 AND ref_id = $3 AND rail = $5`,
-        [payer, agentId, refId, 'x402', PENDING_RAIL]
-      ).catch((err) => console.error('[a2a] resume rail annotate failed:', err.message))
     }
 
     // 恢复处理：清 payment 字段（保留 payment_ref 供幂等），worker 下轮重放。
@@ -98,19 +86,23 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
     )
     emitA2ATaskEvent({ type: 'status', taskId, status: 1, ts: Date.now() })
 
-    console.log(`[a2a] resume task #${taskId}: deducted ${amountWei.toString()} wei from ${payer}`)
-    res.json({ resumed: true, taskId, deductedWei: amountWei.toString() })
+    console.log(`[a2a] resume task #${taskId}: paid ${access.amountWei} wei from ${payer} (ref=${refId})`)
+    res.json({
+      resumed: true,
+      taskId,
+      paidWei: access.amountWei,
+      ...(access.credential ? { credential: access.credential } : {}),
+    })
   } catch (err: any) {
     console.error('[a2a] resume error:', err.message)
     res.status(500).json({ error: 'Failed to resume task' })
   }
 })
 
-// ── Retry an awaiting_payment task after Session Key authorization ─────────
-// AItrader REQ-1 配套：用户授权并一次性 fund x402-pay Session Key 后，任务仍在
-// awaiting_payment（ledger 尚未入账）。本端点不做扣费，仅将任务回 processing，
-// 由 a2a-worker 重放：canAccessAgentOrPay 余额不足 → session-key 分支自动代签
-// 转账 payTo → verify 入账 → 原 refId 扣费放行。无可用会话则再次挂起（不静默失败）。
+// ── Retry an awaiting_payment task after authorizing a spend session ───────
+// 用户完成 session 授权后，任务仍停在 awaiting_payment。本端点不做扣费，仅将任务
+// 回 processing，由 a2a-worker 重放：canAccessAgentOrPay 用 session key 签付 → verify
+// 放行。未授权/超限则再次挂起（不静默失败）。
 // 调用者：payment_payer（X-End-User-Id: 0x…）本人 或 Admin（X-Admin-Key）。
 router.post('/tasks/:id/retry', async (req: Request, res: Response) => {
   try {
@@ -159,100 +151,18 @@ router.post('/tasks/:id/retry', async (req: Request, res: Response) => {
   }
 })
 
-// ── Session Key engine info for the end-user frontend ──────────────────────
-// AItrader REQ-2 配套：供前端获知 Session Key 自动扣费能力是否启用、链、chainId
-// 及引擎 baseUrl（前端仅直连公开 nonce；创建会话经本路由 /session-key/create 代理，
-// 因引擎 /sessions 需 Bearer token，私钥不经 Gateway）。未启用时 enabled=false，
-// 前端隐藏授权入口。
-router.get('/session-key/info', async (req: Request, res: Response) => {
-  try {
-    const enabled = isUserSessionPayerEnabled()
-    res.json({
-      enabled,
-      chain: config.sessionKeyChain,
-      chainId: config.sessionKeyChainId,
-      baseUrl: config.sessionKeyPublicUrl || config.sessionKeyServerUrl,
-      // x402-pay 白名单收款地址：通用授权（不绑定任务）时前端用它构造 contracts 白名单。
-      payTo: config.x402PayTo ?? '',
-      // infraX「撤销时余额退回主钱包」是否已交付；false 时前端禁用「撤销并提取」。
-      balanceReturnEnabled: config.sessionKeyBalanceReturn,
-    })
-  } catch (err: any) {
-    console.error('[a2a] session-key/info error:', err.message)
-    res.status(500).json({ error: 'Failed to get session-key info' })
-  }
-})
-
-// ── Session Key createSession proxy（AItrader REQ-1 配套）─────────────────
-// 引擎 /api/v1/sessions（含 POST 创建）要求 Bearer API token（仅 /health、/nonce
-// 公开），token 属服务端机密、不能下发浏览器。前端先把 EIP-712 签名 + 会话密钥
-// 发到本端点，由 Gateway 携带 Bearer 转发引擎；引擎仍以 EIP-712 验签把关
-// （签名绑定 userId / contracts / 限额），因此本端点无需额外鉴权即可安全开放。
-// 响应原样透传引擎（含 data 包裹与 DUPLICATE_SESSION 等错误结构）。
-router.post('/session-key/create', async (req: Request, res: Response) => {
-  try {
-    if (!isUserSessionPayerEnabled()) {
-      res.status(400).json({ error: 'Session Key 能力未启用' })
-      return
-    }
-    const body = req.body
-    if (!body || typeof body !== 'object') {
-      res.status(400).json({ error: 'Invalid body' })
-      return
-    }
-    const engineRes = await fetch(`${config.sessionKeyServerUrl}/api/v1/sessions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.sessionKeyApiToken ? { Authorization: `Bearer ${config.sessionKeyApiToken}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
-    })
-    const json = await engineRes.json().catch(() => ({}))
-    res.status(engineRes.status).json(json)
-  } catch (err: any) {
-    console.error('[a2a] session-key/create proxy error:', err.message)
-    res.status(502).json({ error: 'Session Key 引擎请求失败' })
-  }
-})
-
-// ── Session Key revoke + balance return proxy（撤销并提取）────────────────
-// 撤销用户当前 active 的 x402-pay Session Key（引擎 DELETE /api/v1/sessions/:id），
-// 引擎已交付余额退回（config.sessionKeyBalanceReturn=true）时透传 refundAmount/
-// refundTxHash。调用方以 body.userAddress 定位会话（与 create 同源：能力未启用或
-// 无可撤销会话返回 4xx；撤销本身安全，仅停止自动代付）。
-// infraX 未交付退回时禁用：config.sessionKeyBalanceReturn=false → 409 BALANCE_RETURN_
-// UNSUPPORTED，避免用户误撤销后 sessionAddress 余额被锁（见 docs/session-key-balance-
-// return-requirement-infrax.md）。
-router.post('/session-key/revoke', async (req: Request, res: Response) => {
-  try {
-    if (!isUserSessionPayerEnabled()) {
-      res.status(400).json({ error: 'Session Key 能力未启用' })
-      return
-    }
-    const userAddress = String(req.body?.userAddress ?? '').toLowerCase()
-    if (!isEvmAddress(userAddress)) {
-      res.status(400).json({ error: 'Invalid userAddress' })
-      return
-    }
-    if (!config.sessionKeyBalanceReturn) {
-      res.status(409).json({
-        errorCode: 'BALANCE_RETURN_UNSUPPORTED',
-        error: '余额退回待 infraX 支持（撤销会锁定 sessionAddress 余额），已禁止执行',
-      })
-      return
-    }
-    const result = await revokeUserX402PaySession(userAddress)
-    if (!result) {
-      res.status(404).json({ error: 'No active session to revoke', userAddress })
-      return
-    }
-    res.json({ revoked: result.revoked, ...(result.refundAmount ? { refundAmount: result.refundAmount } : {}), ...(result.refundTxHash ? { refundTxHash: result.refundTxHash } : {}) })
-  } catch (err: any) {
-    console.error('[a2a] session-key/revoke error:', err.message)
-    res.status(502).json({ error: 'Session Key 引擎请求失败' })
-  }
+// ── 按次付费能力发现（前端渲染授权入口）───────────────────────────────────
+// 旧的 infraX session-key 引擎（/session-key/create|revoke 代理）已随 Keel v1
+// 迁移下线：授权改由网关的 /api/v1/spend-policy/session 系列端点完成（创建
+// enableUserOp → 用户 owner 签名 → confirm），撤销走 owner 两阶段 revoke。
+// 本端点只做能力发现，不再代理任何外部引擎。
+router.get('/session-key/info', (_req: Request, res: Response) => {
+  res.json({
+    enabled: isSpendPolicyEnabled(),
+    chain: config.sessionKeyChain,
+    chainId: config.sessionKeyChainId,
+    payTo: config.x402PayTo ?? '',
+  })
 })
 
 // ── SSE: task status event stream ──────────────────────────────────────────

@@ -18,9 +18,9 @@
 //   故所有与订阅/套餐相关的解析都必须带链，见 services/aa-session 与 aa-renewal。
 // ---------------------------------------------------------------------------
 
-import { createPublicClient, http, toFunctionSelector, type Address, type Hex } from 'viem'
+import { createPublicClient, toFunctionSelector, type Address, type Hex } from 'viem'
 import { config } from '../config'
-import { CHAINS, x402EscrowFor } from '../services/chain-config'
+import { CHAINS, rpcTransport, x402EscrowFor } from '../services/chain-config'
 import { ZERO_ADDRESS } from './constants'
 
 /** aa-relay 服务维度标识（session store / 计费按 product 隔离） */
@@ -211,11 +211,18 @@ export const ERC20_APPROVE_SELECTOR: Hex = toFunctionSelector('approve(address,u
  */
 export const ESCROW_DEPOSIT_SELECTOR: Hex = toFunctionSelector('deposit()')
 
-/** 固定 gas 上限（Kernel v3 ENABLE-mode 验证阶段安装模块，预留余量；EntryPoint 按实际用量结算，未用部分退还） */
+/**
+ * 固定 gas 上限（EntryPoint 按实际用量结算，未用部分退还）。
+ *
+ * 取值 = Keel SDK 2.3.2 的 DEFAULT_OP_GAS：真实用量 ~300k，800k/600k 已留足余量。
+ * ⚠️ 不能开太大：token paymaster 在 validation 阶段按 `maxFeePerGas × 全部 gas 上限`
+ * **预扣**稳定币（postOp 退差），1.5M/800k 的旧值在 ETH 主网能预扣 ~2.4 USDC，
+ * 小额账户直接 AA33。
+ */
 export const AA_GAS = {
-  callGasLimit: 1_500_000n,
-  verificationGasLimit: 800_000n,
-  preVerificationGas: 60_000n,
+  callGasLimit: 800_000n,
+  verificationGasLimit: 600_000n,
+  preVerificationGas: 100_000n,
 }
 
 /** fee 估算失败兜底（1 gwei tip / 3 gwei cap，避免 0 被 bundler 拒绝） */
@@ -256,7 +263,7 @@ export function getAaChainConfig(chain: AaChain = 'bsc'): any {
 }
 
 export function aaPublicClient(chain: AaChain = 'bsc') {
-  return createPublicClient({ transport: http(requireAaStack(chain).rpcUrl) })
+  return createPublicClient({ transport: rpcTransport(chain) })
 }
 
 /**
@@ -525,7 +532,7 @@ export async function estimateFees(
   let fees = { ...DEFAULT_FEE }
   try {
     const aa = await loadAaSdk()
-    fees = await aa.estimateFeesPerGas(getAaChainConfig(chain))
+    fees = await aa.estimateFeesPerGas(getAaChainConfig(chain), rpcTransport(chain))
   } catch {
     // 保持兜底值（1 gwei tip / 3 gwei cap，避免 0 被 bundler 拒绝）
   }

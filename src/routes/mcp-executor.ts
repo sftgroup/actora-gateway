@@ -9,13 +9,21 @@ import { ethers } from 'ethers'
 import type { Address } from 'viem'
 import { config } from '../config'
 import { chainDataReader } from '../services/chain-data-reader'
-import { CHAINS, normalizeChainIn } from '../services/chain-config'
+import { CHAINS, normalizeChainIn, rpcFetchRequestFor } from '../services/chain-config'
 import type { ChainKey } from '../services/chain-config'
 import { hasSubscriptionAccess } from '../services/subscription-access'
 import { MCP_TOOLS } from './mcp-tools'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { isEvmAddress } from '../lib/address'
 import { getPool } from '../lib/db'
+import {
+  oracleAddressFor,
+  readCanonicalClients,
+  readCanonicalFeedback,
+  readCanonicalLastIndex,
+  readCanonicalSummary,
+  reputationAddressFor,
+} from '../services/reputation-chain'
 
 /** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 内部测试链）。 */
 const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc']
@@ -33,7 +41,7 @@ function resolveMcpChain(args: Record<string, unknown>): ChainKey | null {
 
 const providers: Partial<Record<ChainKey, ethers.JsonRpcProvider>> = {}
 function getProvider(chain: ChainKey): ethers.JsonRpcProvider {
-  if (!providers[chain]) providers[chain] = new ethers.JsonRpcProvider(CHAINS[chain].rpcUrl)
+  if (!providers[chain]) providers[chain] = new ethers.JsonRpcProvider(rpcFetchRequestFor(chain))
   return providers[chain]!
 }
 
@@ -51,12 +59,9 @@ const A2A_ABI = [
   'function getUserTasks(address) view returns (uint256[])',
   'function getAgentCard(uint256) view returns (uint256,uint256,string,string,string,string[],string[],string,string,string,bool)',
 ]
-const REP_ABI = [
-  'function getReputationSummary(uint256 agentId, address[] clientAddresses, bytes32 tag1, bytes32 tag2) view returns (uint64 count, uint8 averageScore)',
-  'function readFeedback(uint256 agentId, address clientAddress, uint64 index) view returns (uint8 score, bytes32 tag1, bytes32 tag2, bool isRevoked)',
-  'function getClients(uint256 agentId) view returns (address[])',
-  'function getLastIndex(uint256 agentId, address clientAddress) view returns (uint64)',
-]
+// 官方 canonical ReputationRegistry 的读取走 services/reputation-chain.ts
+// （getSummary / getClients / getLastIndex / readFeedback 的精确签名见
+//  services/reputation-abi.ts，字段逐字核对自 ReputationRegistryUpgradeable.sol）。
 const CFG_ABI = [
   'function getConfig(uint256 agentId, string configKey) view returns (tuple(uint256 configId, uint256 agentId, string configKey, string configValue, string dataType, string description, bool isActive, uint256 createdAt, uint256 updatedAt, address createdBy))',
   'function getAgentConfigs(uint256 agentId) view returns (tuple(uint256 configId, uint256 agentId, string configKey, string configValue, string dataType, string description, bool isActive, uint256 createdAt, uint256 updatedAt, address createdBy)[])',
@@ -467,27 +472,45 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       case 'actora_a2a_complete_task':
         return { _writeOp: true, message: `WRITE. Complete task via wallet client on ${chainLabel}.`, contract: chain.a2aProtocol, chain: chainLabel, chainId }
 
-      // ── Reputation ─────────────────────────────────
+      // ── Reputation（官方 canonical ERC-8004）─────────
+      // 口径 A：有 Oracle 时只采信 Oracle；否则回退到 getClients 的全量 client
+      // （过滤零地址）。getSummary 的 clients 不得为空（合约会 revert），空数组
+      // 直接返回 0 条，不做无意义调用。
       case 'actora_reputation_get': {
-        const [count, avgScore] = await getContract(ck, chain.reputationRegistry, REP_ABI).getReputationSummary(Number(args.agentId), [], ethers.ZeroHash, ethers.ZeroHash)
-        return { agentId: Number(args.agentId), averageScore: Number(avgScore), reviewCount: Number(count), chain: chainLabel, chainId }
+        const agentId = Number(args.agentId)
+        const oracle = oracleAddressFor(ck)
+        const clients = isEvmAddress(oracle)
+          ? [oracle as Address]
+          : (await readCanonicalClients(ck, agentId)).filter(a => a.toLowerCase() !== ZERO_ADDRESS)
+        const summary = await readCanonicalSummary(ck, agentId, clients, '', '')
+        // summaryValue / 10^summaryValueDecimals 归一到自然单位（0–100 分口径）。
+        const averageScore = summary ? Number(summary.value) / 10 ** summary.valueDecimals : 0
+        return { agentId, averageScore, reviewCount: summary?.count ?? 0, chain: chainLabel, chainId }
       }
       case 'actora_reputation_reviews': {
-        const clients = await getContract(ck, chain.reputationRegistry, REP_ABI).getClients(Number(args.agentId))
+        const agentId = Number(args.agentId)
+        const clients = (await readCanonicalClients(ck, agentId))
+          .filter(a => a.toLowerCase() !== ZERO_ADDRESS)
         const reviews: any[] = []
-        for (const client of clients.map(String)) {
-          const lastIdx = await getContract(ck, chain.reputationRegistry, REP_ABI).getLastIndex(Number(args.agentId), client).then(n => Number(n)).catch(() => 0)
+        for (const client of clients) {
+          const lastIdx = await readCanonicalLastIndex(ck, agentId, client)
           for (let i = 1; i <= lastIdx; i++) {
-            try {
-              const fb = await getContract(ck, chain.reputationRegistry, REP_ABI).readFeedback(Number(args.agentId), client, i)
-              reviews.push({ reviewer: client, score: Number(fb[0]), tag1: fb[1], tag2: fb[2], isRevoked: fb[3] })
-            } catch { /* skip */ }
+            const fb = await readCanonicalFeedback(ck, agentId, client, i)
+            if (fb) {
+              reviews.push({
+                reviewer: client,
+                score: Number(fb.value) / 10 ** fb.valueDecimals,
+                tag1: fb.tag1,
+                tag2: fb.tag2,
+                isRevoked: fb.isRevoked,
+              })
+            }
           }
         }
-        return { agentId: Number(args.agentId), reviews, chain: chainLabel, chainId }
+        return { agentId, reviews, chain: chainLabel, chainId }
       }
       case 'actora_reputation_rate':
-        return { _writeOp: true, message: `WRITE. Rate via wallet client on ${chainLabel}.`, contract: chain.reputationRegistry, chain: chainLabel, chainId }
+        return { _writeOp: true, message: `WRITE. Rate via wallet client on ${chainLabel}.`, contract: reputationAddressFor(ck), chain: chainLabel, chainId }
 
       // ── Configuration ──────────────────────────────
       case 'actora_config_get': {

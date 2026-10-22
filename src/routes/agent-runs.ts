@@ -3,7 +3,7 @@
 
 import { Router, Request, Response } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
-import { x402Available, x402Satisfied } from '../services/x402'
+import { canAccessAgentOrPay } from '../services/agent-access-pay'
 import { resolveAgentAccess, resolveAccessSubject } from '../services/agent-access'
 import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
@@ -47,27 +47,26 @@ router.post('/runs', async (req: Request, res: Response) => {
   }
 
   // Access boundary: chat only with agents the caller owns or is subscribed to.
-  // Pure-inline requests (no agentId) skip the boundary entirely. When x402 is
-  // enabled, a caller with no subscription to a target agent may still pay
-  // per-request (x402 balance / PAYMENT-SIGNATURE / X-PAYMENT) — that gate runs
-  // ONLY in this unsubscribed branch, so inline and subscribed conversations are
-  // never charged or 402'd. B-end (partner) callers may proxy an end-user's
-  // subscription via X-End-User-Id.
-  const isPaidThrough = (req as any).x402Access === true
+  // Pure-inline requests (no agentId) skip the boundary entirely. 未订阅的调用方
+  // 走按次付费（402 + session key 凭证 + verify）—— 旧的 x402 预充值余额轨道
+  // 已下线，扣费由 canAccessAgentOrPay 内部完成。B-end (partner) callers may
+  // proxy an end-user's subscription via X-End-User-Id.
   const accessSubject = resolveAccessSubject(tenantAddress, req.tenant?.kind, endUserId)
   // 多链：判权返回所用链，继续下传给 conversation-service，保证判权与取上下文同链
   // （同 ID 跨链冲突时不会取到别的链的同名 agent）。
   const access = hasAgentId ? await resolveAgentAccess(accessSubject, Number(agentId)) : undefined
-  if (hasAgentId && !hasInline && !isPaidThrough && accessSubject && accessSubject !== 'unknown') {
-    if (!access!.granted) {
-      // Not subscribed: allow pay-per-request only when x402 is enabled.
-      // x402Satisfied replies HTTP 402 itself when the caller can't pay.
-      if (!x402Available() || !(await x402Satisfied(req, res))) {
-        if (!res.headersSent) {
-          return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
-        }
-        return // 402 already sent by the x402 gate
+  if (hasAgentId && !hasInline && accessSubject && accessSubject !== 'unknown' && !access?.granted) {
+    const pay = await canAccessAgentOrPay(accessSubject, Number(agentId), { chain: access?.chain })
+    if (!pay.allowed) {
+      if (pay.payment) {
+        return res.status(402).json({
+          error: pay.reason ?? 'Payment required',
+          code: pay.spendCode ?? 'PAYMENT_REQUIRED',
+          payment: pay.payment,
+          ...(pay.approvalId ? { approvalId: pay.approvalId } : {}),
+        })
       }
+      return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
     }
   }
 

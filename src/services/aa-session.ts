@@ -6,14 +6,9 @@
 // UserOp，eth_sign 裸 ECDSA digest）后，服务端在订阅到期前用 session key 签发
 // UserOp 自动续订（见 aa-renewal）。
 //
-// 两条轨道（rail，见 migration 037）：
-//   · chain —— 链上订阅：调用 SubscriptionManager.subscribe(planId)，订阅锚点在
-//     chain_subscriptions，price 取自 subscription_plans；
-//   · x402  —— App 内 escrow 托管订阅：调用 InfraXEscrow.deposit() 充一期价格，
-//     网关按 Deposited 事件入账并续期（payments-bridge.subscribeX402），锚点在
-//     fiat_subscriptions。**付款方是智能账户**：JWT 主体是 owner EOA，而
-//     fiat_subscriptions.subscriber 是派生智能账户地址，两者需按同一人判定
-//     （复用 aa-account.predictSmartAccount 的派生规则）。
+// 轨道（2026-10-22 起只有一条）：chain —— 链上订阅调用
+// SubscriptionManager.subscribe(planId)，订阅锚点在 chain_subscriptions，
+// price 取自 subscription_plans。旧的 x402 escrow 充值轨道已下线（不预充值）。
 //
 // 本模块只承载"会话"生命周期：
 //   enable  创建 session + 部署账户 → 返回 digest（待用户 eth_sign）
@@ -31,7 +26,7 @@
 import {
   encodeFunctionData,
   parseAbi,
-  toFunctionSelector,
+  recoverAddress,
   type Address,
   type Hex,
 } from 'viem'
@@ -41,23 +36,16 @@ import { encryptApiKey, decryptApiKey } from '../lib/crypto'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { log } from './chain-data-reader'
-import { x402ChainKey } from './chain-config'
+import { loadSpendPolicy, normalizeSpendPolicy, saveSpendPolicy, type SpendPolicy } from './spend-policy'
 import {
   AA_CHAINS,
   AA_GAS,
   AA_RELAY_PRODUCT,
   ERC20_APPROVE_SELECTOR,
-  ESCROW_DEPOSIT_SELECTOR,
   SUBSCRIBE_SELECTOR,
   aaChainSupported,
-  aaPublicClient,
-  estimateFees,
-  escrowFor,
-  getAaChainConfig,
   isAaChain,
   isAutoRenewEnabled,
-  loadAaSdk,
-  parsePolicy,
   relayChainFor,
   relayRequest,
   stringifyPolicy,
@@ -66,13 +54,27 @@ import {
   type AaChain,
 } from '../lib/aa-relay'
 import {
+  buildOwnerEnable,
+  buildOwnerRevoke,
+  ERC20_TRANSFER_SELECTOR,
+  estimateKeelFees,
+  keelEnableCallData,
+  parseOwnerDraft,
+  predictAccount,
+  stringifyOwnerDraft,
+  type KeelSessionPolicy,
+} from '../lib/aa-keel'
+import {
   ensureAccountDeployed,
   hasOnChainSession,
-  predictSmartAccount,
+  isAccountDeployed,
   resolveExistingSessionId,
 } from './aa-account'
 
-/** 续订轨道：chain = 链上 SubscriptionManager；x402 = escrow 充值 + 链下记账 */
+/**
+ * 续订轨道。2026-10-22 起只剩 'chain'；'x402' 仅保留在类型里用于识别历史登记
+ * （扫描层会将其 fatal 暂停，见 aa-renewal）。
+ */
 export type AutoRenewRail = 'chain' | 'x402'
 
 /** 默认续订链（既有客户端未传 chain 时的兼容值）。 */
@@ -104,15 +106,6 @@ export function resolveAutoRenewChain(chain?: string): AaChain {
   return c
 }
 
-/**
- * SubscriptionManager.owner() selector —— ENABLE-mode 良性调用（无副作用 view）。
- * aa-sdk buildEnableSessionUserOp 默认 benignCall={target:账户自身,data:'0x'}，不在
- * 会话白名单内 → Session Module 校验失败（FailedOp AA24 signature error）。修复 =
- * 白名单增加本条 permission + benignCall=SM.owner()（链上探针验证通过，见
- * scripts/aa-benignfix-probe.mjs；confirm 纯授权不扣费）。
- */
-const OWNER_SELECTOR: Hex = toFunctionSelector('owner()')
-
 // ============================================================================
 // 轨 A：ERC-20 计价订阅（USDC/USDT）与 session 授权
 // ============================================================================
@@ -122,12 +115,11 @@ const OWNER_SELECTOR: Hex = toFunctionSelector('owner()')
 //      `msg.value == 0`（L229）⇒ 智能账户必须先给 SubscriptionManager 授信；
 //   2. session key **不能调 transferFrom**（`0x23b872dd` 链上被拒，防绕过）⇒ 授信只能
 //      通过 `approve` 表达，而 approve 必须由某个 UserOp 执行；
-//   3. SDK `buildSessionUserOp` **只接受单笔 call**（无批量）⇒ 无法「同一笔里 approve +
-//      subscribe」。
-// 故采用**方案 1（一次性授信）**：把 approve 放进 ENABLE-mode UserOp 里那**唯一一笔**良性
-// 调用（原生币计划那笔是 SM.owner()），于是「授权 + 开 session」一次完成，续订期退回
-// **单笔 subscribe**（与原生币路径同形、无额外 gas）。逐次 approve（方案 2）需要每次两笔
-// UserOp，relay 服务费与 gas 翻倍，故未采用。
+//   3. v1 的 enable callData 是 `execute(installModule(...))`（root validator 验签），
+//      没有 v0 的「ENABLE-mode 良性调用」位置。
+// 故采用**一次性授信**：把 `token.approve(SM, cap)` 作为**同一笔 batch 的第二段**追加在
+// installModule 之后（`keelEnableCallData({ extra })`）。续订期退回**单笔 subscribe**，
+// 与原生币路径同形、无额外 gas。
 // ============================================================================
 
 const ERC20_APPROVE_ABI = parseAbi([
@@ -152,26 +144,6 @@ export function erc20ApproveCap(planPriceWei: bigint): bigint {
   return planPriceWei * BigInt(Math.max(config.aaAutoRenewMaxCount, 1))
 }
 
-/**
- * ENABLE-mode UserOp 内执行的那一笔调用。**必须命中即将生效的策略白名单**，否则 Session
- * Module 校验失败 → FailedOp AA24；且 enable 与 confirm 两处必须逐字节一致，否则重建 draft
- * 的 digest 与用户签名失配（409）。
- *   · 原生币计划：`SubscriptionManager.owner()`（无副作用，历史口径）
- *   · ERC-20 计划：`token.approve(SubscriptionManager, cap)` —— 同一次 enable 里顺手完成
- *     一次性授信（金额受 `tokenLimits` 单笔/日累计链上约束）
- */
-export function enableCallFor(
-  chain: string,
-  payToken: string | null | undefined,
-  planPriceWei: bigint,
-): { target: Address; value: bigint; data: Hex } {
-  if (!isTokenPlan(payToken)) {
-    // 原生币计划：SubscriptionManager.owner()（无副作用，历史口径）
-    return { target: subscriptionManagerFor(chain), value: 0n, data: OWNER_SELECTOR }
-  }
-  return approveCall(chain, String(payToken), erc20ApproveCap(planPriceWei))
-}
-
 /** `token.approve(SubscriptionManager, cap)` —— 一次性授信的唯一表达方式。 */
 function approveCall(chain: string, token: string, cap: bigint): { target: Address; value: bigint; data: Hex } {
   return {
@@ -194,13 +166,12 @@ function approveCall(chain: string, token: string, cap: bigint): { target: Addre
 //   · session_id / session_signer / session_key_enc / policy_json 在
 //     (subscriber, chain) 维度完全共享，策略按该链全部 enabled/pending 计划聚合：
 //       - subscribe：统一白名单，valueLimit = 最高单价，dailyLimit = 单日全部合计；
-//       - escrow.deposit（x402）：同上；
 //       - ERC-20 一次性授信：按 token 汇总额度（Σ price × 最大续订次数）。ENABLE-mode
 //         只有一笔良性调用 ⇒ 同一 session 只能预授信一个 token，第二个 token 显式 422。
 //   · 新增计划 = 策略变更 ⇒ 必须 revoke 旧 session 后重建（复用 needsSessionRevoke 流程）。
 // ============================================================================
 
-/** 聚合策略的计划维度条目。 */
+/** 聚合策略的计划维度条目（rail 恒为 'chain'；字段保留以兼容既有调用方）。 */
 export interface RenewPlanEntry {
   planId: number
   priceWei: bigint
@@ -218,10 +189,12 @@ export async function loadRenewPlanSet(
   current: RenewPlanEntry,
 ): Promise<RenewPlanEntry[]> {
   const { rows } = await getPool().query(
-    `SELECT ar.plan_id, ar.rail, sp.price, sp.pay_token
+    `SELECT ar.plan_id, sp.price, sp.pay_token
      FROM aa_auto_renew ar
      JOIN subscription_plans sp ON sp.plan_id = ar.plan_id AND sp.chain = ar.chain
      WHERE ar.subscriber = $1 AND ar.chain = $2 AND ar.renew_status IN ('enabled', 'pending')
+       -- x402 轨道已下线：历史登记不参与策略聚合（扫描层会将其 fatal 暂停）
+       AND COALESCE(ar.rail, 'chain') <> 'x402'
      ORDER BY ar.plan_id`,
     [subscriber.toLowerCase(), chain],
   )
@@ -231,7 +204,7 @@ export async function loadRenewPlanSet(
       planId: Number(r.plan_id),
       priceWei: BigInt(String(r.price)),
       payToken: r.pay_token ?? null,
-      rail: r.rail === 'x402' ? 'x402' : 'chain',
+      rail: 'chain',
     })
   }
   byPlan.set(current.planId, current)
@@ -250,18 +223,18 @@ function tokenApproveCaps(plans: RenewPlanEntry[]): Map<string, bigint> {
 }
 
 /**
- * ENABLE-mode 的唯一一笔良性调用（enable 与 confirm 必须逐字节一致）：
- *   · 计划集合含 ERC-20 计划 → `token.approve(SM, 聚合额度)`（顺带完成一次性授信）；
- *   · 全是原生币计划 → `SM.owner()`。
+ * enable 那笔 batch 里、installModule 之后的追加调用（v1 没有 ENABLE-mode 良性调用位置）：
+ *   · 计划集合含 ERC-20 计划 → `token.approve(SM, 聚合额度)`（一次性授信）；
+ *   · 全是原生币计划 → 无追加调用。
  */
-export function sessionBenignCall(
+export function enableExtras(
   chain: string,
   plans: RenewPlanEntry[],
-): { target: Address; value: bigint; data: Hex } {
+): Array<{ target: Address; value: bigint; data: Hex }> {
   const caps = tokenApproveCaps(plans)
-  if (caps.size === 0) return enableCallFor(chain, null, 0n)
+  if (caps.size === 0) return []
   const [token, cap] = [...caps.entries()][0]!
-  return approveCall(chain, token, cap)
+  return [approveCall(chain, token, cap)]
 }
 
 /** 按聚合后的计划集合生成 session 策略（targets / selectors / 限额）。 */
@@ -277,7 +250,6 @@ export function buildSessionPermissions(chain: AaChain, plans: RenewPlanEntry[])
   }
   const chainPlans = plans.filter((p) => p.rail === 'chain')
   const nativePlans = chainPlans.filter((p) => !isTokenPlan(p.payToken))
-  const x402Plans = plans.filter((p) => p.rail === 'x402')
   const permissions: any[] = []
 
   // ① 一次性授信（每个 token 一条；最多一个 token —— 见上）
@@ -303,82 +275,48 @@ export function buildSessionPermissions(chain: AaChain, plans: RenewPlanEntry[])
       dailyLimit: nativePlans.reduce((s, p) => s + p.priceWei, 0n),
     })
   }
-  // ③ benignCall = SM.owner() 时必须有对应白名单条目
-  if (caps.size === 0) {
-    permissions.push({
-      targets: [subscriptionManagerFor(chain)],
-      selectors: [OWNER_SELECTOR],
-      valueLimit: 0n,
-      countLimit: 1,
-      dailyLimit: 0n,
-    })
-  }
-  // ④ x402：escrow.deposit()
-  if (x402Plans.length > 0) {
-    const escrow = escrowFor(chain)
-    if (!escrow) {
-      throw new Error(
-        `x402 escrow address is not configured on '${chain}' (X402_<CHAIN>_ESCROW_ADDRESS missing)`,
-      )
-    }
-    permissions.push({
-      targets: [escrow],
-      selectors: [ESCROW_DEPOSIT_SELECTOR],
-      valueLimit: x402Plans.reduce((m, p) => (p.priceWei > m ? p.priceWei : m), 0n),
-      countLimit: config.aaAutoRenewMaxCount * x402Plans.length,
-      dailyLimit: x402Plans.reduce((s, p) => s + p.priceWei, 0n),
-    })
-  }
   return permissions
 }
 
 // ============================================================================
-// L12：链上 session 残留检测 + 撤销 UserOp（Kernel v3 单 session 结构自愈）
-// 根因：Kernel v3 同一时刻只绑定一个 session validator；若账户链上仍有旧
-// session（disable 未上链 / 登记被清但链上未撤销），再次 enableSession 覆盖
-// 会被拒（bundler tracer 显示 Session Module isValidSignature revert）。
-// 自愈 = enable 前探测残留 → 构造 disable UserOp（owner 签名上链撤销）→ 再 enable。
-// disable UserOp 为 root nonce key + owner ECDSA 签名（非 ENABLE-mode），
-// 会推进账户 currentNonce —— 因此必须在 enable digest 生成之前完成撤销。
+// L12：链上 session 残留检测 + 撤销 UserOp（KeelSessionValidator 单副本自愈）
+// 根因：账户链上已安装 slot 0 的 KeelSessionValidator 时，再 installModule 同一副本
+// 会被拒。自愈 = enable 前探测残留 → 构造 owner 撤销 UserOp（两段 batch，一笔上链）
+// → 再 enable。撤销走 **root nonce 通道**，会推进账户 nonce —— 因此必须在
+// enable digest 生成之前完成撤销。
+//
+// ⚠️ 撤销必须两段（Keel 2026-10-23 明确）：
+//   ① uninstallModule(VALIDATOR, validatorCopy, '0x')
+//   ② uninstallModule(HOOK, hookCopy, abi.encode(sessionId))
+// 只发 ① 会在 hook 里残留 session —— preCheck 是 union 语义（任一已装 session 准入
+// 即通过），旧策略仍参与准入（限额绕过）。②的 deInitData 触发 hook.onUninstall 删除
+// 该 session，Kernel 同时复位 root config 的 hook；**不需要** invalidateNonce。
 // ============================================================================
 
-/**
- * 构造撤销旧 session 的 UserOp draft（未签名，三段批量）——
- * 用 @0xinfrax/aa-sdk@0.1.2 buildDisableSessionUserOp（AA-7 实证编码）：
- *   execute(BATCH, [disableSession(sessionId)@module,        // 直接删 session 记录
- *                   uninstallModule(VALIDATOR, module, …),   // 卸载 session validator
- *                   self.invalidateNonce(currentNonce + 1)]) // 推进 currentNonce
- * 三段缺一不可（2026-08-20 infraX 契约更新，见 aa-relay-session-rollover-fix-infrax.md §2.4/§2.5）：
- *   - 已部署 Session Module 的 onUninstall 为空实现 → uninstall 的 deInitData 不删
- *     session 记录，必须显式 disableSession（否则撤销重装后旧 session key 仍可验证）；
- *   - 撤销必须推进 currentNonce（invalidateNonce），否则紧接着的 enable 重装会因
- *     Kernel ValidationManager 的 validationConfig[vId].nonce 残留 revert InvalidNonce（AA23）。
- * 注意 Kernel v3 没有独立的 executeBatch 函数，批量走 execute(execMode=BATCH, …)。
- * ⚠️ EIP-712 digest 绑定构建时 nonce/gas —— gas 估算后再调用本函数（传入 gas）
- * 以重算 userOpHash，再交给 owner 签名。
- */
+/** 裸 secp256k1 恢复签名人（失败返回 null）。用于判定能否走 relay 的 /revoke 预校验。 */
+async function rawSecp256k1Signer(hash: string, signature: string): Promise<string | null> {
+  try {
+    return await recoverAddress({ hash: hash as Hex, signature: signature as Hex })
+  } catch {
+    return null
+  }
+}
+
+/** 构造撤销旧 session 的 UserOp draft（未签名；两段批量，root nonce 通道）。 */
 async function buildDisableUserOpDraft(
   accountAddress: string,
   sessionId: string,
   chain: AaChain = DEFAULT_AA_CHAIN,
-): Promise<{ op: any; userOpHash: string }> {
-  const aa = await loadAaSdk()
-  const cfg = getAaChainConfig(chain)
-  const fees = await estimateFees(chain)
-  const draft = await aa.buildDisableSessionUserOp({
-    client: aaPublicClient(chain),
-    chainConfig: cfg,
+): Promise<{ account: Address; op: any; userOpHash: Hex }> {
+  const fees = await estimateKeelFees(chain)
+  const draft = await buildOwnerRevoke({
+    chain,
     account: accountAddress as Address,
+    slot: 0,
     sessionId,
-    gas: {
-      callGasLimit: AA_GAS.callGasLimit,
-      verificationGasLimit: AA_GAS.verificationGasLimit,
-      preVerificationGas: AA_GAS.preVerificationGas,
-      maxFeePerGas: fees.maxFeePerGas,
-      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-    },
+    gas: { ...AA_GAS, ...fees },
   })
-  return { op: draft.op, userOpHash: draft.userOpHash }
+  return { account: accountAddress as Address, op: draft.op, userOpHash: draft.userOpHash as Hex }
 }
 
 /** 撤销链上 session（owner 对 disableUserOpHash 的 eth_sign 裸 ECDSA 签名）。
@@ -398,13 +336,13 @@ export async function revokeAutoRenew(p: {
   if (!isAutoRenewEnabled()) throw new Error('Auto-renew (ERC-4337) not enabled on this gateway')
   const chain = resolveAutoRenewChain(p.chain)
   const { rows } = await getPool().query(
-    `SELECT account_address, session_id FROM aa_auto_renew
+    `SELECT account_address, session_id, revoke_draft_json FROM aa_auto_renew
      WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
     [p.subscriber.toLowerCase(), p.agentId, p.planId, chain],
   )
   const row = rows[0]
   // DB 优先；登记表行缺失（历史残留场景）时回退到 enable 响应的兜底参数。
-  // 完整性仍由重建 draft 的 userOpHash 比对保证：签名绑定 op，sessionId 传错则哈希失配 → 409。
+  // 完整性仍由 userOpHash 比对保证：签名绑定 op，op 变了则哈希失配 → 409。
   const accountAddress = row?.account_address ?? p.accountAddress
   const sessionId = row?.session_id ?? p.sessionId
   if (!accountAddress || !sessionId) {
@@ -412,17 +350,44 @@ export async function revokeAutoRenew(p: {
     err.status = 404
     throw err
   }
-  const { op, userOpHash } = await buildDisableUserOpDraft(String(accountAddress), String(sessionId), chain)
-  if (userOpHash.toLowerCase() !== p.disableUserOpHash.toLowerCase()) {
-    const err = new Error('session state changed since the revoke request was prepared — retry enable') as Error & {
-      status?: number
+  // 优先用 disable 时冻结的草稿（relay /disable 的 draft 或本地构造）：
+  // 撤销 hash 绑定 nonce/gas，重建会得到不同摘要（用户签名失配）。
+  const stored = row?.revoke_draft_json ? parseOwnerDraft(row.revoke_draft_json) : null
+  let op: any
+  let userOpHash: string
+  if (stored && stored.userOpHash.toLowerCase() === p.disableUserOpHash.toLowerCase()) {
+    op = stored.op
+    userOpHash = stored.userOpHash
+  } else {
+    // 兜底（如 L12 残留流程未落草稿）：重建并比对，失配说明状态已变
+    const rebuilt = await buildDisableUserOpDraft(String(accountAddress), String(sessionId), chain)
+    if (rebuilt.userOpHash.toLowerCase() !== p.disableUserOpHash.toLowerCase()) {
+      const err = new Error(
+        'session state changed since the revoke request was prepared — retry enable',
+      ) as Error & { status?: number }
+      err.status = 409
+      throw err
     }
-    err.status = 409
-    throw err
+    op = rebuilt.op
+    userOpHash = rebuilt.userOpHash
   }
-  // 对齐 infraX 2026-08-20 会话接口：撤销上链走 POST /v1/wallet/session/revoke
-  // （submitSignedOp 统一流程：owner 派生账户校验 + 签名校验 + userOpHash 一致性 +
-  //  A-10 escrow 计费 + 广播 + 结算）。op 无需预置 signature，relay 侧注入 owner 签名。
+  // 对齐 Keel 2026-10-23 会话接口：撤销上链走 POST /v1/wallet/session/revoke
+  // （relay 只做三件事：校验 owner 派生账户 + 校验签名 + 校验 op 的 hash 与 userOpHash
+  //  一致，然后计费广播）。op 无需预置 signature，relay 侧注入 owner 签名。
+  //
+  // ⚠️ relay 的签名预校验是 recoverAddress({ hash: userOpHash, signature })，**只认裸
+  // secp256k1**。若用户钱包只能出 EIP-191（personal_sign），recover 不到 owner →
+  // 改走 bundler（两条路径链上都接受）。
+  const rawSignature = await rawSecp256k1Signer(userOpHash, p.ownerSignature)
+  // null = 用户钱包出的是 EIP-191（personal_sign），relay 的 recover 预校验必然失败
+  if (!rawSignature || rawSignature.toLowerCase() !== p.subscriber.toLowerCase()) {
+    log.warn(
+      `[aa-session] revoke: signature is not raw secp256k1 over userOpHash (recovered=${rawSignature ?? 'n/a'}) — submit via bundler`,
+    )
+    const submitted = await submitUserOp({ ...op, signature: p.ownerSignature }, { pollMs: 150_000, chain })
+    const ok = submitted.status === 'confirmed' && Boolean(submitted.receipt?.success)
+    return { revoked: ok, userOpHash: submitted.userOpHash, txHash: submitted.receipt?.txHash ?? null }
+  }
   const result = await relayRequest(
     '/v1/wallet/session/revoke',
     {
@@ -457,16 +422,10 @@ export interface CreateAutoRenewParams {
   subscriber: string
   agentId: number
   planId: number
-  /**
-   * 当前生效订阅（开启自动续订的对象）：
-   * rail='chain' → chain_subscriptions.subscription_id；
-   * rail='x402'  → fiat_subscriptions.id（App 内 escrow 托管订阅）。
-   */
+  /** 当前生效订阅：chain_subscriptions.subscription_id（按链唯一）。 */
   subscriptionId: number
-  /** 一期价格（wei）。rail='x402' 可省略，由网关按 subscription_plans.price 自取 */
+  /** 一期价格（wei），必须与链上订阅金额一致 */
   planPriceWei?: string
-  /** 续订轨道（缺省 'chain'） */
-  rail?: AutoRenewRail
   /**
    * 订阅所在的链（缺省 'bsc'）。**必须与订阅实际所在链一致**：
    * subscription_id / plan_id 只在链内唯一，传错链会按别的链的价格计费。
@@ -492,54 +451,23 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
 }> {
   if (!isAutoRenewEnabled()) throw new Error('Auto-renew (ERC-4337) not enabled on this gateway')
   const pool = getPool()
-  const rail: AutoRenewRail = p.rail === 'x402' ? 'x402' : 'chain'
   // 目标链：必须已部署 AA 栈（否则 422），且后面的所有查询都按它限定
   const chain = resolveAutoRenewChain(p.chain)
-  // x402 的链下记账走 @0xinfrax/payments，其 x402 结算链由 X402_CHAIN 单一指定 →
-  // 与结算链不一致的链会在错误的链上充值、却按另一条链记账，直接拒绝。
-  const x402Chain = x402ChainKey()
-  if (rail === 'x402' && chain !== x402Chain) {
-    const err = new Error(`x402 rail is only supported on ${x402Chain} (got '${chain}')`) as Error & { status?: number }
-    err.status = 422
-    throw err
-  }
 
-  // ① 校验订阅归属 + 计划一致性（两条轨道的锚点表不同，且都**按链**限定 ——
+  // ① 校验订阅归属 + 计划一致性（锚点 = chain_subscriptions，**按链**限定 ——
   //    多链下 subscription_id / plan_id 只在链内唯一）
-  let currentFiatSubscriptionId: number | null = null
-  if (rail === 'x402') {
-    // App 内订阅的付款方是智能账户（escrow 事件的 user），而 JWT 主体是 owner EOA
-    // → fiat_subscriptions.subscriber 两个归属都要接受（派生规则与 Agent 放行一致）
-    const predicted = await predictSmartAccount(p.subscriber, chain)
-    const subjects = [p.subscriber.toLowerCase(), ...(predicted ? [predicted] : [])]
-    const subRes = await pool.query(
-      `SELECT id, subscriber, agent_id, plan_id, status FROM fiat_subscriptions
-       WHERE id = $1 AND provider = 'x402'`,
-      [p.subscriptionId],
-    )
-    const sub = subRes.rows[0]
-    if (!sub) throw new Error(`x402 subscription #${p.subscriptionId} not found`)
-    if (!subjects.includes(String(sub.subscriber).toLowerCase())) {
-      throw new Error('subscription does not belong to this wallet')
-    }
-    if (Number(sub.agent_id) !== p.agentId) throw new Error('subscription does not belong to this agent')
-    if (Number(sub.plan_id) !== p.planId) throw new Error('subscription plan mismatch (sub vs provided)')
-    if (String(sub.status) !== 'active') throw new Error('subscription is not active')
-    currentFiatSubscriptionId = Number(sub.id)
-  } else {
-    const subRes = await pool.query(
-      `SELECT subscription_id, agent_id, subscriber, status, amount_wei
-       FROM chain_subscriptions WHERE subscription_id = $1 AND chain = $2`,
-      [p.subscriptionId, chain],
-    )
-    const sub = subRes.rows[0]
-    if (!sub) throw new Error(`subscription #${p.subscriptionId} not found on ${chain}`)
-    if (String(sub.subscriber).toLowerCase() !== p.subscriber.toLowerCase()) {
-      throw new Error('subscription does not belong to this wallet')
-    }
-    if (Number(sub.status) !== 1) throw new Error('subscription is not active')
-    if (p.planPriceWei && sub.amount_wei !== p.planPriceWei) throw new Error('plan price mismatch (subscription vs provided)')
+  const subRes = await pool.query(
+    `SELECT subscription_id, agent_id, subscriber, status, amount_wei
+     FROM chain_subscriptions WHERE subscription_id = $1 AND chain = $2`,
+    [p.subscriptionId, chain],
+  )
+  const sub = subRes.rows[0]
+  if (!sub) throw new Error(`subscription #${p.subscriptionId} not found on ${chain}`)
+  if (String(sub.subscriber).toLowerCase() !== p.subscriber.toLowerCase()) {
+    throw new Error('subscription does not belong to this wallet')
   }
+  if (Number(sub.status) !== 1) throw new Error('subscription is not active')
+  if (p.planPriceWei && sub.amount_wei !== p.planPriceWei) throw new Error('plan price mismatch (subscription vs provided)')
   const planRes = await pool.query(
     `SELECT plan_id, agent_id, price, active, pay_token FROM subscription_plans
      WHERE plan_id = $1 AND chain = $2`,
@@ -551,29 +479,15 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   if (p.planPriceWei && String(plan.price) !== String(p.planPriceWei)) {
     throw new Error('plan price mismatch (plan vs provided)')
   }
-  // 轨 A（ERC-20 计价订阅）：chain 轨道经「一次性 approve + 合约 pull」扣款，已支持；
-  // x402 轨道是向 escrow 充入**原生币**并按 Deposited 事件记账，ERC-20 计划语义不成立
-  // ⇒ 明确 422，绝不静默按错误的资产扣款。
-  const tokenPlan = isTokenPlan(plan.pay_token)
-  if (tokenPlan && rail === 'x402') {
-    const err = new Error(
-      'ERC-20 priced plans are only supported on the chain rail (the x402 rail tops up the native escrow)',
-    ) as Error & { status?: number }
-    err.status = 422
-    throw err
-  }
   const planPriceWei = String(plan.price)
 
-  // ② 预测智能账户地址（owner + salt 0 + kernel v3.0-beta，与 aa-relay 一致；
-  //    ensureAccountDeployed 后续会复算并校验 relay 返回地址一致）
-  const aa = await loadAaSdk()
-  const cfg = getAaChainConfig(chain)
-  const { factoryData } = aa.encodeKernelFactoryData(cfg, p.subscriber as Address, 0n, cfg.kernelVersion)
-  const predictedAccount = (await aa.predictWithFactoryGetAddress(cfg, factoryData)) as string
+  // ② 预测智能账户地址（factory.getAddress 纯 CREATE2 view，salt=0；与 relay / App
+  //    端派生规则一致。**不用** EntryPoint.getSenderAddress）
+  const predictedAccount = await predictAccount(chain, p.subscriber as Address, 0n)
 
-  // ③ L12 自愈：账户链上已绑定旧 session（Kernel v3 单 session，enableSession
-  //    覆盖被拒 → FailedOp AA23/AA24）。先返回撤销 draft 由前端签名上链，再重试
-  //    enable。disable UserOp 推进 currentNonce，故必须在本次 digest 生成前撤销。
+  // ③ L12 自愈：账户链上已安装 slot 0 的 KeelSessionValidator 时，再 installModule
+  //    同一副本会被拒。先返回撤销 draft 由前端签名上链，再重试 enable。
+  //    撤销走 root 非 ENABLE 通道（推进账户 nonce），故必须在本次 digest 生成前完成。
   if (await hasOnChainSession(predictedAccount, chain)) {
     const oldSessionId = await resolveExistingSessionId(p.subscriber, p.agentId, p.planId, predictedAccount, chain)
     if (!oldSessionId) {
@@ -604,18 +518,15 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   const now = Math.floor(Date.now() / 1000)
   const validUntil = now + config.aaAutoRenewSessionDays * 86400
   const priceWei = BigInt(planPriceWei)
-  if (rail === 'x402' && !escrowFor(chain)) {
-    throw new Error(`x402 escrow address is not configured on '${chain}' (X402_<CHAIN>_ESCROW_ADDRESS missing)`)
-  }
   // 方案 A：策略按该 (subscriber, chain) 上全部启用计划聚合（不只是本次计划）
   const planSet = await loadRenewPlanSet(p.subscriber, chain, {
     planId: p.planId,
     priceWei,
     payToken: plan.pay_token ?? null,
-    rail,
+    rail: 'chain',
   })
   const permissions = buildSessionPermissions(chain, planSet)
-  const benignCall = sessionBenignCall(chain, planSet)
+  const extras = enableExtras(chain, planSet)
   // ④ session key 自持：网关本地生成 keypair，只把 signer **地址**交给 Keel
   //    （relay 不生成、不落库私钥，keyCustody=client）。私钥仅加密存于
   //    aa_auto_renew.session_key_enc，供后台离线签发续订 UserOp。
@@ -631,7 +542,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   })
   const accountAddress = relay.accountAddress as string
   const sessionId = relay.sessionId as string
-  // 旧服务会忽略 signer 并返回自己生成的 key：地址不一致时 ENABLE 必报 AA24，
+  // 旧服务会忽略 signer 并返回自己生成的 key：地址不一致时启用必报 AA24，
   // 这里直接失败，避免把用户引到「签名无效」的错误排查方向。
   if (String(relay.signer).toLowerCase() !== sessionSignerAddress.toLowerCase()) {
     throw new Error(
@@ -640,11 +551,21 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
   }
   const sessionSigner = sessionSignerAddress
 
-  // ⑤ 部署智能账户（digest 依赖已部署账户的 currentNonce）
-  const accountDeployed = await ensureAccountDeployed(accountAddress as Address, p.subscriber as Address, chain)
+  // ⑤ 部署智能账户：
+  //    a) 平台代付（配了 AA_DEPLOYER_PRIVATE_KEY）→ 先单独部署，enable op 不带 factory；
+  //    b) 未配 → enable op 自带 factory+factoryData（Keel 2.3.2 口径，首笔 gas 由
+  //       owner / token paymaster 承担），relay 不代部署。
+  const accountDeployed =
+    (await isAccountDeployed(chain, accountAddress as Address)) ||
+    (config.aaDeployerPrivateKey
+      ? await ensureAccountDeployed(accountAddress as Address, p.subscriber as Address, chain)
+      : false)
 
-  // ⑥ 重建 policy + 构造 ENABLE draft → digest（owner 需签名）
-  const policy = {
+  // ⑥ 本地编码 enable callData + 构造 owner 待签名 op
+  //    nonce 走 **root 通道**（getNonce(account, 0)）——relay 返回的 enableCallData 是
+  //    execute(installModule(...))，验证阶段 session validator 还没装上，必须由 root
+  //    验签；按 ENABLE 模式提交会 revert（Keel 2026-10-23 口径）。
+  const policy: KeelSessionPolicy = {
     network: 'evm',
     sessionId,
     signer: sessionSigner as Address,
@@ -652,25 +573,34 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     validUntil: BigInt(validUntil),
     permissions,
   }
-  const draft = await aa.buildEnableSessionUserOp({
-    client: aaPublicClient(chain),
-    chainConfig: cfg,
+  const draft = await buildOwnerEnable({
+    chain,
+    owner: p.subscriber as Address,
     account: accountAddress as Address,
-    policy,
-    benignCall,
-    gas: { ...AA_GAS, ...(await estimateFees(chain)) },
+    // 本地编码而非直接用 relay.enableCallData：ERC-20 计划需要同笔追加 approve
+    // （relay 的 callData 只有 installModule 一段）；两者无 extra 时逐字节一致。
+    enableCallData: keelEnableCallData({
+      chain,
+      account: accountAddress as Address,
+      policy,
+      slot: 0,
+      ...(extras.length ? { extra: extras } : {}),
+    }),
+    slot: 0,
+    ...(accountDeployed ? {} : { deploy: true }),
+    gas: { ...AA_GAS, ...(await estimateKeelFees(chain)) },
   })
 
   // ⑦ 登记 aa_auto_renew（pending，待用户签名确认；同一 (链, 套餐) 重复开启时覆盖为最新 session）
-  //    current_subscription_id / current_fiat_subscription_id 按轨道二选一（另一个置 NULL，
-  //    避免 listAutoRenew 的 LEFT JOIN 命中错误轨道的锚点表）。
+  //    rail 恒为 'chain'，current_fiat_subscription_id 恒为 NULL（x402 轨道已下线）。
+  //    enable_draft_json 冻结整份待签名 op：userOpHash 绑定 nonce/gas，confirm 必须原样提交。
   const encKey = encryptApiKey(sessionKey, config.masterEncryptionKey)
   await pool.query(
     `INSERT INTO aa_auto_renew
        (subscriber, agent_id, plan_id, chain, account_address, current_subscription_id, rail,
         current_fiat_subscription_id, session_id, session_signer, session_key_enc,
-        policy_json, renew_status, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'pending',NOW())
+        policy_json, module_version, slot, enable_draft_json, renew_status, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,'v1',0,$13::jsonb,'pending',NOW())
      ON CONFLICT (subscriber, agent_id, plan_id, chain) DO UPDATE SET
        account_address = EXCLUDED.account_address,
        current_subscription_id = EXCLUDED.current_subscription_id,
@@ -680,6 +610,10 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
        session_signer = EXCLUDED.session_signer,
        session_key_enc = EXCLUDED.session_key_enc,
        policy_json = EXCLUDED.policy_json,
+       module_version = EXCLUDED.module_version,
+       slot = EXCLUDED.slot,
+       enable_draft_json = EXCLUDED.enable_draft_json,
+       revoke_draft_json = NULL,
        renew_status = 'pending',
        last_renew_err = NULL,
        disabled_at = NULL,
@@ -690,22 +624,25 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
       p.planId,
       chain,
       accountAddress.toLowerCase(),
-      rail === 'chain' ? p.subscriptionId : null,
-      rail,
-      currentFiatSubscriptionId,
+      p.subscriptionId,
+      'chain',
+      null,
       sessionId,
       sessionSigner.toLowerCase(),
       encKey,
       stringifyPolicy(policy),
+      stringifyOwnerDraft(draft),
     ],
   )
   // 方案 A：session 在 (subscriber, chain) 维度共享 —— 把新 session 写回该链所有
-  // enabled/pending 登记行，并统一置 pending（链上 ENABLE 确认后由 confirm 一起置 enabled）。
-  // 只动 session 四列 + 状态，不动各计划的续订锚点（current_subscription_id 等）。
+  // enabled/pending 登记行，并统一置 pending（链上 enable 确认后由 confirm 一起置 enabled）。
+  // 只动 session 相关列 + 状态，不动各计划的续订锚点（current_subscription_id 等）。
   await pool.query(
     `UPDATE aa_auto_renew
         SET account_address = $3, session_id = $4, session_signer = $5, session_key_enc = $6,
-            policy_json = $7::jsonb, renew_status = 'pending', last_renew_err = NULL,
+            policy_json = $7::jsonb, module_version = 'v1', slot = 0,
+            enable_draft_json = $8::jsonb, revoke_draft_json = NULL,
+            renew_status = 'pending', last_renew_err = NULL,
             disabled_at = NULL, updated_at = NOW()
       WHERE subscriber = $1 AND chain = $2 AND renew_status IN ('enabled', 'pending')`,
     [
@@ -716,10 +653,11 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
       sessionSigner.toLowerCase(),
       encKey,
       stringifyPolicy(policy),
+      stringifyOwnerDraft(draft),
     ],
   )
   log.info(
-    `[aa-session] session created: rail=${rail} chain=${chain} sub=${p.subscriber} plan=${p.planId} plans=${planSet.length} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
+    `[aa-session] session created: chain=${chain} sub=${p.subscriber} plan=${p.planId} plans=${planSet.length} account=${accountAddress} session=${sessionId.slice(0, 10)}…`,
   )
 
   return {
@@ -727,7 +665,7 @@ export async function createAutoRenew(p: CreateAutoRenewParams): Promise<{
     accountDeployed,
     sessionId,
     sessionSigner,
-    digest: draft.digest as string,
+    digest: draft.userOpHash,
     validUntil: String(validUntil),
   }
 }
@@ -745,7 +683,13 @@ export interface ConfirmAutoRenewParams {
   chain?: string
 }
 
-/** confirm：服务端重建 draft + session key 签 userOpHash → aa-relay 上链授权 */
+/**
+ * confirm：把 owner 签名填进 enable 时冻结的 op → 提交上链。
+ *
+ * v1 的 owner enable 是**单签名**：root validator 对 `userOpHash` 裸验签，不再需要
+ * v0 的 `signEnableUserOp`（config ‖ validatorData ‖ hookData ‖ …）拼装，也不需要
+ * session key 参与签名。op 必须原样复用 enable 时的草稿 —— userOpHash 绑定 nonce/gas。
+ */
 export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   userOpHash: string
   txHash: string | null
@@ -755,7 +699,7 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   const chain = resolveAutoRenewChain(p.chain)
   const pool = getPool()
   const { rows } = await pool.query(
-    `SELECT account_address, session_id, session_signer, session_key_enc, policy_json, rail
+    `SELECT session_id, enable_draft_json
      FROM aa_auto_renew
      WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4 AND renew_status = 'pending'
      ORDER BY updated_at DESC LIMIT 1`,
@@ -763,46 +707,16 @@ export async function confirmAutoRenew(p: ConfirmAutoRenewParams): Promise<{
   )
   if (!rows[0]) throw new Error('no pending auto-renew session (call enable first)')
   const row = rows[0]
-
-  // 方案 A：良性调用由**聚合后的计划集合**决定（含 ERC-20 汇总额度），必须与
-  // createAutoRenew 读到同一集合，否则重建的 callData 与用户已签名的 digest 失配（409）。
-  const planRes = await pool.query(
-    `SELECT pay_token, price FROM subscription_plans WHERE plan_id = $1 AND chain = $2`,
-    [p.planId, chain],
-  )
-  if (!planRes.rows[0]) throw new Error(`plan #${p.planId} not found on ${chain}`)
-  const planRow = planRes.rows[0]
-  const planSet = await loadRenewPlanSet(p.subscriber, chain, {
-    planId: p.planId,
-    priceWei: BigInt(String(planRow.price)),
-    payToken: planRow.pay_token ?? null,
-    rail: row.rail === 'x402' ? 'x402' : 'chain',
-  })
-
-  const aa = await loadAaSdk()
-  const cfg = getAaChainConfig(chain)
-  const policy = parsePolicy(row.policy_json)
-  const draft = await aa.buildEnableSessionUserOp({
-    client: aaPublicClient(chain),
-    chainConfig: cfg,
-    account: row.account_address as Address,
-    policy,
-    // 与 createAutoRenew 一致的良性调用，否则重建的 UserOp 执行调用不在白名单 →
-    // FailedOp AA24；digest 亦因 callData 不同而失配。
-    benignCall: sessionBenignCall(chain, planSet),
-    gas: { ...AA_GAS, ...(await estimateFees(chain)) },
-  })
-  const sessionKey = decryptApiKey(row.session_key_enc, config.masterEncryptionKey)
-  const agentSigner = new aa.PrivateKeySigner(sessionKey)
-  // owner 签名由前端提供（eth_sign 裸 ECDSA）；服务端仅代理注入，不接触 owner 私钥
-  const ownerSigner = {
-    type: 'external-wallet' as const,
-    address: p.subscriber as Address,
-    signUserOp: async () => p.ownerSignature as Hex,
-    signMessage: async () => p.ownerSignature as Hex,
+  if (!row.enable_draft_json) {
+    // v0 历史登记（无 slot / 无草稿）：v1 下无法复用，必须重新 enable 一次。
+    const err = new Error(
+      'pending session was created by the legacy (v0) session module — call enable again to re-authorize',
+    ) as Error & { status?: number }
+    err.status = 409
+    throw err
   }
-  const op = await aa.signEnableUserOp({ chainConfig: cfg, draft, ownerSigner, agentSigner })
-  // 异步提交 + 轮询（wait:false → 202 + userOpHash），解耦 enable 长连接（infraX REQ-3 口径）
+  const draft = parseOwnerDraft(row.enable_draft_json)
+  const op = { ...draft.op, signature: p.ownerSignature }
   const result = await submitUserOp(op, { pollMs: 150_000, chain })
 
   const receiptSuccess = result.status === 'confirmed' && Boolean(result.receipt?.success)
@@ -894,16 +808,344 @@ export async function disableAutoRenew(p: DisableAutoRenewParams): Promise<{
       sessionId: rows[0].session_id,
     })
     disableCallData = relay?.disableCallData
-    // 链上撤销 draft：owner 签名后调 POST /billing/auto-renew/revoke 上链
-    if (accountAddress && sessionId) {
+    // v1 的 /disable 直接返回撤销草稿 { op, userOpHash }（服务端已估 gas 并重算 hash）；
+    // draft = null 表示不可撤销（典型：v0 历史行，无链上撤销路径）。
+    // 冻结到 revoke_draft_json：撤销 hash 绑定 nonce/gas，revoke 必须原样回传。
+    if (relay?.draft?.userOpHash) {
+      disableUserOpHash = String(relay.draft.userOpHash)
+      await pool.query(
+        `UPDATE aa_auto_renew SET revoke_draft_json = $5::jsonb, updated_at = NOW()
+          WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+        [
+          p.subscriber.toLowerCase(),
+          p.agentId,
+          p.planId,
+          chain,
+          stringifyOwnerDraft({
+            account: String(rows[0].account_address) as Address,
+            op: relay.draft.op,
+            userOpHash: relay.draft.userOpHash,
+          }),
+        ],
+      )
+    } else if (accountAddress && sessionId) {
+      // 兼容 relay 未回 draft 的情况：本地按两段 batch 构造（root nonce 通道）
       const draft = await buildDisableUserOpDraft(accountAddress, sessionId, chain)
       disableUserOpHash = draft.userOpHash
+      await pool.query(
+        `UPDATE aa_auto_renew SET revoke_draft_json = $5::jsonb, updated_at = NOW()
+          WHERE subscriber = $1 AND agent_id = $2 AND plan_id = $3 AND chain = $4`,
+        [p.subscriber.toLowerCase(), p.agentId, p.planId, chain, stringifyOwnerDraft(draft)],
+      )
     }
   } catch {
     // 本地停用已生效；链上撤销需要 owner 签名上链，可后续处理
   }
   log.info(`[aa-session] disabled: chain=${chain} sub=${p.subscriber} plan=${p.planId}`)
   return { disableCallData, disableUserOpHash, accountAddress, sessionId }
+}
+
+// ============================================================================
+// 按次调用 session 授权（2026-10-22）
+// ============================================================================
+// 与自动续订共用智能账户与 session 机制，但**不预充值**：
+//   · 权限来自 spend_policies（单笔 / 周期 / 次数 / 收款白名单）；
+//   · 放行时由 session key 现签一笔转账（x402 凭证）并 verify 上链（services/session-pay）；
+//   · 一个 (subscriber, chain) 一条授权，重新创建即覆盖（pending → confirm 后 enabled）。
+
+/**
+ * 按次调用的 permission（v1：**每条规则必须有显式 target**，v1 已删除
+ * `allowAnyTransfer` 哨兵）：
+ *   · 配了 tokenCaps（ERC-20）→ token 合约 + `transfer(address,uint256)` selector，
+ *     收款人写在 calldata 里 ⇒ 任意收款人；单笔/日额度由 tokenLimits 链上硬约束；
+ *   · 否则配了 allowedTargets → 原生币转账白名单；
+ *   · 两者都没有 → 422（不能静默放行；原生币做不到任意收款人，请改用 USDC/USDT）。
+ */
+function spendSessionPermissions(policy: SpendPolicy, chain: AaChain): any[] {
+  const maxPerTx = BigInt(policy.maxPerTxWei)
+  const maxDaily = BigInt(policy.periodLimitWei)
+
+  const caps = policy.tokenCaps.filter((c) => c.chain === chain)
+  if (caps.length > 0) {
+    return caps.map((c) => {
+      const period = BigInt(c.periodAmountWei)
+      return {
+        targets: [c.token.toLowerCase()],
+        selectors: [ERC20_TRANSFER_SELECTOR],
+        countLimit: policy.maxCalls,
+        // ERC-20 最小单位口径：tokenLimits 是链上硬上限（与原生币 maxPerTxWei 不同币种，不混用）
+        tokenLimits: [
+          {
+            token: c.token.toLowerCase(),
+            maxPerTx: period,
+            maxDaily: period,
+          },
+        ],
+      }
+    })
+  }
+
+  const targets = policy.allowedTargets[chain] ?? []
+  if (targets.length > 0) {
+    return [
+      {
+        targets,
+        valueLimit: maxPerTx,
+        countLimit: policy.maxCalls,
+        dailyLimit: maxDaily,
+      },
+    ]
+  }
+
+  const err = new Error(
+    `spend policy for '${chain}' has no target: add tokenCaps (ERC-20, recommended — any payee) ` +
+      `or allowedTargets (native, fixed payees). The v1 session validator rejects empty target lists.`,
+  ) as Error & { status?: number }
+  err.status = 422
+  throw err
+}
+
+export interface CreateSpendSessionParams {
+  subscriber: string
+  chain?: string
+  /** 业务策略；省略则读取已保存的 spend_policies（都不存在 → 400）。 */
+  policy?: unknown
+}
+
+/**
+ * enable：创建按次 session + 部署账户 + 计算授权 digest（用户 eth_sign 后走 confirm）。
+ * 返回 digest 前不产生任何用户侧链上操作。
+ */
+export async function createSpendSession(p: CreateSpendSessionParams): Promise<{
+  accountAddress: string
+  accountDeployed: boolean
+  sessionId: string
+  sessionSigner: string
+  digest: string
+  validUntil: string
+  needsSessionRevoke?: boolean
+  disableUserOpHash?: string
+  disableSessionId?: string
+}> {
+  if (!isAutoRenewEnabled()) throw new Error('Session authorization (ERC-4337) not enabled on this gateway')
+  const chain = resolveAutoRenewChain(p.chain)
+  const pool = getPool()
+  const sub = p.subscriber.toLowerCase()
+
+  // ① 策略：请求体优先并落库；否则用已保存的（绝不用默认值静默放行）。
+  let policy: SpendPolicy
+  if (p.policy !== undefined) {
+    policy = normalizeSpendPolicy(p.policy)
+    await saveSpendPolicy(sub, chain, policy, true)
+  } else {
+    const saved = await loadSpendPolicy(sub, chain)
+    if (!saved) {
+      const err = new Error('spend policy required: pass `policy` or save one via /spend-policies first') as Error & { status?: number }
+      err.status = 400
+      throw err
+    }
+    policy = saved.policy
+  }
+
+  // ② 预测智能账户地址（与 createAutoRenew 同一路径）
+  const predictedAccount = await predictAccount(chain, sub as Address, 0n)
+
+  // ③ L12 自愈：链上已有 slot 0 的 KeelSessionValidator → 先撤销再重试。
+  if (await hasOnChainSession(predictedAccount, chain)) {
+    const oldSessionId = await resolveExistingSessionId(sub, 0, 0, predictedAccount, chain)
+    if (!oldSessionId) {
+      const err = new Error(
+        'smart account has an existing on-chain session that cannot be auto-revoked — please contact support',
+      ) as Error & { status?: number }
+      err.status = 409
+      throw err
+    }
+    const { userOpHash } = await buildDisableUserOpDraft(predictedAccount, oldSessionId, chain)
+    log.info(`[aa-spend] on-chain session residue — revoke first: chain=${chain} sub=${sub} account=${predictedAccount}`)
+    return {
+      needsSessionRevoke: true,
+      accountAddress: predictedAccount,
+      accountDeployed: true,
+      disableSessionId: oldSessionId,
+      disableUserOpHash: userOpHash,
+      sessionId: '',
+      sessionSigner: '',
+      digest: '',
+      validUntil: '',
+    }
+  }
+
+  // ④ session key 自持（网关生成，只把 signer 地址交给 relay）
+  const now = Math.floor(Date.now() / 1000)
+  const validUntil = policy.validUntil > 0 ? policy.validUntil : now + config.aaAutoRenewSessionDays * 86400
+  const permissions = spendSessionPermissions(policy, chain)
+  const sessionKey = generatePrivateKey()
+  const sessionSignerAddress = privateKeyToAccount(sessionKey).address
+  const relay = await relayRequest('/v1/wallet/session', {
+    chain: relayChainFor(chain),
+    product: AA_RELAY_PRODUCT,
+    owner: p.subscriber,
+    permissions,
+    validUntil,
+    signer: sessionSignerAddress,
+  })
+  if (String(relay.signer).toLowerCase() !== sessionSignerAddress.toLowerCase()) {
+    throw new Error(
+      `session relay ignored client signer (expected ${sessionSignerAddress}, got ${relay.signer})`,
+    )
+  }
+  const accountAddress = relay.accountAddress as string
+  const sessionId = relay.sessionId as string
+
+  // ⑤ 部署智能账户：同 createAutoRenew（有 deployer key 先代部署，否则 enable op 自带 factory）
+  const accountDeployed =
+    (await isAccountDeployed(chain, accountAddress as Address)) ||
+    (config.aaDeployerPrivateKey
+      ? await ensureAccountDeployed(accountAddress as Address, sub as Address, chain)
+      : false)
+
+  // ⑥ 本地编码 enable callData + 构造 owner 待签名 op（root 通道，非 ENABLE 模式）
+  const sessionPolicy: KeelSessionPolicy = {
+    network: 'evm',
+    sessionId,
+    signer: sessionSignerAddress as Address,
+    validAfter: 0n,
+    validUntil: BigInt(validUntil),
+    permissions,
+  }
+  const draft = await buildOwnerEnable({
+    chain,
+    owner: sub as Address,
+    account: accountAddress as Address,
+    enableCallData: keelEnableCallData({
+      chain,
+      account: accountAddress as Address,
+      policy: sessionPolicy,
+      slot: 0,
+    }),
+    slot: 0,
+    ...(accountDeployed ? {} : { deploy: true }),
+    gas: { ...AA_GAS, ...(await estimateKeelFees(chain)) },
+  })
+
+  // ⑦ 登记（pending，待用户签名确认；同一 (subscriber, chain) 覆盖）
+  const encKey = encryptApiKey(sessionKey, config.masterEncryptionKey)
+  await pool.query(
+    `INSERT INTO aa_spend_sessions
+       (subscriber, chain, account_address, session_id, session_signer, session_key_enc,
+        policy_json, slot, module_version, enable_draft_json, status, valid_until, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,0,'v1',$8::jsonb,'pending',$9,NOW())
+     ON CONFLICT (subscriber, chain) DO UPDATE SET
+       account_address = EXCLUDED.account_address,
+       session_id = EXCLUDED.session_id,
+       session_signer = EXCLUDED.session_signer,
+       session_key_enc = EXCLUDED.session_key_enc,
+       policy_json = EXCLUDED.policy_json,
+       slot = EXCLUDED.slot,
+       module_version = EXCLUDED.module_version,
+       enable_draft_json = EXCLUDED.enable_draft_json,
+       status = 'pending',
+       valid_until = EXCLUDED.valid_until,
+       updated_at = NOW()`,
+    [
+      sub,
+      chain,
+      accountAddress.toLowerCase(),
+      sessionId,
+      sessionSignerAddress.toLowerCase(),
+      encKey,
+      stringifyPolicy(sessionPolicy),
+      stringifyOwnerDraft(draft),
+      validUntil,
+    ],
+  )
+  log.info(`[aa-spend] session created: chain=${chain} sub=${sub} account=${accountAddress} session=${sessionId.slice(0, 10)}…`)
+
+  return {
+    accountAddress,
+    accountDeployed,
+    sessionId,
+    sessionSigner: sessionSignerAddress,
+    digest: draft.userOpHash,
+    validUntil: String(validUntil),
+  }
+}
+
+export interface ConfirmSpendSessionParams {
+  subscriber: string
+  chain?: string
+  /** 前端对 digest 的裸 ECDSA 签名（eth_sign 语义，65 字节）。 */
+  ownerSignature: string
+}
+
+/**
+ * confirm：把 owner 签名填进 enable 时冻结的 op → 提交上链。
+ * v1 是单签名（root validator 裸验签），不需要 session key 参与 enable 签名。
+ */
+export async function confirmSpendSession(p: ConfirmSpendSessionParams): Promise<{
+  userOpHash: string
+  txHash: string | null
+  receiptSuccess: boolean
+}> {
+  if (!isAutoRenewEnabled()) throw new Error('Session authorization (ERC-4337) not enabled on this gateway')
+  const chain = resolveAutoRenewChain(p.chain)
+  const pool = getPool()
+  const sub = p.subscriber.toLowerCase()
+
+  const { rows } = await pool.query(
+    `SELECT session_id, enable_draft_json
+       FROM aa_spend_sessions
+      WHERE subscriber = $1 AND chain = $2 AND status = 'pending'
+      LIMIT 1`,
+    [sub, chain],
+  )
+  if (!rows[0]) throw new Error('no pending spend session (call create first)')
+  const row = rows[0]
+  if (!row.enable_draft_json) {
+    const err = new Error(
+      'pending session was created by the legacy (v0) session module — call create again to re-authorize',
+    ) as Error & { status?: number }
+    err.status = 409
+    throw err
+  }
+  const draft = parseOwnerDraft(row.enable_draft_json)
+  const result = await submitUserOp({ ...draft.op, signature: p.ownerSignature }, { pollMs: 150_000, chain })
+
+  const receiptSuccess = result.status === 'confirmed' && Boolean(result.receipt?.success)
+  await pool.query(
+    `UPDATE aa_spend_sessions
+        SET status = $3, updated_at = NOW()
+      WHERE subscriber = $1 AND chain = $2`,
+    [sub, chain, receiptSuccess ? 'enabled' : 'pending'],
+  ).catch(() => { /* 表缺失时仅影响状态展示 */ })
+  log.info(`[aa-spend] confirm: chain=${chain} sub=${sub} success=${receiptSuccess} op=${result?.userOpHash}`)
+  return {
+    userOpHash: result?.userOpHash as string,
+    txHash: result?.receipt?.txHash ?? null,
+    receiptSuccess,
+  }
+}
+
+/** 查询按次 session 授权状态（前端展示：是否已授权 / 到期时间）。 */
+export async function getSpendSession(subscriber: string): Promise<Array<{
+  chain: string
+  accountAddress: string
+  status: string
+  validUntil: number
+  sessionSigner: string
+}>> {
+  const { rows } = await getPool().query(
+    `SELECT chain, account_address, status, valid_until, session_signer
+       FROM aa_spend_sessions WHERE subscriber = $1 ORDER BY chain`,
+    [subscriber.toLowerCase()],
+  ).catch(() => ({ rows: [] as any[] }))
+  return rows.map((r) => ({
+    chain: String(r.chain),
+    accountAddress: String(r.account_address),
+    status: String(r.status),
+    validUntil: Number(r.valid_until ?? 0),
+    sessionSigner: String(r.session_signer),
+  }))
 }
 
 /** status：用户的自动续订登记列表（含订阅/计划/资金视图，供前端展示与充值引导） */

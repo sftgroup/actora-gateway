@@ -1,172 +1,202 @@
-// Actora Gateway — R19.7 A2A 委派按次付费（x402 余额模式）单元测试（WS2 PC-1/PC-2）。
-// 覆盖：引擎组合器判权（拥有/订阅放行不扣费）、引擎按次扣费（deductForAccess）、
-// ref 幂等短路、rail 回填、余额不足/未启用/未知订阅者拒绝。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+// Actora Gateway — A2A 委派按次付费（session key 模式）单元测试。
+// 2026-10-22 口径：保留 x402 的 402 + 凭证 + verify 语义，签名人换成受花费策略
+// 约束的 session key；预充值余额轨道已下线。
+// 覆盖：拥有/订阅放行不扣费、未授权 402（NO_SESSION_AUTH）、策略拒绝/待审批、
+// 签付成功返回链上凭证、支付失败、ref 幂等短路。
+import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const queryMock = vi.hoisted(() => vi.fn())
+const resolveAccessMock = vi.hoisted(() => vi.fn())
+const readAgentOwnerMock = vi.hoisted(() => vi.fn())
+const loadSpendSessionMock = vi.hoisted(() => vi.fn())
+const payWithSessionKeyMock = vi.hoisted(() => vi.fn())
+const authorizeSpendMock = vi.hoisted(() => vi.fn())
+const isSpendPolicyEnabledMock = vi.hoisted(() => vi.fn())
+const recordSpendEventMock = vi.hoisted(() => vi.fn())
+
 const PRICE = 1000n
+const SUB = '0xabc'
+const AGENT = 7
+const PAYEE = '0xpayee'
 
 vi.mock('../src/lib/db', () => ({
   getPool: () => ({ query: queryMock }),
 }))
 
+vi.mock('../src/lib/account-lock', () => ({
+  accountLockKey: (a: string, c: string) => `${c}:${a}`,
+  withAccountLock: async (_key: string, fn: () => Promise<unknown>) => fn(),
+}))
+
 vi.mock('../src/services/agent-access', () => ({
-  canAccessAgent: vi.fn(),
+  canAccessAgent: vi.fn(async () => false),
 }))
 
 vi.mock('../src/config', () => ({
-  config: { x402Enabled: true, x402PayTo: '0xpayto', x402PriceWei: '1000' },
+  config: { sessionKeyChain: 'bsc' },
 }))
 
 vi.mock('../src/services/payments', () => ({
-  paymentsService: {
-    x402: {
-      priceWei: () => PRICE,
-      available: () => true,
-      escrowAddress: (): string | null => null,
-    },
-    // PC-1：引擎默认组合器 —— 测试中按引擎语义执行注入源（offchain → composer.offchain）。
-    resolveAccess: vi.fn(async (s: string, r: unknown, opts?: { composer?: { offchain?: (s: string, r: unknown) => Promise<boolean> } }) => {
-      const src = opts?.composer?.offchain
-      return src ? src(s, r) : false
-    }),
-    balanceOf: vi.fn(),
-    // PC-2：引擎按次扣费（审计占位 + ref 幂等 + 原子扣减）。
-    deductForAccess: vi.fn(),
-  },
+  paymentsService: { resolveAccess: resolveAccessMock },
+}))
+
+vi.mock('../src/services/x402', () => ({
+  priceWei: () => PRICE,
+}))
+
+vi.mock('../src/services/spend-policy', () => ({
+  authorizeSpend: authorizeSpendMock,
+  isSpendPolicyEnabled: isSpendPolicyEnabledMock,
+  recordSpendEvent: recordSpendEventMock,
+}))
+
+vi.mock('../src/services/agent-chain', () => ({
+  readAgentOwner: readAgentOwnerMock,
+  parseAgentChain: (c: string) => c,
+}))
+
+vi.mock('../src/services/session-pay', () => ({
+  loadSpendSession: loadSpendSessionMock,
+  payWithSessionKey: payWithSessionKeyMock,
 }))
 
 vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: vi.fn(), warn: vi.fn() },
 }))
 
-import { canAccessAgent } from '../src/services/agent-access'
-import { paymentsService } from '../src/services/payments'
 import { canAccessAgentOrPay } from '../src/services/agent-access-pay'
-import { PENDING_RAIL } from '../src/services/a2a-pay-log'
 
-const SUB = '0xabc'
-const AGENT = 7
+const SESSION = { accountAddress: '0xaccount', slot: 0, policy: {} }
 
-function railUpdate() {
-  return queryMock.mock.calls.find((c) => String(c[0]).startsWith('UPDATE a2a_pay_log'))
+/** 审计表查询：默认「无已付记录」。 */
+function mockDb(opts?: { alreadyPaid?: boolean }) {
+  queryMock.mockImplementation(async (sql: string) => {
+    if (String(sql).includes('SELECT 1 FROM a2a_pay_log')) {
+      return { rows: opts?.alreadyPaid ? [{ '?column?': 1 }] : [], rowCount: 0 }
+    }
+    return { rows: [], rowCount: 1 }
+  })
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
-  queryMock.mockResolvedValue({ rows: [], rowCount: 1 })
-  vi.mocked(canAccessAgent).mockResolvedValue(false)
-  vi.mocked(paymentsService.balanceOf).mockResolvedValue(PRICE)
-  vi.mocked(paymentsService.deductForAccess).mockResolvedValue({ ok: true })
-})
-
-afterEach(() => {
-  vi.restoreAllMocks()
+  mockDb()
+  resolveAccessMock.mockResolvedValue(false)
+  readAgentOwnerMock.mockResolvedValue(PAYEE)
+  loadSpendSessionMock.mockResolvedValue(SESSION)
+  isSpendPolicyEnabledMock.mockReturnValue(true)
+  authorizeSpendMock.mockResolvedValue({
+    allow: true, code: 'ALLOW', reason: '', decision: 'allow', remainingWei: '0',
+  })
+  payWithSessionKeyMock.mockResolvedValue({ txHash: '0xtx', userOpHash: '0xuserop' })
+  recordSpendEventMock.mockResolvedValue(undefined)
 })
 
 describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
-  it('放行：拥有/订阅（mode=subscription，不扣费、不写审计）', async () => {
-    vi.mocked(canAccessAgent).mockResolvedValue(true)
+  it('放行：拥有/订阅（mode=subscription，不签付、不写审计）', async () => {
+    resolveAccessMock.mockResolvedValue(true)
 
     const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:1' })
 
     expect(res.allowed).toBe(true)
     expect(res.mode).toBe('subscription')
-    expect(res.amountWei).toBe('0')
-    expect(paymentsService.deductForAccess).not.toHaveBeenCalled()
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
     expect(queryMock).not.toHaveBeenCalled()
-  })
-
-  it('拒绝：x402 未启用（reason 提示订阅/充值）', async () => {
-    const { config } = await import('../src/config')
-    vi.spyOn(config, 'x402Enabled', 'get').mockReturnValue(false)
-
-    const res = await canAccessAgentOrPay(SUB, AGENT)
-
-    expect(res.allowed).toBe(false)
-    expect(res.mode).toBe('denied')
-    expect(res.reason).toContain('No subscription')
-    expect(paymentsService.deductForAccess).not.toHaveBeenCalled()
-  })
-
-  it('拒绝：余额不足（deductForAccess 返回不足 → 提示充值或订阅）', async () => {
-    vi.mocked(paymentsService.deductForAccess).mockResolvedValue({ ok: false, reason: 'insufficient_balance' })
-    vi.mocked(paymentsService.balanceOf).mockResolvedValue(PRICE - 1n)
-
-    const res = await canAccessAgentOrPay(SUB, AGENT)
-
-    expect(res.allowed).toBe(false)
-    expect(res.mode).toBe('denied')
-    expect(res.insufficient).toBe(true)
-    expect(res.reason).toContain('Insufficient x402 balance')
-  })
-
-  it('P1 同源：即便配置 escrow 金库，payment.payTo 仍为当前生效 EOA config.x402PayTo', async () => {
-    // 模拟生产：X402_ESCROW_ADDRESS 已配置（escrowAddress() 返回金库地址）
-    const orig = paymentsService.x402!.escrowAddress
-    paymentsService.x402!.escrowAddress = () => '0xEscrowVault'
-    try {
-      vi.mocked(paymentsService.deductForAccess).mockResolvedValue({ ok: false, reason: 'insufficient_balance' })
-      vi.mocked(paymentsService.balanceOf).mockResolvedValue(PRICE - 1n)
-
-      const res = await canAccessAgentOrPay(SUB, AGENT)
-
-      expect(res.insufficient).toBe(true)
-      // 引导地址 = EOA payTo（与 billing/balance、Session Key 白名单同源），而非金库
-      expect(res.payment?.payTo).toBe('0xpayto')
-      expect(res.payment?.payTo).not.toBe('0xEscrowVault')
-    } finally {
-      paymentsService.x402!.escrowAddress = orig
-    }
-  })
-
-  it('放行：余额足够 → deductForAccess 成功 → pay-per-call + rail 回填（默认 x402）', async () => {
-    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42' })
-
-    expect(res.allowed).toBe(true)
-    expect(res.mode).toBe('pay-per-call')
-    expect(res.amountWei).toBe('1000')
-    // PC-2：扣费经引擎按次扣费（ref = 任务 ref）
-    expect(paymentsService.deductForAccess).toHaveBeenCalledWith(SUB.toLowerCase(), String(AGENT), PRICE, { ref: 'task:42' })
-    // REQ-4：审计占位回填默认 rail='x402'
-    const upd = railUpdate()
-    expect(upd).toBeDefined()
-    expect(upd![1]).toEqual([SUB.toLowerCase(), AGENT, 'task:42', 'x402', PENDING_RAIL])
-  })
-
-  it('放行：显式传 rail（如 sessionKey/mpc）→ 审计回填对应 rail', async () => {
-    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42', rail: 'sessionKey' })
-
-    expect(res.allowed).toBe(true)
-    const upd = railUpdate()
-    expect(upd).toBeDefined()
-    expect(upd![1]).toEqual([SUB.toLowerCase(), AGENT, 'task:42', 'sessionKey', PENDING_RAIL])
-  })
-
-  it('幂等：ref 此前已结算（deductForAccess idempotent）→ 放行、不重复扣费、不回填 rail', async () => {
-    vi.mocked(paymentsService.deductForAccess).mockResolvedValue({ ok: true, idempotent: true })
-
-    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42' })
-
-    expect(res.allowed).toBe(true)
-    expect(res.mode).toBe('pay-per-call')
-    expect(res.amountWei).toBe('0')
-    expect(railUpdate()).toBeUndefined()
-  })
-
-  it('拒绝：扣费返回不足（并发余额不足）→ denied', async () => {
-    vi.mocked(paymentsService.deductForAccess).mockResolvedValue({ ok: false, reason: 'insufficient_balance' })
-
-    const res = await canAccessAgentOrPay(SUB, AGENT)
-
-    expect(res.allowed).toBe(false)
-    expect(res.mode).toBe('denied')
   })
 
   it('拒绝：未知订阅者（unknown/空）', async () => {
     const res = await canAccessAgentOrPay('unknown', AGENT)
     expect(res.allowed).toBe(false)
     expect(res.mode).toBe('denied')
-    expect(paymentsService.deductForAccess).not.toHaveBeenCalled()
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
+  })
+
+  it('拒绝：无 session 授权 → 402 要求（NO_SESSION_AUTH + payTo/priceWei）', async () => {
+    loadSpendSessionMock.mockResolvedValue(null)
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:2' })
+
+    expect(res.allowed).toBe(false)
+    expect(res.insufficient).toBe(true)
+    expect(res.spendCode).toBe('NO_SESSION_AUTH')
+    expect(res.payment).toEqual({ payTo: PAYEE, priceWei: '1000' })
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
+  })
+
+  it('拒绝：策略未启用 → POLICY_DISABLED', async () => {
+    isSpendPolicyEnabledMock.mockReturnValue(false)
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:3' })
+
+    expect(res.allowed).toBe(false)
+    expect(res.spendCode).toBe('POLICY_DISABLED')
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
+  })
+
+  it('拒绝：策略闸门拒绝（单笔超限）→ 透传 spendCode', async () => {
+    authorizeSpendMock.mockResolvedValue({
+      allow: false, code: 'PER_TX_LIMIT', reason: '单笔超限', decision: 'deny', remainingWei: '0',
+    })
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:4' })
+
+    expect(res.allowed).toBe(false)
+    expect(res.insufficient).toBe(true)
+    expect(res.spendCode).toBe('PER_TX_LIMIT')
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
+  })
+
+  it('待审批 → insufficient + approvalId', async () => {
+    authorizeSpendMock.mockResolvedValue({
+      allow: false, code: 'APPROVAL_REQUIRED', reason: '超过审批阈值',
+      decision: 'needs_approval', remainingWei: '0', approvalId: 91,
+    })
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:5' })
+
+    expect(res.allowed).toBe(false)
+    expect(res.spendCode).toBe('APPROVAL_REQUIRED')
+    expect(res.approvalId).toBe(91)
+  })
+
+  it('放行：session key 签付并 verify 成功 → pay-per-call + 链上凭证', async () => {
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42' })
+
+    expect(res.allowed).toBe(true)
+    expect(res.mode).toBe('pay-per-call')
+    expect(res.amountWei).toBe('1000')
+    expect(payWithSessionKeyMock).toHaveBeenCalledWith({
+      subscriber: SUB, chain: 'bsc', payee: PAYEE, amount: PRICE, session: SESSION,
+    })
+    expect(res.credential).toEqual({ txHash: '0xtx', userOpHash: '0xuserop' })
+    // 审计流水（按 ref / tx 幂等）与花费事件都要落库
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO a2a_pay_log'),
+      [SUB, AGENT, '1000', 'task:42', 'sessionKey'],
+    )
+    expect(recordSpendEventMock).toHaveBeenCalledWith(
+      expect.objectContaining({ subscriber: SUB, refId: 'task:42', txHash: '0xtx', rail: 'sessionKey' }),
+    )
+  })
+
+  it('拒绝：签付/上链失败 → PAYMENT_FAILED', async () => {
+    payWithSessionKeyMock.mockRejectedValue(new Error('bundler rejected'))
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:6' })
+
+    expect(res.allowed).toBe(false)
+    expect(res.insufficient).toBe(true)
+    expect(res.spendCode).toBe('PAYMENT_FAILED')
+  })
+
+  it('幂等：同一 ref 已付过 → 放行、不重复签付', async () => {
+    mockDb({ alreadyPaid: true })
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:42' })
+
+    expect(res.allowed).toBe(true)
+    expect(res.mode).toBe('pay-per-call')
+    expect(res.amountWei).toBe('0')
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
   })
 })

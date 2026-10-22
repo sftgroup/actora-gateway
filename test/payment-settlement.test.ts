@@ -31,6 +31,10 @@ vi.mock('../src/services/chain-config', () => ({
     return allowed.includes(value) ? value : null
   },
   x402ChainKey: () => 'bsc',
+  x402CollectorFor: (chain: string) =>
+    chain === 'sepolia' || chain === 'bsc'
+      ? { payTo: '0x0000000000000000000000000000000000000001', priceWei: AMOUNT, maxAmountWei: '', source: 'per-chain' }
+      : null,
 }))
 
 vi.mock('../src/services/chain-data-reader', () => ({

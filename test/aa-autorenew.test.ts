@@ -1,24 +1,37 @@
-// Actora Gateway — ERC-4337 auto-renew 核心逻辑单测（t9）
-// 覆盖续订 cron 的双归属解析 / 指针前移 / 失败护栏暂停 / resume 恢复。
-// 纯 DB 查询逻辑，mock getPool；不触碰链上 / aa-relay（链上路径见
-// docs/test-cases-aa-auto-renew.md 的生产实证）。
+// Actora Gateway — ERC-4337 auto-renew 核心逻辑单测（t9，Keel v1 口径）
+// 覆盖续订 cron 的双归属解析 / 指针前移 / 失败护栏暂停 / 资金巡检 / 会话生命周期。
+//
+// 2026-10-22 起会话模型切到 @keelcodes/sdk v1：
+//   · owner enable 走 root 通道（单签名），策略 = validAfter/validUntil + Rule[]；
+//   · ERC-20 一次性授信不再借用 ENABLE-mode 良性调用，改为 enable batch 第二段；
+//   · 撤销 = 两段 batch（uninstallModule validator + hook），无需 invalidateNonce；
+//   · v0 登记行（module_version≠'v1'）无迁移路径 → 扫描层 fatal 暂停。
+//
+// 边界 mock：`lib/aa-keel`（真实实现会读链 + 加载 SDK）与 viem 的 publicClient；
+// 链路编排（aa-session / aa-renewal）与 aa-relay 的提交/重试逻辑均按真实代码执行。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const queryMock = vi.hoisted(() => vi.fn())
-/** 智能账户三类资金 mock（getAccountFunding 链上读取，测试可控；默认全 0 = 资金不足） */
+/** 智能账户资金 mock（getAccountFunding 链上读取，测试可控）。 */
 const fundingMock = vi.hoisted(() => ({ native: 0n, epDeposit: 0n, escrow: 0n }))
-/** 轨 A（ERC-20 计价）用例的 SDK 抓取点 + 预测账户地址（hoisted 供 mock 工厂安全引用） */
-const aaState = vi.hoisted(() => ({
-  benignCall: null as any,
-  sessionCall: null as any,
-  account: '0x2222222222222222222222222222222222222222',
+/** 账户链上状态 mock。 */
+const accountMock = vi.hoisted(() => ({
+  code: '0x60006000' as string, // 已部署
+  hasSession: false, // v1 session validator 残留
+}))
+/** aa-keel 抓取点（断言传参，不做真实编码）。 */
+const keelState = vi.hoisted(() => ({
+  enableCallDataArgs: null as any,
+  enableArgs: null as any,
+  revokeArgs: null as any,
+  sessionOpArgs: null as any,
 }))
 
 vi.mock('../src/lib/db', () => ({
   getPool: () => ({ query: queryMock }),
 }))
 
-// session key 的加密/解密在单测里按恒等处理（真实实现见 lib/crypto；此处只验证接线）
+// session key 的加密/解密在单测里按恒等处理（真实实现见 lib/crypto）
 vi.mock('../src/lib/crypto', () => ({
   encryptApiKey: (v: string) => v,
   decryptApiKey: (v: string) => v,
@@ -52,12 +65,15 @@ vi.mock('../src/config', () => ({
     aaMaxFeePerGasGweiBase: '',
     aaRelay402Retries: 2,
     aaRelay402BackoffSec: 30,
-    // 广播通道：默认 legacy（既有用例按私有 /v1/wallet/session/userops 断言），
+    // 广播通道：默认 legacy（用例按私有 /v1/wallet/session/userops 断言），
     // standard 用例在用例内切换。
     aaBundlerMode: 'legacy' as 'standard' | 'legacy',
     aaBundlerUrl: 'https://keel.test',
     aaBundlerApiKey: 'sk_wallet_test',
     aaDeployerPrivateKey: '',
+    // token paymaster 关闭：续订由智能账户自付 gas
+    aaTokenPaymaster: false,
+    aaTokenPaymasterToken: '',
     // BSC / ETHEREUM 已配 AA 栈（BASE 刻意留空 —— 供「未部署链 → 422」用例）
     aaStackBsc: {
       entryPoint: '0x0000000071727de22e5e9d8baf0edac6f37da032',
@@ -89,17 +105,20 @@ vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))
 
-// L12 撤销 draft 构建会走真实 RPC（getNonce / fee 估算），测试环境 stub 掉
+// 链读：isModuleInstalled（残留判定）/ balanceOf（EP deposit + escrow）/ getCode（部署态）
 vi.mock('viem', async (importOriginal) => {
   const actual = await importOriginal<typeof import('viem')>()
+  const ENTRY_POINT = '0x0000000071727de22e5e9d8baf0edac6f37da032'
   return {
     ...actual,
     createPublicClient: () => ({
       readContract: vi.fn(async (params: any) => {
-        // escrow.balanceOf(account) vs entryPoint.balanceOf(account)
-        if (params?.address === '0x8bf8ffee86f1d4a160f0953eb13bedcbf99eaf9e') return fundingMock.escrow
-        return fundingMock.epDeposit
+        if (params?.functionName === 'isModuleInstalled') return accountMock.hasSession
+        // EntryPoint.balanceOf(account) vs escrow.balanceOf(account)
+        if (String(params?.address).toLowerCase() === ENTRY_POINT) return fundingMock.epDeposit
+        return fundingMock.escrow
       }),
+      getCode: vi.fn(async () => accountMock.code),
       getStorageAt: vi.fn(async () => '0x' + '00'.repeat(32)),
       getBalance: vi.fn(async () => fundingMock.native),
       getGasPrice: vi.fn(async () => 1n),
@@ -108,74 +127,61 @@ vi.mock('viem', async (importOriginal) => {
   }
 })
 
-// @0xinfrax/aa-sdk@0.1.2 buildDisableSessionUserOp：三段批量撤销 draft
-// （execute(BATCH, [disableSession@module, uninstallModule, invalidateNonce(cur+1)])）
-vi.mock('@0xinfrax/aa-sdk', () => ({
-  KernelV3SessionDataBuilder: { disableData: vi.fn(() => '0xbbbb') },
-  MODULE_TYPE_VALIDATOR: 1n,
-  getUserOpHash: vi.fn(() => '0x' + 'ab'.repeat(32)),
-  estimateFeesPerGas: vi.fn(async () => ({ maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })),
-  // ── 轨 A / enable / 续订路径（抓取入参供断言；不实现真实编码） ──
-  PrivateKeySigner: class {
-    constructor(public readonly key: string) {}
-  },
-  encodeKernelFactoryData: vi.fn(() => ({
-    factory: '0x' + 'fa'.repeat(20),
-    factoryData: '0x' + 'fd'.repeat(32),
-  })),
-  predictWithFactoryGetAddress: vi.fn(async () => aaState.account),
-  isAccountDeployed: vi.fn(async () => true),
-  validateSessionCall: vi.fn(() => ({ ok: true })),
-  buildEnableSessionUserOp: vi.fn(async ({ benignCall }) => {
-    aaState.benignCall = benignCall
-    return { digest: '0x' + 'ee'.repeat(32) }
+// Keel v1 适配层：真实实现会读链（getNonce / factory.getAddress）并加载 SDK，
+// 单测只验证「传参形状」与后续编排，这里全部替换为可断言的 stub。
+vi.mock('../src/lib/aa-keel', () => ({
+  estimateKeelFees: vi.fn(async () => ({ maxFeePerGas: 1n, maxPriorityFeePerGas: 1n })),
+  predictAccount: vi.fn(async () => '0x2222222222222222222222222222222222222222'),
+  keelEnableCallData: vi.fn((p: any) => {
+    keelState.enableCallDataArgs = p
+    return '0x' + 'ee'.repeat(32)
   }),
-  buildSessionUserOp: vi.fn(async ({ call }) => {
-    aaState.sessionCall = call
-    return { sender: '0x' + '00'.repeat(20), nonce: 0n, callData: '0x', signature: '0x' }
+  buildOwnerEnable: vi.fn(async (p: any) => {
+    keelState.enableArgs = p
+    return {
+      account: p.account,
+      op: { sender: p.account, nonce: 0n, callData: p.enableCallData, signature: '0x' },
+      userOpHash: '0x' + 'ab'.repeat(32),
+    }
   }),
-  // 标准 Bundler RPC：UserOp → JSON-RPC 字段（bigint 转 hex 由真实 SDK 负责，这里给可序列化形状）
-  userOpToRpc: vi.fn((op: any) => ({
-    sender: op?.sender,
-    nonce: '0x0',
-    callData: op?.callData ?? '0x',
-    callGasLimit: '0x0',
-    verificationGasLimit: '0x0',
-    preVerificationGas: '0x0',
-    maxFeePerGas: '0x0',
-    maxPriorityFeePerGas: '0x0',
-    signature: op?.signature ?? '0x',
+  buildOwnerRevoke: vi.fn(async (p: any) => {
+    keelState.revokeArgs = p
+    return {
+      account: p.account,
+      op: { sender: p.account, nonce: 0n, callData: '0x' + 'cc'.repeat(32), signature: '0x' },
+      userOpHash: '0x' + 'ab'.repeat(32),
+    }
+  }),
+  buildAgentSessionOp: vi.fn(async (p: any) => {
+    keelState.sessionOpArgs = p
+    return { sender: p.account, nonce: 0n, callData: '0x', signature: '0x' }
+  }),
+  normalizeSessionPolicy: vi.fn((p: any) => p),
+  parseOwnerDraft: vi.fn((v: any) => (typeof v === 'string' ? JSON.parse(v) : v)),
+  stringifyOwnerDraft: vi.fn((v: any) =>
+    JSON.stringify(v, (_k: string, val: unknown) => (typeof val === 'bigint' ? val.toString() : val)),
+  ),
+  keelTokenPaymasterFor: vi.fn(() => ({ address: '0x' + '99'.repeat(20), token: '0x' + '88'.repeat(20) })),
+  ERC20_TRANSFER_SELECTOR: '0xa9059cbb',
+  // aa-account 依赖的三个纯配置读取（真实实现加载 SDK）：资金视图只需要 entryPoint
+  keelChainConfigFor: vi.fn(() => ({
+    chainId: 56,
+    rpcUrl: 'https://rpc-bsc.test',
+    entryPoint: '0x0000000071727de22e5e9d8baf0edac6f37da032',
   })),
-  buildDisableSessionUserOp: vi.fn(async ({ account, sessionId, gas }) => ({
-    op: {
-      sender: account,
-      nonce: 0n,
-      callData:
-        '0xe9ae5c53' + // execute(bytes32,bytes)
-        '01' + '00'.repeat(62) + // BATCH execMode（MSB 布局）
-        'f42c859d' + '00'.repeat(62) + // ① disableSession(sessionId)@module
-        'a71763a8' + '00'.repeat(62) + // ② uninstallModule(VALIDATOR, module, …)
-        '1f1b92e3' + '00'.repeat(63) + '01', // ③ invalidateNonce(currentNonce(0)+1=1)
-      callGasLimit: gas?.callGasLimit ?? 0n,
-      verificationGasLimit: gas?.verificationGasLimit ?? 0n,
-      preVerificationGas: gas?.preVerificationGas ?? 0n,
-      maxFeePerGas: gas?.maxFeePerGas ?? 0n,
-      maxPriorityFeePerGas: gas?.maxPriorityFeePerGas ?? 0n,
-      signature: '0x',
-    },
-    userOpHash: '0x' + 'ab'.repeat(32),
-    currentNonce: 0,
-    sessionIdBytes: '0x' + 'dd'.repeat(32),
-  })),
+  keelSessionValidatorFor: vi.fn(() => '0x8bcb3f5d855f5b2a1f1398690daaa7866992bde7'),
+  kernelFactoryData: vi.fn(() => ({ factory: '0xaac5d4240af87249b3f71bc8e4a2cae074a3e419', factoryData: '0x' })),
 }))
 
 import { decodeFunctionData, parseAbi } from 'viem'
+import { privateKeyToAccount } from 'viem/accounts'
 import { resolveCurrentSubscription, resumeAutoRenew, runAutoRenewScan, watchFunding } from '../src/services/aa-renewal'
 import { resolveExistingSessionId } from '../src/services/aa-account'
 import {
+  buildSessionPermissions,
   createAutoRenew,
   disableAutoRenew,
-  enableCallFor,
+  enableExtras,
   erc20ApproveCap,
   isTokenPlan,
   revokeAutoRenew,
@@ -183,7 +189,6 @@ import {
 } from '../src/services/aa-session'
 import {
   AA_KERNEL_VERSION,
-  AA_SESSION_SIG_MODE,
   BundlerRpcError,
   ERC20_APPROVE_SELECTOR,
   SUBSCRIBE_SELECTOR,
@@ -197,6 +202,7 @@ import { config } from '../src/config'
 
 const EOA = '0x1111111111111111111111111111111111111111'
 const ACCOUNT = '0x2222222222222222222222222222222222222222'
+const SESSION_ID = '0x' + 'dd'.repeat(32)
 
 const subRow = (id: number, status: number, over: Record<string, unknown> = {}) => ({
   subscription_id: id,
@@ -216,13 +222,11 @@ function mockQueries(
     newer?: any[]
     fallback?: any[]
     enabled?: any[]
-    /** subscription_plans 行（轨 A 用例：带 pay_token 定价资产） */
+    /** subscription_plans 行（带 pay_token 定价资产） */
     plan?: any[]
-    /** fiat_subscriptions 指针查询（x402 轨道的订阅锚点） */
-    fiatPointer?: any[]
-    /** 方案 A：同 (subscriber, chain) 已启用计划（session 策略聚合输入） */
+    /** 同 (subscriber, chain) 已启用计划（session 策略聚合输入） */
     renewPlans?: any[]
-    /** 方案 A：disable 时同 session 其他活跃计划探测 */
+    /** disable 时同 session 其他活跃计划探测 */
     sharedActive?: any[]
   } = {},
 ) {
@@ -234,12 +238,6 @@ function mockQueries(
     if (sql.includes('FROM aa_auto_renew WHERE renew_status')) return Promise.resolve({ rows: branches.enabled ?? [] })
     if (sql.includes('FROM aa_auto_renew ar')) return Promise.resolve({ rows: branches.renewPlans ?? [] })
     if (sql.includes('SELECT 1 FROM aa_auto_renew')) return Promise.resolve({ rows: branches.sharedActive ?? [] })
-    if (sql.includes('FROM fiat_subscriptions')) {
-      // 更新订阅探测（fs.id > $4）→ 空；指针/按 id 查询 → fiatPointer；回退分支 → 空
-      if (sql.includes('fs.id > $4')) return Promise.resolve({ rows: [] })
-      if (sql.includes('id = $1')) return Promise.resolve({ rows: branches.fiatPointer ?? [] })
-      return Promise.resolve({ rows: [] })
-    }
     if (sql.includes('FROM subscription_plans')) return Promise.resolve({ rows: branches.plan ?? [] })
     return Promise.resolve({ rows: [] })
   })
@@ -270,7 +268,6 @@ describe('resolveCurrentSubscription — 双归属解析 + 指针前移', () => 
   })
 
   it('指针失效（已过期）→ 回退命中智能账户名下的新订阅并前移', async () => {
-    // 续订后旧指针订阅已过期（status=2），新订阅归属智能账户（LOWER(subscriber)=account_address）
     mockQueries({ pointer: [subRow(10, 2)], fallback: [subRow(11, 1)] })
     const r = await resolveCurrentSubscription(EOA, 1, ACCOUNT, 10)
     expect(r?.subscription.subscription_id).toBe(11)
@@ -380,20 +377,11 @@ describe('AA_KERNEL_VERSION — 按链 Kernel v3 实现版本', () => {
   })
 })
 
-describe('AA_SESSION_SIG_MODE — 按链 session 签名契约（配错 → 恒 AA24）', () => {
-  it('BSC / ETH / BASE 自研模块只存 permissionsHash → payload', () => {
-    expect(AA_SESSION_SIG_MODE.bsc).toBe('payload')
-    expect(AA_SESSION_SIG_MODE.ethereum).toBe('payload')
-    expect(AA_SESSION_SIG_MODE.base).toBe('payload')
-  })
-})
-
 describe('getAaChainConfig — 按链 chainConfig 装配', () => {
-  it('BSC / ETH：0.3.1 + payload（网关自建 chainConfig，必须显式带 sessionSigMode）', () => {
+  it('BSC / ETH：0.3.1 + 该链 chainId', () => {
     for (const chain of ['bsc', 'ethereum'] as const) {
       const cfg = getAaChainConfig(chain)
       expect(cfg.kernelVersion).toBe('0.3.1')
-      expect(cfg.sessionSigMode).toBe('payload')
       expect(cfg.chainId).toBe(chain === 'bsc' ? 56 : 1)
     }
   })
@@ -455,7 +443,7 @@ describe('applyFeeCap — 只降不升', () => {
   })
 })
 
-describe('submitUserOp — 402 预扣失败退避重试', () => {
+describe('submitUserOp — 402 预扣失败退避重试（legacy 通道）', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   const okBody = { code: 0, data: { userOpHash: '0x' + 'ab'.repeat(32), status: 'confirmed', receipt: { success: true } } }
@@ -498,6 +486,19 @@ describe('submitUserOp — 标准 Bundler RPC（AA_BUNDLER_MODE=standard）', ()
   })
 
   const HASH = '0x' + 'ab'.repeat(32)
+  /** 完整 UserOp v0.7（userOpToRpc 要求全部 gas 字段非空） */
+  const rpcOp = (over: Record<string, unknown> = {}) => ({
+    sender: ACCOUNT,
+    nonce: 0n,
+    callData: '0xdead',
+    callGasLimit: 800_000n,
+    verificationGasLimit: 600_000n,
+    preVerificationGas: 100_000n,
+    maxFeePerGas: 1n,
+    maxPriorityFeePerGas: 1n,
+    signature: '0xbeef',
+    ...over,
+  })
   const rpcOk = (result: unknown) => ({
     ok: true,
     status: 200,
@@ -510,10 +511,7 @@ describe('submitUserOp — 标准 Bundler RPC（AA_BUNDLER_MODE=standard）', ()
       .mockResolvedValueOnce(rpcOk(HASH))
       .mockResolvedValueOnce(rpcOk({ userOpHash: HASH, success: true, receipt: { status: '0x1' } }))
     vi.stubGlobal('fetch', fetchMock)
-    const r = await submitUserOp(
-      { sender: ACCOUNT, callData: '0xdead', signature: '0xbeef' },
-      { chain: 'bsc', pollIntervalMs: 0 },
-    )
+    const r = await submitUserOp(rpcOp(), { chain: 'bsc', pollIntervalMs: 0 })
     expect(r).toMatchObject({ userOpHash: HASH, status: 'confirmed' })
     const [url, init] = fetchMock.mock.calls[0] as [string, { headers: Record<string, string>; body: string }]
     expect(String(url)).toBe('https://keel.test/v1/bundler/bsc')
@@ -541,10 +539,10 @@ describe('submitUserOp — 标准 Bundler RPC（AA_BUNDLER_MODE=standard）', ()
       }),
     }))
     vi.stubGlobal('fetch', fetchMock)
-    const err = await submitUserOp(
-      { sender: ACCOUNT, callData: '0x', signature: '0x' },
-      { chain: 'bsc', pollIntervalMs: 0 },
-    ).catch((e: unknown) => e)
+    const err = await submitUserOp(rpcOp({ callData: '0x', signature: '0x' }), {
+      chain: 'bsc',
+      pollIntervalMs: 0,
+    }).catch((e: unknown) => e)
     expect(err).toBeInstanceOf(BundlerRpcError)
     expect((err as BundlerRpcError).isInsufficientFunds).toBe(true)
     expect(fetchMock).toHaveBeenCalledTimes(1) // 与 legacy 的 402 退避重试语义相反
@@ -572,31 +570,57 @@ describe('resumeAutoRenew — 暂停恢复', () => {
   })
 })
 
+/** v1 登记行（扫描输入）：策略含 subscribe 规则，模块代际 v1。 */
+const enabledRenewRow = (over: Record<string, unknown> = {}) => ({
+  subscriber: EOA,
+  agent_id: 1,
+  plan_id: 1,
+  chain: 'bsc',
+  rail: 'chain',
+  account_address: ACCOUNT,
+  session_id: SESSION_ID,
+  session_key_enc: 'enc',
+  slot: 0,
+  module_version: 'v1',
+  policy_json: {
+    network: 'evm',
+    sessionId: SESSION_ID,
+    signer: '0x' + 'cc'.repeat(20),
+    validAfter: 0n,
+    validUntil: 9999999999n,
+    permissions: [
+      {
+        targets: ['0x1234567890123456789012345678901234567890'],
+        selectors: [SUBSCRIBE_SELECTOR],
+        valueLimit: 0n,
+      },
+    ],
+  },
+  current_subscription_id: 10,
+  last_renew_at: null,
+  ...over,
+})
+
 describe('runAutoRenewScan — 失败护栏', () => {
   beforeEach(() => queryMock.mockReset())
 
   it('enabled 行无订阅 → fatal 直接暂停（paused_reason 落库）+ 告警，scan 计数不记 failed', async () => {
-    mockQueries({
-      enabled: [
-        {
-          subscriber: EOA,
-          agent_id: 1,
-          plan_id: 1,
-          account_address: ACCOUNT,
-          session_id: '0xdeadbeef',
-          session_key_enc: 'enc',
-          policy_json: '{}',
-          current_subscription_id: 10,
-          last_renew_at: null,
-        },
-      ],
-    })
+    mockQueries({ enabled: [enabledRenewRow()] })
     const r = await runAutoRenewScan()
     expect(r).toEqual({ checked: 1, renewed: 0, failed: 0, alerts: 0 })
     // 应发出 paused 流转（fatal → pauseAutoRenew），reason 作为参数落库
     const pausedCall = queryMock.mock.calls.find((c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes(`renew_status = 'paused'`))
     expect(pausedCall).toBeDefined()
     expect((pausedCall as unknown[])[1]).toContain('no active subscription to renew')
+  })
+
+  it('v0 历史会话（module_version=v0）→ fatal 暂停并提示重新授权，不发起任何 UserOp', async () => {
+    mockQueries({ enabled: [enabledRenewRow({ module_version: 'v0' })] })
+    const r = await runAutoRenewScan()
+    expect(r).toEqual({ checked: 1, renewed: 0, failed: 0, alerts: 0 })
+    const pausedCall = queryMock.mock.calls.find((c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes(`renew_status = 'paused'`))
+    expect(pausedCall).toBeDefined()
+    expect(((pausedCall as unknown[])[1] as string[]).some((v) => String(v).includes('legacy (v0) module'))).toBe(true)
   })
 
   it('无 enabled 行 → 空扫描不执行任何 DB 更新', async () => {
@@ -607,22 +631,7 @@ describe('runAutoRenewScan — 失败护栏', () => {
   })
 
   it('登记行所在链未部署 AA 栈（base）→ fatal 暂停 + failed 计数，不发起任何链上调用', async () => {
-    mockQueries({
-      enabled: [
-        {
-          subscriber: EOA,
-          agent_id: 1,
-          plan_id: 1,
-          chain: 'base',
-          account_address: ACCOUNT,
-          session_id: '0xdeadbeef',
-          session_key_enc: 'enc',
-          policy_json: '{}',
-          current_subscription_id: 10,
-          last_renew_at: null,
-        },
-      ],
-    })
+    mockQueries({ enabled: [enabledRenewRow({ chain: 'base' })] })
     const r = await runAutoRenewScan()
     expect(r).toEqual({ checked: 1, renewed: 0, failed: 1, alerts: 0 })
     // 暂停语句按 (subscriber, agent_id, plan_id, chain) 精确定位该行，不误停别的链
@@ -714,14 +723,14 @@ describe('watchFunding — e4 余额不足提前告警', () => {
 describe('resolveExistingSessionId — L12 残留 session 解析', () => {
   beforeEach(() => queryMock.mockReset())
 
-  it('历史登记行命中 → 直接返回该 session_id（不触发 relay）', async () => {
+  it('登记行命中 → 直接返回该 session_id（不触发 relay）', async () => {
     queryMock.mockImplementation(async (sql: unknown) => ({
-      rows: typeof sql === 'string' && sql.includes('session_id IS NOT NULL') ? [{ session_id: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }] : [],
+      rows: typeof sql === 'string' && sql.includes('session_id IS NOT NULL') ? [{ session_id: SESSION_ID }] : [],
     }))
     const fetchSpy = vi.fn()
     vi.stubGlobal('fetch', fetchSpy)
     const sid = await resolveExistingSessionId(EOA, 1, 1, ACCOUNT)
-    expect(sid).toBe('0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    expect(sid).toBe(SESSION_ID)
     expect(fetchSpy).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
   })
@@ -748,64 +757,194 @@ describe('resolveExistingSessionId — L12 残留 session 解析', () => {
   })
 })
 
-describe('revokeAutoRenew — 链上撤销守卫', () => {
-  beforeEach(() => queryMock.mockReset())
+// ===========================================================================
+// 第二部分：撤销 / 轨 A（ERC-20 一次性授信）/ enable 草稿 / 续订（Keel v1）
+// ===========================================================================
 
-  it('无登记行 → 404（无 session 可撤销）', async () => {
+const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
+const USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7'
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000'
+/** config.subscriptionManagerBsc */
+const SM = '0x1234567890123456789012345678901234567890'
+const APPROVE_ABI = parseAbi(['function approve(address spender, uint256 amount) returns (bool)'])
+const SUBSCRIBE_ABI = parseAbi(['function subscribe(uint256 planId) payable'])
+/** aa-keel stub 恒返回的 userOpHash */
+const HASH = '0x' + 'ab'.repeat(32)
+/** 真实 owner key：撤销签名路径需要能 recover 到 subscriber */
+const OWNER_PK = `0x${'11'.repeat(32)}` as `0x${string}`
+const OWNER = privateKeyToAccount(OWNER_PK)
+
+describe('revokeAutoRenew — 两段撤销上链（Keel v1）', () => {
+  beforeEach(() => {
+    queryMock.mockReset()
+    keelState.revokeArgs = null
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  const revokeRow = (over: Record<string, unknown> = {}) => ({
+    account_address: ACCOUNT,
+    session_id: SESSION_ID,
+    revoke_draft_json: JSON.stringify({
+      account: ACCOUNT,
+      op: { sender: ACCOUNT, nonce: '0', callData: '0xe9ae5c53' + '00'.repeat(32), signature: '0x' },
+      userOpHash: HASH,
+    }),
+    ...over,
+  })
+
+  it('无登记行且无兜底参数 → 404（无 session 可撤销）', async () => {
     queryMock.mockImplementation(async () => ({ rows: [] }))
     const err = await revokeAutoRenew({
       subscriber: EOA,
       agentId: 1,
       planId: 1,
-      disableUserOpHash: '0xcccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+      disableUserOpHash: HASH,
       ownerSignature: '0x' + '11'.repeat(65),
     }).catch((e: Error & { status?: number }) => e)
     expect(err.status).toBe(404)
   })
 
-  it('登记行缺失但调用方回传 accountAddress/sessionId（L12 残留兜底）→ 完整走通撤销上链', async () => {
-    queryMock.mockImplementation(async () => ({ rows: [] }))
+  it('冻结草稿命中 → 原样复用 op，POST /v1/wallet/session/revoke（裸 secp256k1）', async () => {
+    queryMock.mockImplementation(async () => ({ rows: [revokeRow()] }))
+    const signature = await OWNER.sign({ hash: HASH })
     const fetchSpy = vi.fn(async () => ({
       ok: true,
       status: 200,
-      json: async () => ({ code: 0, data: { userOpHash: '0x' + 'ab'.repeat(32), receipt: { success: true, txHash: '0x' + 'cd'.repeat(32) } } }),
-    })) as any
+      json: async () => ({ code: 0, data: { userOpHash: HASH, receipt: { success: true, txHash: '0x' + 'cd'.repeat(32) } } }),
+    }))
     vi.stubGlobal('fetch', fetchSpy)
     const r = await revokeAutoRenew({
-      subscriber: EOA,
+      subscriber: OWNER.address,
       agentId: 1,
       planId: 1,
-      // 与 mock getUserOpHash 返回一致 → 通过哈希一致性校验，进入 relay 广播
-      disableUserOpHash: '0x' + 'ab'.repeat(32),
-      ownerSignature: '0x' + '11'.repeat(65),
-      accountAddress: ACCOUNT,
-      sessionId: '0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd',
+      disableUserOpHash: HASH,
+      ownerSignature: signature,
     })
-    expect(r.revoked).toBe(true)
-    expect(fetchSpy).toHaveBeenCalled()
-    // SDK buildDisableSessionUserOp 以 account/sessionId/gas 构建三段批量撤销 draft
-    const aaSdk = await import('@0xinfrax/aa-sdk')
-    expect(aaSdk.buildDisableSessionUserOp).toHaveBeenCalledWith(
-      expect.objectContaining({ account: ACCOUNT, sessionId: expect.any(String), gas: expect.any(Object) }),
-    )
-    // 对齐 infraX 会话接口：撤销走 POST /v1/wallet/session/revoke（submitSignedOp 统一流程）
+    expect(r).toEqual({ revoked: true, userOpHash: HASH, txHash: '0x' + 'cd'.repeat(32) })
     const [url, init] = fetchSpy.mock.calls[0] as [string, { body: string }]
     expect(String(url)).toContain('/v1/wallet/session/revoke')
     const body = JSON.parse(init.body)
-    expect(body.account).toBe(ACCOUNT)
-    expect(body.owner).toBe(EOA) // 撤销以用户 EOA（session owner）签名提交
-    expect(body.sessionId).toBe('0xdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')
-    expect(body.userOpHash).toBe('0x' + 'ab'.repeat(32))
-    expect(body.signature).toBe('0x' + '11'.repeat(65))
-    expect(body.wait).toBe(true)
-    // 广播的 op.callData = execute(BATCH, abi.encode([disableSession, uninstallModule, invalidateNonce(cur+1)]))
-    expect(body.op.callData.startsWith('0xe9ae5c53')).toBe(true) // execute(bytes32,bytes)
-    expect(body.op.callData).toContain('0100000000000000000000000000000000000000000000000000000000000000') // BATCH execMode
-    expect(body.op.callData).toContain('f42c859d') // disableSession(sessionId)@module —— 三段批量新增（旧 session key 删除）
-    expect(body.op.callData).toContain('a71763a8') // uninstallModule selector
-    expect(body.op.callData).toContain('1f1b92e3') // invalidateNonce selector
-    expect(body.op.callData).toContain('0000000000000000000000000000000000000000000000000000000000000001') // currentNonce(0)+1
-    vi.unstubAllGlobals()
+    expect(body).toMatchObject({
+      account: ACCOUNT,
+      owner: OWNER.address,
+      sessionId: SESSION_ID,
+      userOpHash: HASH,
+      signature,
+      wait: true,
+    })
+    // 冻结草稿原样回传（重建会因 nonce/gas 变化产生不同摘要）
+    expect(body.op.callData).toBe('0xe9ae5c53' + '00'.repeat(32))
+    expect(keelState.revokeArgs).toBeNull()
+  })
+
+  it('无草稿 + EIP-191 签名（recover 不到 owner）→ 重建两段 draft 后走 bundler', async () => {
+    queryMock.mockImplementation(async () => ({ rows: [revokeRow({ revoke_draft_json: null })] }))
+    // personal_sign 产物：relay 的裸 secp256k1 预校验必然失配
+    const signature = await OWNER.signMessage({ message: 'revoke' })
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ code: 0, data: { userOpHash: HASH, status: 'confirmed', receipt: { success: true, txHash: '0x' + 'cd'.repeat(32) } } }),
+    }))
+    vi.stubGlobal('fetch', fetchSpy)
+    const r = await revokeAutoRenew({
+      subscriber: OWNER.address,
+      agentId: 1,
+      planId: 1,
+      disableUserOpHash: HASH,
+      ownerSignature: signature,
+    })
+    expect(r.revoked).toBe(true)
+    // 两段撤销：validator + hook（含 sessionId），root nonce 通道
+    expect(keelState.revokeArgs).toMatchObject({ account: ACCOUNT, slot: 0, sessionId: SESSION_ID, chain: 'bsc' })
+    const [url, init] = fetchSpy.mock.calls[0] as [string, { body: string }]
+    expect(String(url)).toContain('/v1/wallet/session/userops')
+    expect(String(url)).not.toContain('/revoke')
+    expect(JSON.parse(init.body).op.signature).toBe(signature)
+  })
+
+  it('无草稿且重建摘要与用户签名的 hash 不一致 → 409（状态已变，要求重试 enable）', async () => {
+    queryMock.mockImplementation(async () => ({ rows: [revokeRow({ revoke_draft_json: null })] }))
+    const err = await revokeAutoRenew({
+      subscriber: OWNER.address,
+      agentId: 1,
+      planId: 1,
+      disableUserOpHash: '0x' + 'ff'.repeat(32),
+      ownerSignature: await OWNER.sign({ hash: HASH }),
+    }).catch((e: Error & { status?: number }) => e)
+    expect(err.status).toBe(409)
+    expect(keelState.revokeArgs).toMatchObject({ sessionId: SESSION_ID })
+  })
+})
+
+describe('方案 A — disable：共享 session 仍被其他计划使用时不得撤销链上 session', () => {
+  beforeEach(() => {
+    queryMock.mockReset()
+    keelState.revokeArgs = null
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('同 session 仍有 enabled 计划 → 只本地停用，不构造撤销 draft', async () => {
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (typeof sql !== 'string') return { rows: [] }
+      if (sql.includes('SELECT account_address, session_id FROM aa_auto_renew')) {
+        return { rows: [{ account_address: ACCOUNT, session_id: SESSION_ID }] }
+      }
+      if (sql.includes('SELECT 1 FROM aa_auto_renew')) return { rows: [{ ok: 1 }] }
+      return { rows: [] }
+    })
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+    const r = await disableAutoRenew({ subscriber: EOA, agentId: 1, planId: 2, chain: 'bsc' })
+    expect(r).toMatchObject({ sessionId: SESSION_ID, accountAddress: ACCOUNT })
+    expect(r.disableUserOpHash).toBeUndefined()
+    expect(fetchSpy).not.toHaveBeenCalled() // 撤销会把其他计划的自动续订一起废掉
+    expect(keelState.revokeArgs).toBeNull()
+  })
+
+  it('最后一条计划停用 → 冻结 relay /disable 返回的撤销草稿（revoke 必须原样回传）', async () => {
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (typeof sql !== 'string') return { rows: [] }
+      if (sql.includes('SELECT account_address, session_id FROM aa_auto_renew')) {
+        return { rows: [{ account_address: ACCOUNT, session_id: SESSION_ID }] }
+      }
+      return { rows: [] }
+    })
+    const DRAFT_HASH = '0x' + 'ef'.repeat(32)
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        code: 0,
+        data: {
+          disableCallData: '0xe9ae5c53',
+          draft: { op: { sender: ACCOUNT, nonce: '3', callData: '0xe9ae5c53', signature: '0x' }, userOpHash: DRAFT_HASH },
+        },
+      }),
+    }))
+    vi.stubGlobal('fetch', fetchSpy)
+    const r = await disableAutoRenew({ subscriber: EOA, agentId: 1, planId: 1, chain: 'bsc' })
+    expect(r.disableUserOpHash).toBe(DRAFT_HASH)
+    expect(r.disableCallData).toBe('0xe9ae5c53')
+    const draftWrite = queryMock.mock.calls.find(
+      (c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes('revoke_draft_json = $5::jsonb'),
+    )
+    expect(draftWrite).toBeDefined()
+    expect(String((draftWrite as unknown[])[1]?.[4])).toContain(DRAFT_HASH)
+  })
+
+  it('relay 未回 draft → 本地构造两段撤销 draft 兜底', async () => {
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (typeof sql !== 'string') return { rows: [] }
+      if (sql.includes('SELECT account_address, session_id FROM aa_auto_renew')) {
+        return { rows: [{ account_address: ACCOUNT, session_id: SESSION_ID }] }
+      }
+      return { rows: [] }
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ code: 0, data: {} }) })) as any)
+    const r = await disableAutoRenew({ subscriber: EOA, agentId: 1, planId: 1, chain: 'bsc' })
+    expect(r.disableUserOpHash).toBe(HASH)
+    expect(keelState.revokeArgs).toMatchObject({ account: ACCOUNT, slot: 0, sessionId: SESSION_ID, chain: 'bsc' })
   })
 })
 
@@ -813,14 +952,15 @@ describe('revokeAutoRenew — 链上撤销守卫', () => {
 // 轨 A — ERC-20 计价订阅（USDC/USDT）：一次性授信 approve + 合约 pull 续订
 // ===========================================================================
 // 三条链路事实（见 aa-session 头注）：合约是 pull（先授信才能 subscribe）、session key
-// 不能调 transferFrom（只能 approve）、SDK 只支持单笔 call（无法同笔 approve+subscribe）
-// ⇒ 形态只能是「enable 时一次性 approve(price × N)，续订期单笔 subscribe 且 value = 0」。
-const USDC = '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'
-const ZERO_ADDR = '0x0000000000000000000000000000000000000000'
-/** config.subscriptionManagerBsc */
-const SM = '0x1234567890123456789012345678901234567890'
-const APPROVE_ABI = parseAbi(['function approve(address spender, uint256 amount) returns (bool)'])
-const SUBSCRIBE_ABI_T = parseAbi(['function subscribe(uint256 planId) payable'])
+// 不能调 transferFrom（只能 approve）、v1 的 enable 没有 ENABLE-mode 良性调用位置
+// ⇒ 形态只能是「enable 那笔 batch 的第二段一次性 approve(price × N)，续订期单笔
+// subscribe 且 value = 0」。
+const renewPlan = (planId: number, priceWei: bigint, payToken: string | null) => ({
+  planId,
+  priceWei,
+  payToken,
+  rail: 'chain' as const,
+})
 
 describe('轨 A — isTokenPlan / erc20ApproveCap', () => {
   afterEach(() => {
@@ -849,34 +989,103 @@ describe('轨 A — isTokenPlan / erc20ApproveCap', () => {
   })
 })
 
-describe('轨 A — enableCallFor：ENABLE-mode 那笔唯一调用', () => {
-  it('原生币计划 → SubscriptionManager.owner()（历史口径不变）', () => {
-    const c = enableCallFor('bsc', ZERO_ADDR, 1_000_000n)
-    expect(c.target.toLowerCase()).toBe(SM)
-    expect(c.value).toBe(0n)
-    expect(c.data).toBe('0x8da5cb5b') // owner() selector
+describe('轨 A — buildSessionPermissions（聚合策略）', () => {
+  it('原生币计划 → 单条 subscribe 权限（valueLimit = 单价，dailyLimit = 合计）', () => {
+    const perms = buildSessionPermissions('bsc', [renewPlan(1, 1_000_000_000_000_000n, ZERO_ADDR)])
+    expect(perms).toHaveLength(1)
+    expect(perms[0]).toMatchObject({
+      targets: [SM],
+      selectors: [SUBSCRIBE_SELECTOR],
+      valueLimit: 1_000_000_000_000_000n,
+      dailyLimit: 1_000_000_000_000_000n,
+      countLimit: 366,
+    })
   })
 
-  it('ERC-20 计划 → token.approve(SM, price × N)（一次性授信）', () => {
-    const c = enableCallFor('bsc', USDC, 1_000_000n)
-    expect(c.target).toBe(USDC.toLowerCase()) // 调用目标必须是 token 合约本身，否则 tokenLimits 不生效
-    expect(c.value).toBe(0n)
-    const { functionName, args } = decodeFunctionData({ abi: APPROVE_ABI, data: c.data })
+  it('ERC-20 计划 → approve 权限（tokenLimits 卡额度）+ subscribe 权限（valueLimit = 1 wei）', () => {
+    const perms = buildSessionPermissions('bsc', [renewPlan(1, 1_000_000n, USDC)])
+    expect(perms[0]).toMatchObject({
+      targets: [USDC.toLowerCase()],
+      selectors: [ERC20_APPROVE_SELECTOR],
+      valueLimit: 1n, // SDK 约定 0 = 不限，故用 1 wei 表达「必须为 0」
+      countLimit: 1,
+      dailyLimit: 0n,
+      tokenLimits: [{ token: USDC.toLowerCase(), maxPerTx: 366_000_000n, maxDaily: 366_000_000n }],
+    })
+    expect(perms[1]).toMatchObject({
+      targets: [SM],
+      selectors: [SUBSCRIBE_SELECTOR],
+      valueLimit: 1n, // 合约对 ERC-20 强制 msg.value == 0
+      countLimit: 366,
+      dailyLimit: 0n,
+    })
+    expect(perms[1].tokenLimits).toBeUndefined()
+  })
+
+  it('原生币 + ERC-20 混合：subscribe 取最高原生单价 / 原生日限合计，另加一条 approve', () => {
+    const perms = buildSessionPermissions('bsc', [
+      renewPlan(1, 2_000_000_000_000_000n, ZERO_ADDR),
+      renewPlan(2, 1_000_000n, USDC),
+    ])
+    expect(perms).toHaveLength(2)
+    expect(perms[0].tokenLimits).toEqual([
+      { token: USDC.toLowerCase(), maxPerTx: 366_000_000n, maxDaily: 366_000_000n },
+    ])
+    expect(perms[1]).toMatchObject({
+      targets: [SM],
+      valueLimit: 2_000_000_000_000_000n,
+      dailyLimit: 2_000_000_000_000_000n, // 只累计原生币计划
+      countLimit: 732,
+    })
+  })
+
+  it('同一链出现第二个 ERC-20 token（一笔 approve 无法预授信两个）→ 422', () => {
+    const err = (() => {
+      try {
+        buildSessionPermissions('bsc', [
+          renewPlan(1, 1_000_000n, USDC),
+          renewPlan(2, 1_000_000n, USDT),
+        ])
+      } catch (e) {
+        return e as Error & { status?: number }
+      }
+      throw new Error('should have thrown')
+    })()
+    expect(err.status).toBe(422)
+    expect(err.message).toContain('only one ERC-20 token')
+  })
+})
+
+describe('轨 A — enableExtras（enable batch 第二段 approve）', () => {
+  it('原生币计划 → 无追加调用（只有 installModule）', () => {
+    expect(enableExtras('bsc', [renewPlan(1, 1_000_000_000_000_000n, ZERO_ADDR)])).toEqual([])
+  })
+
+  it('ERC-20 计划 → token.approve(SM, 单价 × 最大续订次数)', () => {
+    const [call] = enableExtras('bsc', [renewPlan(1, 1_000_000n, USDC)])
+    expect(call.target).toBe(USDC.toLowerCase()) // 目标必须是 token 合约，否则 tokenLimits 不生效
+    expect(call.value).toBe(0n)
+    const { functionName, args } = decodeFunctionData({ abi: APPROVE_ABI, data: call.data })
     expect(functionName).toBe('approve')
     expect(String(args[0]).toLowerCase()).toBe(SM)
     expect(args[1]).toBe(366_000_000n)
   })
 
-  it('同一入参 → 同一 callData（enable 与 confirm 必须逐字节一致，否则 digest 409）', () => {
-    expect(enableCallFor('bsc', USDC, 5n).data).toBe(enableCallFor('bsc', USDC, 5n).data)
+  it('同 token 多计划 → 额度 = Σ(price × 最大续订次数)；同入参逐字节一致', () => {
+    const plans = [renewPlan(1, 1_000_000n, USDC), renewPlan(2, 2_000_000n, USDC)]
+    const [call] = enableExtras('bsc', plans)
+    expect(decodeFunctionData({ abi: APPROVE_ABI, data: call.data }).args[1]).toBe(1_098_000_000n)
+    expect(enableExtras('bsc', plans)[0].data).toBe(call.data)
   })
 })
 
-describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
+describe('createAutoRenew — v1 enable 草稿（root 通道 + 可选 factory）', () => {
   beforeEach(() => {
     queryMock.mockReset()
-    aaState.benignCall = null
-    // hasOnChainSession 走 readContract（viem mock 返回 epDeposit）→ 0n 表示链上无残留
+    keelState.enableArgs = null
+    keelState.enableCallDataArgs = null
+    accountMock.code = '0x60006000' // 已部署
+    accountMock.hasSession = false
     fundingMock.native = 0n
     fundingMock.epDeposit = 0n
     fundingMock.escrow = 0n
@@ -894,7 +1103,7 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
           code: 0,
           data: {
             accountAddress: ACCOUNT,
-            sessionId: '0x' + 'dd'.repeat(32),
+            sessionId: SESSION_ID,
             signer: req.signer,
             sessionKey: null,
             keyCustody: 'client',
@@ -906,10 +1115,19 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
     return spy
   }
 
-  it('chain 轨道 ERC-20 计划 → approve 权限（含 tokenLimits）+ subscribe 权限；benignCall = approve', async () => {
+  const planRow = (over: Record<string, unknown> = {}) => ({
+    plan_id: 1,
+    agent_id: 1,
+    price: '1000000',
+    active: true,
+    pay_token: USDC,
+    ...over,
+  })
+
+  it('ERC-20 计划 → approve 权限 + subscribe 权限；enable 同笔追加 approve（batch 第二段）', async () => {
     mockQueries({
       pointer: [subRow(10, 1, { amount_wei: '1000000', subscriber: EOA })],
-      plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+      plan: [planRow()],
     })
     const fetchSpy = sessionFetch()
     const r = await createAutoRenew({
@@ -920,33 +1138,38 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planPriceWei: '1000000',
       chain: 'bsc',
     })
-    expect(r.digest).toBe('0x' + 'ee'.repeat(32))
-    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
+    expect(r).toMatchObject({ accountAddress: ACCOUNT, accountDeployed: true, sessionId: SESSION_ID, digest: HASH })
+    const body = JSON.parse((fetchSpy.mock.calls[0] as unknown as [string, { body: string }])[1].body)
+    expect(body).toMatchObject({ product: 'actora-auto-renew', owner: EOA, chain: 'bsc' })
     // ① 一次性授信：approve 一笔，金额受 tokenLimits 卡住
-    expect(permissions[0].targets).toEqual([USDC.toLowerCase()])
-    expect(permissions[0].selectors).toEqual([ERC20_APPROVE_SELECTOR])
-    expect(permissions[0].countLimit).toBe(1)
-    expect(permissions[0].tokenLimits).toEqual([
-      { token: USDC.toLowerCase(), maxPerTx: '366000000', maxDaily: '366000000' },
-    ])
-    // ② 续订：subscribe(planId)，不得带原生币（合约 require(msg.value == 0)）
-    expect(permissions[1].targets).toEqual([SM])
-    expect(permissions[1].selectors).toEqual([SUBSCRIBE_SELECTOR])
-    expect(permissions[1].valueLimit).toBe('1')
-    expect(permissions[1].countLimit).toBe(366)
-    // ENABLE-mode 执行的那一笔 = approve(SM, price × N)
-    expect(aaState.benignCall.target).toBe(USDC.toLowerCase())
-    expect(decodeFunctionData({ abi: APPROVE_ABI, data: aaState.benignCall.data }).args[1]).toBe(366_000_000n)
-    // ④ session key 自持：走 canonical 路径，且只传 signer 地址（私钥不出网关）
-    const [reqUrl, reqInit] = fetchSpy.mock.calls[0] as [string, { body: string }]
-    expect(String(reqUrl)).toContain('/v1/wallet/session')
-    expect(JSON.parse(reqInit.body).signer).toMatch(/^0x[0-9a-fA-F]{40}$/)
+    expect(body.permissions[0]).toMatchObject({
+      targets: [USDC.toLowerCase()],
+      selectors: [ERC20_APPROVE_SELECTOR],
+      countLimit: 1,
+      tokenLimits: [{ token: USDC.toLowerCase(), maxPerTx: '366000000', maxDaily: '366000000' }],
+    })
+    // ② 续订：subscribe(planId)，不得带原生币
+    expect(body.permissions[1]).toMatchObject({
+      targets: [SM],
+      selectors: [SUBSCRIBE_SELECTOR],
+      valueLimit: '1',
+      countLimit: 366,
+    })
+    // ③ enable callData 由本地编码（relay 的 callData 只有 installModule 一段）
+    expect(keelState.enableCallDataArgs.extra).toHaveLength(1)
+    expect(decodeFunctionData({ abi: APPROVE_ABI, data: keelState.enableCallDataArgs.extra[0].data }).args[1]).toBe(
+      366_000_000n,
+    )
+    expect(keelState.enableArgs).toMatchObject({ chain: 'bsc', owner: EOA, account: ACCOUNT, slot: 0 })
+    expect(keelState.enableArgs.deploy).toBeUndefined()
+    // ④ session key 自持：只传 signer 地址（私钥不出网关）
+    expect(body.signer).toMatch(/^0x[0-9a-fA-F]{40}$/)
   })
 
-  it('chain 轨道原生币计划 → 策略保持历史两条权限（owner() 良性调用）', async () => {
+  it('原生币计划 → 只有 subscribe 权限，enable 无追加调用', async () => {
     mockQueries({
       pointer: [subRow(10, 1, { subscriber: EOA })],
-      plan: [{ plan_id: 1, agent_id: 1, price: '1000000000000000', active: true, pay_token: ZERO_ADDR }],
+      plan: [planRow({ price: '1000000000000000', pay_token: ZERO_ADDR })],
     })
     const fetchSpy = sessionFetch()
     await createAutoRenew({
@@ -957,39 +1180,43 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planPriceWei: '1000000000000000',
       chain: 'bsc',
     })
-    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
-    expect(permissions[0].selectors).toEqual([SUBSCRIBE_SELECTOR])
-    expect(permissions[0].valueLimit).toBe('1000000000000000')
-    expect(permissions[0].tokenLimits).toBeUndefined()
-    expect(permissions[1].selectors).toEqual(['0x8da5cb5b'])
-    expect(aaState.benignCall.data).toBe('0x8da5cb5b')
+    const body = JSON.parse((fetchSpy.mock.calls[0] as unknown as [string, { body: string }])[1].body)
+    expect(body.permissions).toHaveLength(1)
+    expect(body.permissions[0]).toMatchObject({
+      targets: [SM],
+      selectors: [SUBSCRIBE_SELECTOR],
+      valueLimit: '1000000000000000',
+      countLimit: 366,
+    })
+    expect(body.permissions[0].tokenLimits).toBeUndefined()
+    expect(keelState.enableCallDataArgs.extra).toBeUndefined()
   })
 
-  it('x402 轨道 + ERC-20 计划 → 422（escrow 只收原生币，绝不按错误资产扣款）', async () => {
+  it('账户未部署且未配 deployer → enable op 自带 factory（deploy: true）', async () => {
+    accountMock.code = '0x'
     mockQueries({
-      fiatPointer: [{ id: 10, subscriber: EOA, agent_id: 1, plan_id: 1, status: 'active' }],
-      plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+      pointer: [subRow(10, 1, { subscriber: EOA })],
+      plan: [planRow({ price: '1000000000000000', pay_token: ZERO_ADDR })],
     })
-    const fetchSpy = sessionFetch()
-    const err = await createAutoRenew({
+    sessionFetch()
+    const r = await createAutoRenew({
       subscriber: EOA,
       agentId: 1,
       planId: 1,
       subscriptionId: 10,
-      rail: 'x402',
+      planPriceWei: '1000000000000000',
       chain: 'bsc',
-    }).catch((e: Error & { status?: number }) => e)
-    expect(err.status).toBe(422)
-    expect(err.message).toContain('only supported on the chain rail')
-    expect(fetchSpy).not.toHaveBeenCalled() // 未创建 session、未产生任何链上副作用
+    })
+    expect(r.accountDeployed).toBe(false)
+    expect(keelState.enableArgs.deploy).toBe(true)
   })
 
   it('方案 A — 同链已有原生币计划：单条 subscribe 权限按最高单价 / 合计日限聚合', async () => {
     mockQueries({
       pointer: [subRow(10, 1, { amount_wei: '1000000000000000', subscriber: EOA })],
-      plan: [{ plan_id: 2, agent_id: 1, price: '1000000000000000', active: true, pay_token: ZERO_ADDR }],
+      plan: [planRow({ plan_id: 2, price: '1000000000000000', pay_token: ZERO_ADDR })],
       // 已启用的另一个计划（价格更高）：必须并入同一个 session 的策略
-      renewPlans: [{ plan_id: 1, rail: 'chain', price: '2000000000000000', pay_token: ZERO_ADDR }],
+      renewPlans: [{ plan_id: 1, price: '2000000000000000', pay_token: ZERO_ADDR }],
     })
     const fetchSpy = sessionFetch()
     await createAutoRenew({
@@ -1000,24 +1227,21 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planPriceWei: '1000000000000000',
       chain: 'bsc',
     })
-    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
-    expect(permissions).toHaveLength(2)
-    expect(permissions[0]).toMatchObject({
+    const body = JSON.parse((fetchSpy.mock.calls[0] as unknown as [string, { body: string }])[1].body)
+    expect(body.permissions).toHaveLength(1)
+    expect(body.permissions[0]).toMatchObject({
       targets: [SM],
-      selectors: [SUBSCRIBE_SELECTOR],
       valueLimit: '2000000000000000', // 单笔 = 最高单价
       dailyLimit: '3000000000000000', // 每天可续订全部计划
       countLimit: 732, // 366 × 2 个计划
     })
-    expect(permissions[1].selectors).toEqual(['0x8da5cb5b'])
-    expect(aaState.benignCall.data).toBe('0x8da5cb5b')
   })
 
   it('方案 A — 同 token 多计划：一次性授信额度 = Σ(price × 最大续订次数)', async () => {
     mockQueries({
       pointer: [subRow(10, 1, { amount_wei: '1000000', subscriber: EOA })],
-      plan: [{ plan_id: 2, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
-      renewPlans: [{ plan_id: 1, rail: 'chain', price: '2000000', pay_token: USDC }],
+      plan: [planRow({ plan_id: 2, price: '1000000', pay_token: USDC })],
+      renewPlans: [{ plan_id: 1, price: '2000000', pay_token: USDC }],
     })
     const fetchSpy = sessionFetch()
     await createAutoRenew({
@@ -1028,21 +1252,21 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       planPriceWei: '1000000',
       chain: 'bsc',
     })
-    const permissions = JSON.parse((fetchSpy.mock.calls[0] as any)[1].body).permissions
-    expect(permissions[0].tokenLimits).toEqual([
+    const body = JSON.parse((fetchSpy.mock.calls[0] as unknown as [string, { body: string }])[1].body)
+    expect(body.permissions[0].tokenLimits).toEqual([
       { token: USDC.toLowerCase(), maxPerTx: '1098000000', maxDaily: '1098000000' },
     ])
-    expect(permissions[0].countLimit).toBe(1)
-    expect(permissions[1].countLimit).toBe(732)
-    expect(decodeFunctionData({ abi: APPROVE_ABI, data: aaState.benignCall.data }).args[1]).toBe(1_098_000_000n)
+    expect(body.permissions[1].countLimit).toBe(732)
+    expect(decodeFunctionData({ abi: APPROVE_ABI, data: keelState.enableCallDataArgs.extra[0].data }).args[1]).toBe(
+      1_098_000_000n,
+    )
   })
 
-  it('方案 A — 同链出现第二个 ERC-20 token（一笔良性调用无法预授信两个）→ 422', async () => {
-    const USDT = '0xdAC17F958D2ee523a2206206994597C13D831ec7'
+  it('方案 A — 同链第二个 ERC-20 token → 422，且不创建 session', async () => {
     mockQueries({
       pointer: [subRow(10, 1, { amount_wei: '1000000', subscriber: EOA })],
-      plan: [{ plan_id: 2, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
-      renewPlans: [{ plan_id: 1, rail: 'chain', price: '1000000', pay_token: USDT }],
+      plan: [planRow({ plan_id: 2, price: '1000000', pay_token: USDC })],
+      renewPlans: [{ plan_id: 1, price: '1000000', pay_token: USDT }],
     })
     const fetchSpy = sessionFetch()
     const err = await createAutoRenew({
@@ -1054,57 +1278,72 @@ describe('轨 A — createAutoRenew：session 策略与授信调用', () => {
       chain: 'bsc',
     }).catch((e: Error & { status?: number }) => e)
     expect(err.status).toBe(422)
-    expect(err.message).toContain('only one ERC-20 token')
     expect(fetchSpy).not.toHaveBeenCalled()
   })
-})
 
-describe('方案 A — disable：共享 session 仍被其他计划使用时不得撤销链上 session', () => {
-  beforeEach(() => queryMock.mockReset())
-
-  it('同 session 仍有 enabled 计划 → 只本地停用，不构造撤销 draft', async () => {
+  it('L12 自愈 — 链上残留 v1 session → 返回撤销 draft（不生成 enable digest）', async () => {
+    accountMock.hasSession = true
     queryMock.mockImplementation(async (sql: unknown) => {
       if (typeof sql !== 'string') return { rows: [] }
-      if (sql.includes('SELECT account_address, session_id FROM aa_auto_renew')) {
-        return { rows: [{ account_address: ACCOUNT, session_id: '0x' + 'dd'.repeat(32) }] }
+      if (sql.includes('FROM chain_subscriptions WHERE subscription_id = $1')) {
+        return { rows: [subRow(10, 1, { subscriber: EOA })] }
       }
-      if (sql.includes('SELECT 1 FROM aa_auto_renew')) return { rows: [{ ok: 1 }] }
+      if (sql.includes('FROM subscription_plans')) {
+        return { rows: [planRow({ price: '1000000000000000', pay_token: ZERO_ADDR })] }
+      }
+      if (sql.includes('SELECT session_id FROM aa_auto_renew')) return { rows: [{ session_id: SESSION_ID }] }
       return { rows: [] }
     })
-    const fetchSpy = vi.fn()
-    vi.stubGlobal('fetch', fetchSpy)
-    const r = await disableAutoRenew({ subscriber: EOA, agentId: 1, planId: 2, chain: 'bsc' })
-    expect(r.sessionId).toBe('0x' + 'dd'.repeat(32))
-    expect(r.disableUserOpHash).toBeUndefined()
-    expect(fetchSpy).not.toHaveBeenCalled()
-    vi.unstubAllGlobals()
+    sessionFetch()
+    const r = await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 1,
+      subscriptionId: 10,
+      planPriceWei: '1000000000000000',
+      chain: 'bsc',
+    })
+    expect(r).toMatchObject({
+      needsSessionRevoke: true,
+      accountAddress: ACCOUNT,
+      disableSessionId: SESSION_ID,
+      disableUserOpHash: HASH,
+      digest: '',
+    })
+    expect(keelState.revokeArgs).toMatchObject({ account: ACCOUNT, slot: 0, sessionId: SESSION_ID, chain: 'bsc' })
+    // 撤销必须发生在 enable digest 生成之前（root 通道会推进 nonce）
+    expect(keelState.enableArgs).toBeNull()
+  })
+
+  it('L12 — 链上残留但解析不到 sessionId → 409（交人工处理）', async () => {
+    accountMock.hasSession = true
+    queryMock.mockImplementation(async (sql: unknown) => {
+      if (typeof sql !== 'string') return { rows: [] }
+      if (sql.includes('FROM chain_subscriptions WHERE subscription_id = $1')) {
+        return { rows: [subRow(10, 1, { subscriber: EOA })] }
+      }
+      if (sql.includes('FROM subscription_plans')) {
+        return { rows: [planRow({ price: '1000000000000000', pay_token: ZERO_ADDR })] }
+      }
+      return { rows: [] }
+    })
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ code: 0, data: [] }) })) as any)
+    const err = await createAutoRenew({
+      subscriber: EOA,
+      agentId: 1,
+      planId: 1,
+      subscriptionId: 10,
+      planPriceWei: '1000000000000000',
+      chain: 'bsc',
+    }).catch((e: Error & { status?: number }) => e)
+    expect(err.status).toBe(409)
+    expect(keelState.enableArgs).toBeNull()
   })
 })
 
-describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pull）', () => {
-  const POLICY_JSON = JSON.stringify({
-    network: 'evm',
-    sessionId: '0x' + 'dd'.repeat(32),
-    signer: '0x' + 'cc'.repeat(20),
-    validAfter: '0',
-    validUntil: '9999999999',
-    permissions: [],
-  })
+describe('轨 A — 续订（session key 单笔 subscribe）', () => {
   const expiresSoon = () => Math.floor(Date.now() / 1000) + 6 * 3600 // 已进入续订窗口
-  const enabledRow = (rail: string) => ({
-    subscriber: EOA,
-    agent_id: 1,
-    plan_id: 1,
-    chain: 'bsc',
-    rail,
-    account_address: ACCOUNT,
-    session_id: '0x' + 'dd'.repeat(32),
-    session_key_enc: 'enc',
-    policy_json: POLICY_JSON,
-    current_subscription_id: 10,
-    current_fiat_subscription_id: 10,
-    last_renew_at: null,
-  })
+
   const confirmedFetch = () => {
     const spy = vi.fn(async () => ({
       ok: true,
@@ -1112,7 +1351,7 @@ describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pu
       json: async () => ({
         code: 0,
         data: {
-          userOpHash: '0x' + 'ab'.repeat(32),
+          userOpHash: HASH,
           status: 'confirmed',
           receipt: { success: true, txHash: '0x' + 'cd'.repeat(32) },
         },
@@ -1124,7 +1363,9 @@ describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pu
 
   beforeEach(() => {
     queryMock.mockReset()
-    aaState.sessionCall = null
+    keelState.sessionOpArgs = null
+    accountMock.code = '0x60006000'
+    accountMock.hasSession = false
     fundingMock.native = 10n ** 16n
     fundingMock.epDeposit = 10n ** 16n
     fundingMock.escrow = 10n ** 16n
@@ -1133,62 +1374,61 @@ describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pu
 
   it('ERC-20 计划 → call.value = 0n（带原生币会被合约 revert），data = subscribe(planId)', async () => {
     mockQueries({
-      enabled: [enabledRow('chain')],
+      enabled: [enabledRenewRow()],
       pointer: [subRow(10, 1, { expires_at: expiresSoon(), amount_wei: '1000000' })],
-      plan: [{ price: '1000000', period: 'month', active: true, pay_token: USDC }],
+      plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
     })
     confirmedFetch()
     const r = await runAutoRenewScan()
     expect(r).toEqual({ checked: 1, renewed: 1, failed: 0, alerts: 0 })
-    expect(aaState.sessionCall.target.toLowerCase()).toBe(SM)
-    expect(aaState.sessionCall.value).toBe(0n) // 关键：不是一期价格
-    expect(decodeFunctionData({ abi: SUBSCRIBE_ABI_T, data: aaState.sessionCall.data }).args[0]).toBe(1n)
+    expect(keelState.sessionOpArgs.call.target.toLowerCase()).toBe(SM)
+    expect(keelState.sessionOpArgs.call.value).toBe(0n) // 关键：不是一期价格
+    expect(decodeFunctionData({ abi: SUBSCRIBE_ABI, data: keelState.sessionOpArgs.call.data }).args[0]).toBe(1n)
+    // 策略必须与 enable 时逐字节一致（链上 commitment），slot 取登记行
+    expect(keelState.sessionOpArgs.slot).toBe(0)
+    expect(keelState.sessionOpArgs.policy).toEqual(enabledRenewRow().policy_json)
   })
 
   it('原生币计划 → call.value = 一期价格（回归：行为不变）', async () => {
     mockQueries({
-      enabled: [enabledRow('chain')],
+      enabled: [enabledRenewRow()],
       pointer: [subRow(10, 1, { expires_at: expiresSoon() })],
-      plan: [{ price: '1000000000000000', period: 'month', active: true, pay_token: ZERO_ADDR }],
+      plan: [{ plan_id: 1, agent_id: 1, price: '1000000000000000', active: true, pay_token: ZERO_ADDR }],
     })
     confirmedFetch()
     const r = await runAutoRenewScan()
     expect(r.renewed).toBe(1)
-    expect(aaState.sessionCall.value).toBe(1_000_000_000_000_000n)
+    expect(keelState.sessionOpArgs.call.value).toBe(1_000_000_000_000_000n)
   })
 
-  it('x402 轨道 + ERC-20 计划 → 防御性 fatal 暂停，不发起任何 UserOp', async () => {
-    mockQueries({
-      enabled: [enabledRow('x402')],
-      fiatPointer: [
-        { subscription_id: 10, status: 'active', expires_at: expiresSoon(), amount_wei: '1000000' },
-      ],
-      plan: [{ price: '1000000', period: 'month', active: true, pay_token: USDC }],
-    })
-    confirmedFetch()
+  it('x402 历史登记 → fatal 暂停（轨道已下线），不发起任何 UserOp', async () => {
+    mockQueries({ enabled: [enabledRenewRow({ rail: 'x402' })] })
+    const fetchSpy = confirmedFetch()
     const r = await runAutoRenewScan()
-    expect(r).toEqual({ checked: 1, renewed: 0, failed: 0, alerts: 0 })
-    expect(aaState.sessionCall).toBeNull() // 未构造/提交 UserOp
+    expect(r).toEqual({ checked: 1, renewed: 0, failed: 1, alerts: 0 })
+    expect(keelState.sessionOpArgs).toBeNull()
+    expect(fetchSpy).not.toHaveBeenCalled()
     const paused = queryMock.mock.calls.find(
       (c: unknown[]) => typeof c[0] === 'string' && (c[0] as string).includes(`renew_status = 'paused'`),
     )
     expect(paused).toBeDefined()
-    const params = (paused as unknown[])[1] as string[]
-    expect(params.some((v) => String(v).includes('ERC-20 priced plans are only supported on the chain rail'))).toBe(true)
+    expect(((paused as unknown[])[1] as string[]).some((v) => String(v).includes('x402 auto-renew rail has been discontinued'))).toBe(true)
   })
 
   it('资金不足 → 挂起 awaiting_gas（不计失败、不暂停），不发起 UserOp', async () => {
     mockQueries({
-      enabled: [enabledRow('chain')],
+      enabled: [enabledRenewRow()],
       pointer: [subRow(10, 1, { expires_at: expiresSoon(), amount_wei: '1000000' })],
-      plan: [{ price: '1000000', period: 'month', active: true, pay_token: USDC }],
+      plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
     })
     fundingMock.native = 0n
     fundingMock.epDeposit = 0n
     fundingMock.escrow = 0n
+    const fetchSpy = confirmedFetch()
     const r = await runAutoRenewScan()
     expect(r).toEqual({ checked: 1, renewed: 0, failed: 0, alerts: 0 })
-    expect(aaState.sessionCall).toBeNull()
+    expect(keelState.sessionOpArgs).toBeNull()
+    expect(fetchSpy).not.toHaveBeenCalled()
     const sqls = queryMock.mock.calls.map((c) => String(c[0]))
     // 扫描必须覆盖 awaiting_gas，充值到位后自动恢复
     expect(sqls.some((s) => s.includes(`renew_status IN ('enabled', 'awaiting_gas')`))).toBe(true)
@@ -1196,5 +1436,27 @@ describe('轨 A — 续订：ERC-20 计划 execute value 必须为 0（合约 pu
     // 资金不足属可自愈：不递增失败计数、不暂停
     expect(sqls.some((s) => s.includes('renew_fail_count = renew_fail_count + 1'))).toBe(false)
     expect(sqls.some((s) => s.includes(`renew_status = 'paused'`))).toBe(false)
+  })
+
+  it('token paymaster 开启 → 账户无需自备 gas（EP deposit / native 均为 0 仍可续订）', async () => {
+    config.aaTokenPaymaster = true
+    try {
+      mockQueries({
+        enabled: [enabledRenewRow()],
+        pointer: [subRow(10, 1, { expires_at: expiresSoon(), amount_wei: '1000000' })],
+        plan: [{ plan_id: 1, agent_id: 1, price: '1000000', active: true, pay_token: USDC }],
+      })
+      fundingMock.native = 0n
+      fundingMock.epDeposit = 0n
+      confirmedFetch()
+      const r = await runAutoRenewScan()
+      expect(r.renewed).toBe(1)
+      expect(keelState.sessionOpArgs.paymaster).toMatchObject({
+        address: '0x' + '99'.repeat(20),
+        token: '0x' + '88'.repeat(20),
+      })
+    } finally {
+      config.aaTokenPaymaster = false
+    }
   })
 })

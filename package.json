@@ -10,12 +10,14 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "migration:inventory": "node scripts/migration-inventory.mjs",
+    "migration:migrate": "node scripts/migrate-agents.mjs",
     "proof:verify": "tsx scripts/verify-execution-proof.ts"
   },
   "dependencies": {
     "@0xinfrax/aa-sdk": "^0.2.1",
-    "@0xinfrax/payments": "^0.3.0",
     "@actora/sdk": "^0.20.5",
+    "@keelcodes/payments": "^0.3.1",
+    "@keelcodes/sdk": "^2.3.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "ethers": "^6.13.0",

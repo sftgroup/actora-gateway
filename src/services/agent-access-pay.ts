@@ -1,64 +1,93 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — A2A 委派按次付费（R19.7 / T5，x402 余额模式）
+// Actora Gateway — A2A 委派访问边界（按次调用：x402 402 + 凭证 + verify）
 // ---------------------------------------------------------------------------
-// A2A 编排是服务端→服务端（a2a-worker 内部 tool call），不能套 x402Guard
-// HTTP 中间件做 402 握手；MPP 的 voucher 需 payer 每次 EIP-712 签名，worker
-// 也无法自动完成。唯一可行 = x402 余额模式：主 agent 客户端预充值入 ledger
-// （verifyAndCredit / a2a settle），每次委派由服务端原子 deduct 1 单位。
+// 口径（2026-10-22 修正）：**保留 x402 的 402 + 凭证 + verify 语义**，签名人从
+// 用户手动操作换成受花费策略约束的 session key。
 //
-// 决策链（引擎能力已上收 infraX，本文件只注入策略参数）：
 //   canAccessAgentOrPay(sub, agentId)
-//     PC-1 resolveAccess({composer})：
-//       offchain 源 = 拥有/订阅（多链）→ 放行（不扣费）
-//     ├─ 命中 → mode='subscription'
-//     └─ 未命中 → PC-2 deductForAccess(sub, agentId, price, {ref})：
-//          · 余额足够 → 原子 deduct + a2a_pay_log 审计（ref 幂等）→ mode='pay-per-call'
-//          · 余额不足 / 未启用 → 拒绝（提示充值或订阅）
+//     ① 拥有 / 订阅 → 放行（mode='subscription'），不扣费；
+//     ② 未授权 → 返回 payment 要求（payTo / priceWei），由调用方回 402 / 挂起；
+//     ③ 已有 session 授权 → 网关用它签一笔转账（凭证）并 verify 上链成功 → 放行。
+//
+// 不预充值、不记余额：资金始终在用户智能账户；session module 的链上权限
+// （单笔 / 周期 / 次数）是硬上限，authorizeSpend 是网关侧的前置校验与审计。
+// 幂等：同一 (payer, agent_id, ref_id) 已有支付记录 → 直接放行，不重复付款。
 // ---------------------------------------------------------------------------
 
 import { randomUUID } from 'node:crypto'
 import { getPool } from '../lib/db'
+import { accountLockKey, withAccountLock } from '../lib/account-lock'
 import { canAccessAgent } from './agent-access'
 import { config } from '../config'
 import { paymentsService } from './payments'
 import { priceWei } from './x402'
 import { log } from './chain-data-reader'
-import { PENDING_RAIL, type PaymentRail } from './a2a-pay-log'
+import { type PaymentRail } from './a2a-pay-log'
+import { authorizeSpend, isSpendPolicyEnabled, recordSpendEvent } from './spend-policy'
+import { readAgentOwner, parseAgentChain, type AgentChainKey } from './agent-chain'
+import { loadSpendSession, payWithSessionKey } from './session-pay'
 
 export interface A2AAccessResult {
   allowed: boolean
   /** 'subscription' | 'pay-per-call' | 'denied' */
   mode: 'subscription' | 'pay-per-call' | 'denied'
-  /** 按次付费时扣减的 wei（否则 0）。 */
+  /** 按次调用时本次支付金额（否则 0）。 */
   amountWei: string
-  /** 余额不足（可等待付款后 resume）时为 true。 */
+  /** 需要付款 / 超限 / 待审批时为 true（前端据此渲染 402 授权或审批引导）。 */
   insufficient?: boolean
-  /** 待付款信息（insufficient=true 时携带，供前端渲染付款按钮）。 */
-  payment?: { payTo: string; priceWei: string }
+  /** 按次调用的收款方（agent owner）与单价 —— x402 402 challenge 的核心字段。 */
+  payment?: { payTo: string; priceWei: string; network?: string }
   reason?: string
+  /** 花费策略判定码（SpendDecisionCode，或 NO_SESSION_AUTH）。 */
+  spendCode?: string
+  /** 待人工审批时的队列 id。 */
+  approvalId?: number
+  /** 本次付款的链上凭证（txHash / userOpHash），供审计与对账。 */
+  credential?: { txHash: string | null; userOpHash: string }
 }
 
-function x402Enabled(): boolean {
-  return Boolean(config.x402Enabled && config.x402PayTo && paymentsService.x402?.available())
+function denied(reason: string): A2AAccessResult {
+  return { allowed: false, mode: 'denied', amountWei: '0', reason }
+}
+
+/** agent owner 短缓存：A2A 高频调用下避免每次链读。 */
+const OWNER_TTL_MS = 60_000
+const ownerCache = new Map<string, { at: number; owner: string | null }>()
+
+async function resolveAgentPayee(chain: AgentChainKey, agentId: number): Promise<string | null> {
+  const key = `${chain}:${agentId}`
+  const hit = ownerCache.get(key)
+  if (hit && Date.now() - hit.at < OWNER_TTL_MS) return hit.owner
+  const owner = await readAgentOwner(chain, BigInt(agentId))
+  ownerCache.set(key, { at: Date.now(), owner })
+  return owner
+}
+
+/** 同一 (payer, agent, ref) 已付款 → 重放直接放行（任务重试不重复付款）。 */
+async function hasRecordedPayment(payer: string, agentId: number, refId: string): Promise<boolean> {
+  const { rows } = await getPool().query(
+    `SELECT 1 FROM a2a_pay_log
+      WHERE payer = $1 AND agent_id = $2 AND ref_id = $3 AND rail <> '__pending__'
+      LIMIT 1`,
+    [payer, agentId, refId],
+  )
+  return rows.length > 0
 }
 
 /**
- * A2A 委派访问边界：拥有/订阅 放行；否则余额足够时按次扣费放行。
- * 判定与扣费均上收引擎（PC-1 组合器 + PC-2 按次扣费），本函数负责业务信封
- * （mode / amountWei / insufficient / payment）。
+ * A2A 委派访问边界：拥有/订阅 放行；否则用受策略约束的 session key 支付一笔
+ * （x402 凭证）并 verify 后放行。
+ * @param opts.chain 结算链（缺省 config.sessionKeyChain）
  */
 export async function canAccessAgentOrPay(
   subscriber: string,
   agentId: number,
-  opts?: { refId?: string; rail?: PaymentRail },
+  opts?: { refId?: string; rail?: PaymentRail; chain?: string },
 ): Promise<A2AAccessResult> {
   const sub = (subscriber || '').toLowerCase()
-  if (!sub || sub === 'unknown') {
-    return { allowed: false, mode: 'denied', amountWei: '0', reason: 'unknown subscriber' }
-  }
+  if (!sub || sub === 'unknown') return denied('unknown subscriber')
 
   // 1. 拥有/订阅 → 放行，不扣费。
-  //    PC-1：走引擎默认组合器，宿主只注入「已授权」子判定来源（ownership + 多链订阅）。
   let entitled = false
   try {
     entitled = await paymentsService.resolveAccess(sub, agentId, {
@@ -79,55 +108,120 @@ export async function canAccessAgentOrPay(
   }
   if (entitled) return { allowed: true, mode: 'subscription', amountWei: '0' }
 
-  // 2. 按次付费（x402 余额模式）
-  if (!x402Enabled()) {
-    return { allowed: false, mode: 'denied', amountWei: '0', reason: 'No subscription access to this agent' }
-  }
+  // 2. 解析 402 challenge 的价格与收款方。
+  const rawChain = opts?.chain ?? config.sessionKeyChain
+  const chain = parseAgentChain(rawChain)
+  if (!chain) return denied(`不支持的结算链：${rawChain}`)
 
   const price = priceWei()
-  if (price <= 0n) {
-    return { allowed: false, mode: 'denied', amountWei: '0', reason: 'x402 price misconfigured' }
-  }
+  if (price <= 0n) return denied('按次单价未配置')
 
-  // 充值引导目标：统一指向当前生效 EOA config.x402PayTo（P1 修复，单一事实源）。
-  // 与 billing/balance.payTo、Session Key 白名单（resolveUserX402PaySession）及前端
-  // 引导同源，避免「引导 A、执行 B」——挂起任务 payment_pay_to / error_message 也随
-  // 此写入当前 payTo，而非写入时的 escrow 金库地址。
-  // escrow 金库托管不在此暴露：前端经 /api/v1/x402/info 的 escrowAddress 走 deposit()。
-  const payTo = config.x402PayTo
+  const payee = await resolveAgentPayee(chain, agentId)
+  if (!payee) return denied(`无法解析 Agent #${agentId} 的 owner（收款地址）`)
+
+  const payment = { payTo: payee, priceWei: price.toString() }
+
+  // 3. 幂等：同一 ref 已付过 → 放行（不再签第二笔）。
   const refId = String(opts?.refId ?? `a2a:${randomUUID()}`)
-  const rail = opts?.rail ?? 'x402'
+  const rail: PaymentRail = opts?.rail ?? 'sessionKey'
+  const alreadyPaid = await hasRecordedPayment(sub, agentId, refId).catch(() => false)
+  if (alreadyPaid) return { allowed: true, mode: 'pay-per-call', amountWei: '0', payment }
 
-  try {
-    // PC-2：引擎按次扣费 —— 审计占位（ref 幂等短路）→ 原子 deduct → 事件。
-    const charged = await paymentsService.deductForAccess(sub, String(agentId), price, { ref: refId })
-    if (!charged.ok) {
-      const balance = await paymentsService.balanceOf(sub).catch(() => 0n)
+  // 4. 同一智能账户的签发与记账必须串行：并发签发会撞 EntryPoint nonce
+  //    （后一笔被 bundler 拒绝），authorizeSpend 的「读用量 → 记账」也存在
+  //    TOCTOU（并发下两个请求同时通过次数/额度校验）。
+  return withAccountLock(accountLockKey(sub, chain), async () => {
+    // 锁内重查幂等：等锁期间同一 ref 可能已被另一个请求付掉。
+    if (await hasRecordedPayment(sub, agentId, refId).catch(() => false)) {
+      return { allowed: true, mode: 'pay-per-call', amountWei: '0', payment }
+    }
+
+    // 4.1 必须有 enabled 的按次支付 session —— 否则就是「未授权」，返回 402 要求。
+    if (!isSpendPolicyEnabled()) {
       return {
-        allowed: false,
-        mode: 'denied',
-        amountWei: '0',
-        insufficient: true,
-        payment: { payTo, priceWei: price.toString() },
-        reason: `Insufficient x402 balance (${balance.toString()} wei) — top up or subscribe to this agent`,
+        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
+        reason: '按次付费未启用（SPEND_POLICY_ENABLED=false）', spendCode: 'POLICY_DISABLED',
       }
     }
-    // 同一 ref（task）此前已结算 → 引擎幂等短路，不重复扣费。
-    if (charged.idempotent) {
-      log.info(`A2A pay-per-call already settled (ref=${refId}) — skip deduct`)
-      return { allowed: true, mode: 'pay-per-call', amountWei: '0' }
+    let session = null
+    try {
+      session = await loadSpendSession(sub, chain)
+    } catch (err) {
+      log.warn(`canAccessAgentOrPay: load spend session failed: ${(err as Error).message}`)
+      return denied('session 授权读取失败')
+    }
+    if (!session) {
+      return {
+        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
+        reason: '未授权：请先创建受花费策略约束的 session key', spendCode: 'NO_SESSION_AUTH',
+      }
     }
 
-    // 回填真实 rail（引擎审计 entry 不含 rail 维度；REQ-4 前端按 rail 展示支付方式）。
-    await getPool().query(
-      `UPDATE a2a_pay_log SET rail = $4 WHERE payer = $1 AND agent_id = $2 AND ref_id = $3 AND rail = $5`,
-      [sub, agentId, refId, rail, PENDING_RAIL]
-    ).catch((err) => log.warn(`canAccessAgentOrPay: rail annotate failed: ${(err as Error).message}`))
+    // 5. 策略前置校验（网关侧；链上 session 权限仍是最终硬约束）。
+    let gate
+    try {
+      gate = await authorizeSpend(sub, {
+        chain,
+        target: payee,
+        amountWei: price.toString(),
+        refId,
+        targetAgentId: agentId,
+        rail: 'sessionKey',
+      })
+    } catch (err) {
+      log.warn(`canAccessAgentOrPay: spend gate failed: ${(err as Error).message}`)
+      return denied('花费策略校验不可用')
+    }
+    if (!gate.allow) {
+      log.warn(`A2A pay-per-call denied: sub=${sub} agent=${agentId} code=${gate.code} ${gate.reason}`)
+      return {
+        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
+        reason: gate.reason, spendCode: gate.code,
+        ...(gate.approvalId ? { approvalId: gate.approvalId } : {}),
+      }
+    }
 
-    log.info(`A2A pay-per-call: subscriber=${sub} agentId=${agentId} deducted=${price.toString()} wei (ref=${refId}, rail=${rail})`)
-    return { allowed: true, mode: 'pay-per-call', amountWei: price.toString() }
-  } catch (err) {
-    log.warn(`canAccessAgentOrPay: balance/deduct failed: ${(err as Error).message}`)
-    return { allowed: false, mode: 'denied', amountWei: '0', reason: 'Payment rail error' }
-  }
+    // 6. 凭证：session key 签一笔转账 → 上链 verify（收据成功才算数）。
+    let paid
+    try {
+      paid = await payWithSessionKey({ subscriber: sub, chain, payee, amount: price, session })
+    } catch (err) {
+      log.warn(`A2A pay-per-call payment failed: sub=${sub} agent=${agentId}: ${(err as Error).message}`)
+      return {
+        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
+        reason: '支付凭证未确认，请稍后重试', spendCode: 'PAYMENT_FAILED',
+      }
+    }
+
+    // 7. 审计流水（按 ref / tx 幂等）。
+    await getPool().query(
+      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id, rail)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (payer, agent_id, ref_id) DO NOTHING`,
+      [sub, agentId, price.toString(), refId, rail],
+    ).catch((err) => log.warn(`canAccessAgentOrPay: a2a_pay_log insert failed: ${(err as Error).message}`))
+
+    await recordSpendEvent({
+      subscriber: sub,
+      chain,
+      target: payee,
+      amountWei: price.toString(),
+      rail: 'sessionKey',
+      refId,
+      txHash: paid.txHash,
+      decision: gate.code === 'APPROVED_BY_USER' ? 'approved' : 'allow',
+    }).catch((err) => log.warn(`canAccessAgentOrPay: spend event failed: ${(err as Error).message}`))
+
+    log.info(
+      `A2A pay-per-call paid: sub=${sub} agent=${agentId} payee=${payee} amount=${price.toString()} wei ` +
+        `(ref=${refId}, tx=${paid.txHash ?? paid.userOpHash}, code=${gate.code})`,
+    )
+    return {
+      allowed: true,
+      mode: 'pay-per-call',
+      amountWei: price.toString(),
+      payment,
+      credential: { txHash: paid.txHash, userOpHash: paid.userOpHash },
+    }
+  })
 }
