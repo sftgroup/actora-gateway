@@ -23,6 +23,7 @@ import {
   buildAgentSessionOp,
   erc20TransferCall,
   estimateKeelFees,
+  keelTokenPaymasterFor,
   normalizeSessionPolicy,
 } from '../lib/aa-keel'
 import { log } from './chain-data-reader'
@@ -108,6 +109,12 @@ export async function payWithSessionKey(p: {
     ? erc20TransferCall(p.token as Address, p.payee as Address, p.amount)
     : { target: p.payee as Address, value: p.amount, data: '0x' as Hex }
 
+  // gas 用稳定币由 token paymaster 垫付（用户无需自备原生币）；开启后 EntryPoint
+  // 会按 maxFeePerGas × gas 上限预扣稳定币，postOp 退差。
+  const paymaster = config.aaTokenPaymaster
+    ? keelTokenPaymasterFor(p.chain, config.aaTokenPaymasterToken)
+    : undefined
+
   const op = await buildAgentSessionOp({
     chain: p.chain,
     account: session.accountAddress as Address,
@@ -117,6 +124,7 @@ export async function payWithSessionKey(p: {
     call,
     sessionPrivateKey: sessionKey,
     gas: { ...AA_GAS, ...(await estimateKeelFees(p.chain)) },
+    ...(paymaster ? { paymaster } : {}),
   })
 
   const result = await submitUserOp(op, { pollMs: p.pollMs ?? 150_000, chain: p.chain })

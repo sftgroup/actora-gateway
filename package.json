@@ -14,7 +14,6 @@
     "proof:verify": "tsx scripts/verify-execution-proof.ts"
   },
   "dependencies": {
-    "@0xinfrax/aa-sdk": "^0.2.1",
     "@actora/sdk": "^0.20.5",
     "@keelcodes/payments": "^0.3.1",
     "@keelcodes/sdk": "^2.3.2",

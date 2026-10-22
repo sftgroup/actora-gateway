@@ -2,7 +2,7 @@
 // Actora Gateway — infraX aa-relay 客户端 + AA SDK 基础设施
 // ---------------------------------------------------------------------------
 // 自动续订（ERC-4337）所有模块共用的低层能力：
-//   - @0xinfrax/aa-sdk 动态加载（ESM-only，gateway 为 CJS）
+//   - @keelcodes/sdk/aa 加载（CJS，require 一次并缓存）
 //   - **按链**的 Kernel v3 AA 链配置（getAaChainConfig(chain)）+ 能力门禁
 //     （aaChainSupported）—— 未部署 AA 栈的链明确报错，绝不回退到 内部测试链
 //   - **按链**的续订目标解析（subscriptionManagerFor / escrowFor）
@@ -228,11 +228,11 @@ export const AA_GAS = {
 /** fee 估算失败兜底（1 gwei tip / 3 gwei cap，避免 0 被 bundler 拒绝） */
 export const DEFAULT_FEE = { maxFeePerGas: 3_000_000_000n, maxPriorityFeePerGas: 1_000_000_000n }
 
-// @0xinfrax/aa-sdk 为 ESM-only（gateway 为 CJS），动态 import 一次并缓存
-let aaModule: any = null
-export async function loadAaSdk(): Promise<any> {
-  if (!aaModule) aaModule = await import('@0xinfrax/aa-sdk')
-  return aaModule
+// @keelcodes/sdk/aa 为 CJS（可同步 require），加载一次并缓存
+let keelAa: any = null
+export function loadKeelAa(): any {
+  if (!keelAa) keelAa = require('@keelcodes/sdk/aa')
+  return keelAa
 }
 
 export function isAutoRenewEnabled(): boolean {
@@ -440,9 +440,8 @@ async function submitUserOpStandardOnce(
   opts: { pollMs?: number; pollIntervalMs?: number; chain?: AaChain } = {},
 ): Promise<UserOpSubmission> {
   const { pollMs = 150_000, pollIntervalMs = 5_000, chain = 'bsc' } = opts
-  const aa = await loadAaSdk()
   const cfg = getAaChainConfig(chain)
-  const rpcOp = aa.userOpToRpc(op)
+  const rpcOp = loadKeelAa().userOpToRpc(op)
   const userOpHash: string = await bundlerRpc(chain, 'eth_sendUserOperation', [rpcOp, cfg.entryPoint])
   if (!userOpHash) throw new Error(`bundler eth_sendUserOperation returned no userOpHash: ${JSON.stringify(userOpHash)}`)
 
@@ -531,8 +530,11 @@ export async function estimateFees(
 ): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
   let fees = { ...DEFAULT_FEE }
   try {
-    const aa = await loadAaSdk()
-    fees = await aa.estimateFeesPerGas(getAaChainConfig(chain), rpcTransport(chain))
+    const est = await aaPublicClient(chain).estimateFeesPerGas()
+    fees = {
+      maxFeePerGas: est.maxFeePerGas ?? DEFAULT_FEE.maxFeePerGas,
+      maxPriorityFeePerGas: est.maxPriorityFeePerGas ?? DEFAULT_FEE.maxPriorityFeePerGas,
+    }
   } catch {
     // 保持兜底值（1 gwei tip / 3 gwei cap，避免 0 被 bundler 拒绝）
   }
