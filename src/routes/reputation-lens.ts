@@ -3,6 +3,7 @@
 // ---------------------------------------------------------------------------
 // GET /api/v1/reputation-lens?chain=bsc&agentId=12
 // GET /api/v1/reputation-lens/:chain/:agentId
+// GET /api/v1/reputation-lens/:chain/:agentId/reviews?limit=50
 //
 // 仅接受已开通 canonical ReputationRegistry 的三链（bsc / ethereum / base）；
 // chain 或 agentId 非法一律 400，避免误读其它链的同名 agentId。
@@ -11,7 +12,7 @@
 import { Router, Request, Response } from 'express'
 import { MARKET_CHAINS } from '../services/chain-config'
 import type { ChainKey } from '../services/chain-config'
-import { buildReputationLens } from '../services/reputation-lens'
+import { buildReputationLens, loadAgentReviews } from '../services/reputation-lens'
 
 const router = Router()
 
@@ -50,6 +51,31 @@ async function handle(req: Request, res: Response): Promise<void> {
   }
 }
 
+/** 逐条评价：与透镜同一套链/agentId 校验。 */
+async function handleReviews(req: Request, res: Response): Promise<void> {
+  const chain = parseChain(req.params.chain)
+  const agentId = parseAgentId(req.params.agentId)
+  const rawLimit = Number(req.query.limit ?? 50)
+  const limit = Number.isFinite(rawLimit) ? rawLimit : 50
+
+  if (!chain) {
+    res.status(400).json({ error: `invalid chain (use ${MARKET_CHAINS.join(' | ')})` })
+    return
+  }
+  if (agentId === null) {
+    res.status(400).json({ error: 'invalid agentId' })
+    return
+  }
+
+  try {
+    res.json({ chain, agentId, reviews: await loadAgentReviews(chain, agentId, limit) })
+  } catch (err) {
+    console.error('[reputation-lens] reviews query failed:', (err as Error).message)
+    res.status(500).json({ error: 'Failed to load agent reviews' })
+  }
+}
+
+router.get('/:chain/:agentId/reviews', handleReviews)
 router.get('/:chain/:agentId', handle)
 router.get('/', handle)
 

@@ -10,6 +10,8 @@
 //   GET    /                          — 我的托管密钥列表（管理页 / 审计）
 //   GET    /by-agent/:agentId         — 按 agentId 取公钥（owner；可选 ?chain=）
 //   POST   /by-agent/:agentId/export  — 按 agentId 导出私钥（owner 鉴权；可重复导出 + 审计）
+//   POST   /by-agent/:agentId/decrypt — 订阅门控解密：owner 或有效订阅者取回明文 payload
+//                                       （P5.1；未订阅 403，缺托管密钥/密文引用 409）
 //   GET    /:keyId                    — 单把密钥的公钥
 //   POST   /:keyId/export             — 导出私钥（owner 鉴权；可重复导出 + 审计）
 //   DELETE /:keyId                    — 释放一把**尚未绑定**的密钥（清理孤儿）
@@ -33,6 +35,9 @@ import { randomUUID } from 'crypto'
 import { ethers } from 'ethers'
 import { getPool } from '../lib/db'
 import { sealPrivateKey, unsealPrivateKey, isPayloadKeyKekConfigured } from '../lib/payload-key-crypto'
+import { decryptAgentPayload, PayloadAccessError } from '../services/agent-payload-access'
+import { resolveAccessSubject } from '../services/agent-access'
+import { CHAINS, type ChainKey } from '../services/chain-config'
 
 const router = Router()
 
@@ -245,6 +250,45 @@ router.post('/by-agent/:agentId/export', async (req: Request, res: Response) => 
     await respondWithExportedKey(res, rows[0])
   } catch (err) {
     internalError(res, 'POST /by-agent/:agentId/export', err)
+  }
+})
+
+// POST /api/v1/agents/payload-keys/by-agent/:agentId/decrypt — 订阅门控解密（P5.1）
+// owner 或有效订阅者可直接取回明文 payload；未订阅一律 403，绝不返回未解密内容。
+router.post('/by-agent/:agentId/decrypt', async (req: Request, res: Response) => {
+  try {
+    const tenant = req.tenant
+    if (!tenant) {
+      res.status(401).json({ error: 'Authentication required' })
+      return
+    }
+    const agentId = parseAgentId(req.params.agentId)
+    if (agentId === null) {
+      res.status(400).json({ error: 'Invalid agentId' })
+      return
+    }
+
+    const rawChain = typeof req.body?.chain === 'string' && req.body.chain ? req.body.chain : undefined
+    if (rawChain && !Object.prototype.hasOwnProperty.call(CHAINS, rawChain)) {
+      res.status(400).json({ error: `Unknown chain: "${rawChain}"` })
+      return
+    }
+    const chain = rawChain as ChainKey | undefined
+
+    // B-end 合作方可代理终端用户的订阅（X-End-User-Id / body.endUserId）。
+    const endUserId = (req.headers['x-end-user-id'] as string | undefined) || req.body?.endUserId
+    const subscriber = resolveAccessSubject(tenant.walletAddress, tenant.kind, endUserId)
+
+    const result = await decryptAgentPayload({ agentId, chain, subscriber })
+    // 明文 payload：禁止任何中间层/浏览器缓存。
+    res.set('Cache-Control', 'no-store')
+    res.json(result)
+  } catch (err) {
+    if (err instanceof PayloadAccessError) {
+      res.status(err.status).json({ error: err.message, code: err.code })
+      return
+    }
+    internalError(res, 'POST /by-agent/:agentId/decrypt', err)
   }
 })
 

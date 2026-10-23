@@ -78,28 +78,24 @@ export function accessComposer(chain: string): AccessComposerOptions {
 }
 
 // ── Actora PaymentStore (over Actora tables) ───────────────────────────────
+// 2026-10-23：余额账本（x402_balances）已下线（迁移 `053` 删除该表）。`credit` 只落
+// `x402_payments` 回执（幂等锚点），不再累加余额；`balanceOf` 恒为 0；
+// `deduct` 恒失败（没有可扣余额）。按次费用由 Keel v1 session key 在链上直付。
+// `x402_payments` 永久保留（幂等锚点 + 对账依据），不设清理任务。
 
 export class ActoraPaymentStore implements PaymentStore {
-  async balanceOf(address: string, _asset?: string): Promise<bigint> {
-    const { rows } = await getPool().query('SELECT balance_wei FROM x402_balances WHERE address = $1', [address.toLowerCase()])
-    return rows.length ? BigInt(rows[0].balance_wei) : 0n
+  /** 余额模型下线：恒为 0（仅满足 PaymentStore 契约）。 */
+  async balanceOf(_address: string, _asset?: string): Promise<bigint> {
+    return 0n
   }
 
+  /** 只记录链上付款回执（tx_hash 幂等），不再写余额账本。 */
   async credit(credit: PaymentCredit): Promise<void> {
-    const pool = getPool()
-    const res = await pool.query(
+    await getPool().query(
       `INSERT INTO x402_payments (tx_hash, from_address, amount_wei, chain_id)
        VALUES ($1, $2, $3, $4)
        ON CONFLICT (tx_hash) DO NOTHING`,
       [credit.reference.toLowerCase(), credit.payer, credit.amountWei, credit.chainId]
-    )
-    if ((res.rowCount ?? 0) === 0) return // already credited
-    await pool.query(
-      `INSERT INTO x402_balances (address, balance_wei) VALUES ($1, $2)
-       ON CONFLICT (address) DO UPDATE SET
-         balance_wei = (x402_balances.balance_wei::numeric + $2::numeric)::text,
-         updated_at = NOW()`,
-      [credit.payer, credit.amountWei]
     )
   }
 
@@ -108,13 +104,9 @@ export class ActoraPaymentStore implements PaymentStore {
     return rows.length > 0
   }
 
-  async deduct(address: string, amount: bigint, _asset?: string): Promise<boolean> {
-    const res = await getPool().query(
-      `UPDATE x402_balances SET balance_wei = (balance_wei::numeric - $2)::text, updated_at = NOW()
-       WHERE address = $1 AND balance_wei::numeric >= $2`,
-      [address.toLowerCase(), amount.toString()]
-    )
-    return (res.rowCount ?? 0) > 0
+  /** 余额模型下线：没有可扣余额，恒返回 false。 */
+  async deduct(_address: string, _amount: bigint, _asset?: string): Promise<boolean> {
+    return false
   }
 
   /**

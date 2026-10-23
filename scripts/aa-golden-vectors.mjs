@@ -1,14 +1,16 @@
 // ============================================================================
 // AA 黄金测试向量生成器（Batch 3 验收基线）
 //
-// 目的：在移除已退役的 @0xinfrax/aa-sdk 之前，把它的确定性输出固化成 fixture：
+// 目的：把已退役的 @0xinfrax/aa-sdk 的确定性输出固化成 fixture：
 //   - Kernel initialize / factoryData（地址派生输入）
 //   - session enableData（5 参数 / 6 参数两条 ABI 路径）
 //   - ENABLE-mode digest + 签名打包
 //   - session 调用签名（onchain / payload 两种契约）
 //   - userOpHash、nonce key、execute callData
-// 自建 aa-core 落地后，只需把本文件的 import 从 @0xinfrax/aa-sdk 换成 aa-core，
-// 输出必须逐字节一致（test/aa-golden-vectors.test.ts 负责比对）。
+//
+// 生产 AA 栈已切 @keelcodes/sdk（见 src/lib/aa-keel.ts），本生成器只服务于
+// 「复现冻结基线」，因此 @0xinfrax/aa-sdk@0.2.1 以 devDependency 精确固定，
+// 不进入运行时依赖；test/aa-golden-vectors.test.ts 负责逐字节比对。
 //
 // 用法：node scripts/aa-golden-vectors.mjs [--write]
 // ============================================================================

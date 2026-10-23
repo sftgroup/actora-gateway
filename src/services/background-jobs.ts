@@ -28,13 +28,6 @@ export function startBackgroundJobs(): void {
     console.error('[Actora Gateway] Failed to start schedule daemon:', err.message)
   })
 
-  // Start x402 ledger ↔ on-chain reconciliation job (t3)
-  import('./reconcile-x402').then(({ startX402Reconciler }) => {
-    startX402Reconciler()
-  }).catch(err => {
-    console.error('[Actora Gateway] Failed to start x402 reconciler:', err.message)
-  })
-
   // Start ERC-4337 auto-renew daemon (t9): due-subscription scan → session-key UserOps
   import('./aa-autorenew').then(({ startAutoRenewDaemon }) => {
     startAutoRenewDaemon()
@@ -86,13 +79,13 @@ export function startBackgroundJobs(): void {
  *
  * Mirrors the original SIGTERM/SIGINT cleanup exactly: same jobs, same order,
  * and no new teardown for jobs that never had one (the escrow reconciler and
- * the agent-indexer fallback interval are left running).
+ * the agent-indexer fallback interval are left running). The x402 ledger
+ * reconciler is gone — the prepaid balance ledger was retired (2026-10-23).
  */
 export function stopBackgroundJobs(): Promise<unknown> {
   return Promise.allSettled([
     import('./a2a-worker').then(({ stopA2AWorker }) => stopA2AWorker()),
     import('./schedule-daemon').then(({ stopScheduleDaemon }) => stopScheduleDaemon()),
-    import('./reconcile-x402').then(({ stopX402Reconciler }) => stopX402Reconciler()),
     import('./aa-autorenew').then(({ stopAutoRenewDaemon }) => stopAutoRenewDaemon()),
   ])
 }

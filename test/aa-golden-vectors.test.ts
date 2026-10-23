@@ -1,8 +1,9 @@
 // Actora Gateway — AA 黄金测试向量（Batch 3 逐字节兼容基线）
 //
 // fixture 由 scripts/aa-golden-vectors.mjs 从 @0xinfrax/aa-sdk 0.2.1 生成。
-// 当前断言「生成器可复现 fixture」= 锁定基线；
-// aa-core 落地后把生成器的 import 换成 aa-core，同一测试即变成兼容性验收。
+// 生产 AA 栈已切 @keelcodes/sdk，生成器仅用于复现冻结基线；
+// @0xinfrax/aa-sdk@0.2.1 为 devDependency（精确固定），不进运行时。
+// 本测试断言「生成器可复现 fixture」= 锁定基线。
 import { describe, expect, it } from 'vitest'
 import fixture from './fixtures/aa-golden-vectors.json'
 

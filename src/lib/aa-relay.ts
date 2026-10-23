@@ -42,15 +42,15 @@ interface AaStack {
   kernelFactory: string
   kernelImplementation: string
   ecdsaValidator: string
-  sessionModule: string
   /** Kernel v3 实现版本（决定 `initialize` 参数个数；见 AA_KERNEL_VERSION） */
   kernelVersion: string
 }
 
 /**
  * 各链 AA 栈。bsc/ethereum/base 由 `AA_<CHAIN>_*` 环境变量提供，
- * **留空即该链不可用**。要放开一条链：补齐 EntryPoint/Kernel/validator/session
- * module 地址 + 该链的 relay + 智能账户 gas 与 escrow 金库。
+ * **留空即该链不可用**。要放开一条链：补齐 EntryPoint/Kernel/validator 地址
+ * + 该链的 relay + 智能账户 gas 与 escrow 金库。
+ * 2026-10-23：Keel v1 已不使用旧 session module（`AA_<CHAIN>_SESSION_MODULE` 退役）。
  * 权威地址表与配置口径见 docs/aa-multichain-reply-infrax.md §2/§5。
  */
 const AA_STACKS: Record<AaChain, Omit<AaStack, 'kernelVersion'>> = {
@@ -59,12 +59,12 @@ const AA_STACKS: Record<AaChain, Omit<AaStack, 'kernelVersion'>> = {
   base: { chainId: config.chainIdBase, rpcUrl: CHAINS.base.rpcUrl, ...config.aaStackBase },
 }
 
-/** 该链是否具备 AA 能力（EntryPoint/Kernel/validator/session module 四项齐全）。 */
+/** 该链是否具备 AA 能力（EntryPoint/Kernel/validator 三项齐全）。 */
 export function aaChainSupported(chain: string): boolean {
   if (!isAaChain(chain)) return false
   const s = AA_STACKS[chain]
   return Boolean(
-    s.entryPoint && s.kernelFactory && s.kernelImplementation && s.ecdsaValidator && s.sessionModule,
+    s.entryPoint && s.kernelFactory && s.kernelImplementation && s.ecdsaValidator,
   )
 }
 
@@ -104,7 +104,7 @@ function requireAaStack(chain: string): AaStack {
   }
   if (!aaChainSupported(chain)) {
     throw new Error(
-      `auto-renew is not available on '${chain}': AA infrastructure (EntryPoint / Kernel / validator / session module) is not configured`,
+      `auto-renew is not available on '${chain}': AA infrastructure (EntryPoint / Kernel / validator) is not configured`,
     )
   }
   return { ...AA_STACKS[chain], kernelVersion: AA_KERNEL_VERSION[chain] }
@@ -256,7 +256,6 @@ export function getAaChainConfig(chain: AaChain = 'bsc'): any {
     sessionSigMode: AA_SESSION_SIG_MODE[chain],
     kernelFactory: s.kernelFactory as Address,
     kernelImplementation: s.kernelImplementation as Address,
-    sessionModule: s.sessionModule as Address,
     validatorAddress: s.ecdsaValidator as Address,
     bundlers: [],
   }

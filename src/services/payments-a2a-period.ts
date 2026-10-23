@@ -43,7 +43,6 @@ export interface A2ASettleResult {
   paymentId: string
   payer: string
   creditedWei: string
-  balanceWei: string
 }
 
 export interface PeriodChargeResult {
@@ -110,9 +109,9 @@ export class A2APeriodService {
   }
 
   /**
-   * Phase 2: verify the payer's on-chain payment tx and credit it. Delegates to
-   * the module's a2aSettle (idempotent per tx hash — replay cannot double
-   * credit), then reports the payer's ledger balance.
+   * Phase 2: verify the payer's on-chain payment tx (receipt only — the
+   * prepaid balance ledger was retired 2026-10-23). Delegates to the module's
+   * a2aSettle (idempotent per tx hash).
    */
   async a2aSettle(input: A2ASettleInput): Promise<A2ASettleResult> {
     const verified = await paymentsService.a2aSettle({
@@ -121,15 +120,13 @@ export class A2APeriodService {
       chain: input.chain,
     })
     if (!verified) {
-      return { verified: false, paymentId: input.paymentId, payer: '', creditedWei: '0', balanceWei: '0' }
+      return { verified: false, paymentId: input.paymentId, payer: '', creditedWei: '0' }
     }
-    const balanceWei = (await paymentsService.balanceOf(verified.payer)).toString()
     return {
       verified: true,
       paymentId: input.paymentId,
       payer: verified.payer,
       creditedWei: verified.creditedWei,
-      balanceWei,
     }
   }
 

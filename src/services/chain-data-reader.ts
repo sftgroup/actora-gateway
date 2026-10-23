@@ -168,6 +168,11 @@ export class ChainDataReader {
     }
   }
 
+  /** 原始链上属性（含 encryptedPayloadCid / eciesEncryptedKey / payload_key_id）。 */
+  async getAgentAttributes(chain: ChainKey, agentId: number): Promise<Record<string, string>> {
+    return await this.getRegistry(chain).getAttributes(agentId)
+  }
+
   /** Check if an agent ID exists on-chain. */
   async agentExists(chain: ChainKey, agentId: number): Promise<boolean> {
     const ok = await this.getRegistry(chain).agentExists(agentId)

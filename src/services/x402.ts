@@ -10,8 +10,8 @@
 import { randomUUID } from 'node:crypto'
 import { Request } from 'express'
 import { createPublicClient, parseEventLogs } from 'viem'
-import type { ChainKey, X402PaymentRequired } from '@keelcodes/payments'
-import { NATIVE_ASSET, encodeHeader, escrowDepositAbi } from '@keelcodes/payments'
+import type { ChainKey, X402PaymentRequired, X402PaymentPayload } from '@keelcodes/payments'
+import { NATIVE_ASSET, decodeHeader, encodeHeader, escrowDepositAbi } from '@keelcodes/payments'
 import { config } from '../config'
 import {
   CHAINS,
@@ -131,7 +131,7 @@ const X402_CHAIN_RPC: Record<string, { rpcUrl: string; chainId: number }> = {
  * 这里改以 **escrow 合约自身发出的 `Deposited` 事件**为凭据入账：事件按 `log.address`
  * 过滤，只有 escrow 合约能发出，比外层 `tx.to` 判定更强，且与付款方是 EOA 还是智能账户无关。
  * 仅处理原生币托管（`token == 0x0`）；ERC20 入金仍走上游 stablecoin 路径。
- * 入账按 tx_hash 幂等（`x402_payments` 主键）。
+ * 回执按 tx_hash 幂等（`x402_payments` 主键），不再累加余额账本。
  *
  * ⚠️ 金额下限沿用全局单次价 `priceWei()`（与引擎各路径一致）。因此**订阅价低于
  * X402_PRICE_WEI 的套餐无法走 AA 通道**：单笔入账金额既要不低于 priceWei()（本条），
@@ -164,7 +164,7 @@ async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<b
       asset: NATIVE_ASSET,
       chainId: target.chainId,
     })
-    log.info(`x402 AA escrow credit (tx=${txHash}, payer=${user}, amount=${amount})`)
+    log.info(`x402 AA escrow receipt (tx=${txHash}, payer=${user}, amount=${amount})`)
     return amount
   } catch (err) {
     log.warn(`x402 AA escrow verify failed: ${(err as Error).message}`)
@@ -173,11 +173,12 @@ async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<b
 }
 
 /**
- * Verify an on-chain native transfer to the platform wallet and credit the
- * sender's balance. Idempotent per tx_hash.
+ * Verify an on-chain native transfer to the platform wallet and record a
+ * receipt (tx_hash idempotent). No balance ledger is credited — funds move
+ * directly to the recipient; this is only the replay/idempotency anchor.
  *
  * 先走引擎（EOA 语义三路径）；落空再走 `creditAaEscrowDeposit` 兜底智能账户（UserOp）入金。
- * @returns credited amount in wei, or null when the tx is not a valid payment.
+ * @returns settled amount in wei, or null when the tx is not a valid payment.
  */
 export async function verifyAndCredit(txHash: string, chain?: ChainKey): Promise<bigint | null> {
   // payments 0.3.0：PaymentsService.verifyPayment 下沉到 X402Adapter.verifyAndCredit。
@@ -186,19 +187,16 @@ export async function verifyAndCredit(txHash: string, chain?: ChainKey): Promise
   return creditAaEscrowDeposit(txHash, chain ?? resolveChain())
 }
 
-/** Deduct one payment unit; returns true when the balance covered it. */
-export async function deduct(address: string, amount = priceWei()): Promise<boolean> {
-  return paymentsService.deduct(address, amount)
-}
-
 /**
  * Core x402 pay-per-request gate for a single request. Resolution order:
  *   1. `PAYMENT-SIGNATURE` (x402 v2, EIP-712 + native verifyOnly)
  *   2. `X-PAYMENT: <txHash>` (v1, verify-and-allow)
  *   3. reply HTTP 402 with the v2 challenge headers
  *
- * 预充值余额轨道已下线：不再按地址余额扣减，也不再有「先充值再调用」。
- * 按次付费改由调用方以 session key 直付收款方（见 agent-access-pay.ts）。
+ * 预充值余额轨道已下线：不按地址余额扣减，也不再有「先充值再调用」。
+ * 凭据（v2 funding tx / v1 txHash）只作为一次性回执：同一 tx 不可重复换取多次访问
+ * （`x402_payments` 幂等锚点即重放闸门）。按次付费由调用方以 session key 直付收款方
+ * （见 agent-access-pay.ts）。
  *
  * @returns `true` when the request is paid through (also sets `req.x402Access`
  *          so downstream business checks can exempt the caller), or `false`
@@ -224,30 +222,48 @@ export async function x402Satisfied(req: Request, res: any): Promise<boolean> {
 
   // ── v2: PAYMENT-SIGNATURE (EIP-712 proof + native verifyOnly tx) ───────
   if (sigHeader && paymentsService.x402) {
-    const expected = paymentsService.x402.paymentRequired(String(req.originalUrl), chain)
-    const result = await paymentsService.x402.verifyPaymentSignature(sigHeader, expected)
-    if (result && (await paymentsService.deduct(result.payer, result.settledAmount))) {
-      res.set('payment-response', encodeHeader({
-        status: 'success',
-        reference: `req:${randomUUID()}`,
-        settledAmount: result.settledAmount.toString(),
-        network: paymentsService.x402.network(result.chain ?? chain),
-        payer: result.payer,
-      }))
-      log.info(`x402Guard allow via PAYMENT-SIGNATURE (scheme=${result.accepted.scheme}, amount=${result.settledAmount}, payer=${result.payer.slice(0, 10)})`)
-      // Mark paid-through so downstream access checks (e.g. agent-runs) exempt this caller
-      ;(req as any).x402Access = true
-      return true
+    const payload = (() => {
+      try {
+        return decodeHeader<X402PaymentPayload>(sigHeader)
+      } catch {
+        return null
+      }
+    })()
+    const fundingTx = payload?.payload?.txHash?.toLowerCase()
+    // 一次性回执：funding tx 已换过访问 → 直接拒绝重放（余额账本已下线，不再逐次扣减）。
+    if (fundingTx && (await actoraPaymentStore.isCreditRecorded(fundingTx))) {
+      log.warn(`x402Guard rejected PAYMENT-SIGNATURE: funding tx already consumed (tx=${fundingTx})`)
+    } else {
+      const expected = paymentsService.x402.paymentRequired(String(req.originalUrl), chain)
+      const result = await paymentsService.x402.verifyPaymentSignature(sigHeader, expected)
+      if (result) {
+        res.set('payment-response', encodeHeader({
+          status: 'success',
+          reference: `req:${randomUUID()}`,
+          settledAmount: result.settledAmount.toString(),
+          network: paymentsService.x402.network(result.chain ?? chain),
+          payer: result.payer,
+        }))
+        log.info(`x402Guard allow via PAYMENT-SIGNATURE (scheme=${result.accepted.scheme}, amount=${result.settledAmount}, payer=${result.payer.slice(0, 10)})`)
+        // Mark paid-through so downstream access checks (e.g. agent-runs) exempt this caller
+        ;(req as any).x402Access = true
+        return true
+      }
+      log.warn('x402Guard rejected PAYMENT-SIGNATURE')
     }
-    log.warn('x402Guard rejected PAYMENT-SIGNATURE')
   }
   // ── v1: X-PAYMENT ──────────────────────────────────────────────────────
   if (headerPayment) {
-    const credited = await verifyAndCredit(headerPayment, chain)
-    if (credited !== null) {
-      log.info(`x402Guard allow via X-PAYMENT (tx=${headerPayment})`)
-      ;(req as any).x402Access = true
-      return true
+    // 同样按「一次性回执」处理：同一 tx 已消费过 → 拒绝重放。
+    if (await actoraPaymentStore.isCreditRecorded(headerPayment)) {
+      log.warn(`x402Guard rejected X-PAYMENT: tx already consumed (tx=${headerPayment})`)
+    } else {
+      const credited = await verifyAndCredit(headerPayment, chain)
+      if (credited !== null) {
+        log.info(`x402Guard allow via X-PAYMENT (tx=${headerPayment})`)
+        ;(req as any).x402Access = true
+        return true
+      }
     }
   }
   log.info(`x402Guard 402 (resource=${String(req.originalUrl)})`)

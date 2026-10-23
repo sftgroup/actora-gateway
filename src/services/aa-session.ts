@@ -83,7 +83,7 @@ export const DEFAULT_AA_CHAIN: AaChain = 'bsc'
 /**
  * 解析并校验目标链：
  *   ① 必须是已知链（AA_CHAINS）；
- *   ② 必须已部署 AA 栈（EntryPoint/Kernel/validator/session module 齐全）。
+ *   ② 必须已部署 AA 栈（EntryPoint/Kernel/validator 齐全）。
  * 任一不满足 → 422 明确报错，**绝不回退到其他链** —— 否则会在错误的链上
  * 发起 UserOp / 按错误的链计费（多链下 subscription_id / plan_id 只在链内唯一）。
  */
@@ -98,7 +98,7 @@ export function resolveAutoRenewChain(chain?: string): AaChain {
   }
   if (!aaChainSupported(c)) {
     const err = new Error(
-      `auto-renew is not available on '${c}': AA infrastructure (EntryPoint / Kernel / validator / session module) is not configured`,
+      `auto-renew is not available on '${c}': AA infrastructure (EntryPoint / Kernel / validator) is not configured`,
     ) as Error & { status?: number }
     err.status = 422
     throw err
@@ -1146,6 +1146,134 @@ export async function getSpendSession(subscriber: string): Promise<Array<{
     validUntil: Number(r.valid_until ?? 0),
     sessionSigner: String(r.session_signer),
   }))
+}
+
+export interface PrepareSpendSessionRevokeParams {
+  subscriber: string
+  chain?: string
+}
+
+/**
+ * 按次 session 撤销 ①：冻结撤销 UserOp（两段 batch）并返回 owner 待签 digest。
+ *
+ * 只认 v1 行：v0（旧 session module）没有 slot，链上定位不到，按 Keel 口径只能
+ * 让用户重新授权一次后由 v1 覆盖。digest 里绑定 nonce/gas，必须在此时冻结。
+ */
+export async function prepareSpendSessionRevoke(p: PrepareSpendSessionRevokeParams): Promise<{
+  accountAddress: string
+  sessionId: string
+  digest: string
+  validUntil: number
+}> {
+  if (!isAutoRenewEnabled()) throw new Error('Session authorization (ERC-4337) not enabled on this gateway')
+  const chain = resolveAutoRenewChain(p.chain)
+  const sub = p.subscriber.toLowerCase()
+  const pool = getPool()
+
+  const { rows } = await pool.query(
+    `SELECT account_address, session_id, valid_until, module_version
+       FROM aa_spend_sessions
+      WHERE subscriber = $1 AND chain = $2 AND status IN ('enabled','pending')
+      LIMIT 1`,
+    [sub, chain],
+  )
+  const row = rows[0]
+  if (!row) {
+    const err = new Error('no spend session to revoke on this chain') as Error & { status?: number }
+    err.status = 404
+    throw err
+  }
+  if (String(row.module_version) !== 'v1') {
+    const err = new Error(
+      'session was created by the legacy (v0) module and cannot be located on-chain — authorize again to migrate it to v1',
+    ) as Error & { status?: number }
+    err.status = 409
+    throw err
+  }
+
+  const draft = await buildDisableUserOpDraft(String(row.account_address), String(row.session_id), chain)
+  await pool.query(
+    `UPDATE aa_spend_sessions SET revoke_draft_json = $3::jsonb, updated_at = NOW()
+      WHERE subscriber = $1 AND chain = $2`,
+    [sub, chain, stringifyOwnerDraft(draft)],
+  )
+  log.info(`[aa-spend] revoke prepared: chain=${chain} sub=${sub} session=${String(row.session_id).slice(0, 10)}…`)
+  return {
+    accountAddress: String(row.account_address),
+    sessionId: String(row.session_id),
+    digest: draft.userOpHash,
+    validUntil: Number(row.valid_until ?? 0),
+  }
+}
+
+export interface RevokeSpendSessionParams {
+  subscriber: string
+  chain?: string
+  /** owner 对 prepare 返回 digest 的裸 ECDSA 签名（65 字节）。 */
+  ownerSignature: string
+  /** prepare 返回的 digest；传入时用于校验期间链上状态是否已变化。 */
+  userOpHash?: string
+}
+
+/**
+ * 按次 session 撤销 ②：把 owner 签名填进冻结的 op → 广播上链。
+ * 成功后停用登记行并抹掉本地加密的 session key（不留可用凭证）。
+ */
+export async function revokeSpendSession(p: RevokeSpendSessionParams): Promise<{
+  revoked: boolean
+  userOpHash: string
+  txHash: string | null
+}> {
+  if (!isAutoRenewEnabled()) throw new Error('Session authorization (ERC-4337) not enabled on this gateway')
+  const chain = resolveAutoRenewChain(p.chain)
+  const sub = p.subscriber.toLowerCase()
+  const pool = getPool()
+
+  const { rows } = await pool.query(
+    `SELECT session_id, revoke_draft_json, status
+       FROM aa_spend_sessions
+      WHERE subscriber = $1 AND chain = $2
+      LIMIT 1`,
+    [sub, chain],
+  )
+  const row = rows[0]
+  if (!row || row.status === 'disabled') {
+    const err = new Error('no active spend session to revoke on this chain') as Error & { status?: number }
+    err.status = 404
+    throw err
+  }
+  if (!row.revoke_draft_json) {
+    const err = new Error(
+      'revoke draft missing — call POST /spend-policy/session/revoke without ownerSignature first',
+    ) as Error & { status?: number }
+    err.status = 409
+    throw err
+  }
+  const draft = parseOwnerDraft(row.revoke_draft_json)
+  if (p.userOpHash && draft.userOpHash.toLowerCase() !== p.userOpHash.toLowerCase()) {
+    const err = new Error('session state changed since the revoke request was prepared — retry') as Error & { status?: number }
+    err.status = 409
+    throw err
+  }
+
+  const result = await submitUserOp({ ...draft.op, signature: p.ownerSignature }, { pollMs: 150_000, chain })
+  const revoked = result.status === 'confirmed' && Boolean(result.receipt?.success)
+  if (revoked) {
+    await pool.query(
+      `UPDATE aa_spend_sessions
+          SET status = 'disabled', session_key_enc = '', revoke_draft_json = NULL, updated_at = NOW()
+        WHERE subscriber = $1 AND chain = $2`,
+      [sub, chain],
+    )
+  }
+  log.info(
+    `[aa-spend] revoke: chain=${chain} sub=${sub} success=${revoked} op=${result?.userOpHash}`,
+  )
+  return {
+    revoked,
+    userOpHash: result?.userOpHash as string,
+    txHash: result?.receipt?.txHash ?? null,
+  }
 }
 
 /** status：用户的自动续订登记列表（含订阅/计划/资金视图，供前端展示与充值引导） */

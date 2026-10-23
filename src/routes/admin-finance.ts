@@ -43,7 +43,7 @@ router.get('/revenue', async (req: Request, res: Response) => {
   log.info(`admin/revenue called (ip=${req.ip}, query=${JSON.stringify(req.query)}, ua=${req.headers['user-agent'] ?? '-'})`)
   try {
     const pool = getPool()
-    const [sepoliaFees, bscFees, feeBps, fiatResult, channelResult, x402Payments, x402Balances, erc20Tokens] = await Promise.all([
+    const [sepoliaFees, bscFees, feeBps, fiatResult, channelResult, x402Payments, erc20Tokens] = await Promise.all([
       chainDataReader.platformFeesCollected('sepolia').then(f => f.toString()).catch(() => null),
       chainDataReader.platformFeesCollected('bsc').then(f => f.toString()).catch(() => null),
       chainDataReader.platformFeeBps('bsc').catch(() => null),
@@ -65,7 +65,6 @@ router.get('/revenue', async (req: Request, res: Response) => {
       pool.query(
         `SELECT COUNT(*) AS payments, COALESCE(SUM(amount_wei::numeric), 0) AS total_wei FROM x402_payments`
       ),
-      pool.query(`SELECT COALESCE(SUM(balance_wei::numeric), 0) AS outstanding_wei FROM x402_balances`),
       pool.query(
         `SELECT DISTINCT pay_token FROM subscription_plans
          WHERE pay_token IS NOT NULL AND pay_token <> ''
@@ -97,7 +96,7 @@ router.get('/revenue', async (req: Request, res: Response) => {
       },
       fiat: fiatResult.rows[0],
       channel: channelResult.rows[0],
-      x402: { ...x402Payments.rows[0], ...x402Balances.rows[0] },
+      x402: x402Payments.rows[0],
       note: 'on-chain/x402 amounts in wei; fiat amounts in cents',
     }
     log.info(

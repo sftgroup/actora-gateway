@@ -40,6 +40,19 @@ export interface ReputationLens {
   updatedAt: string
 }
 
+/** 逐条用户评价（canonical 索引库；0–100 分）。 */
+export interface AgentReview {
+  client: string
+  index: number
+  score: number
+  tag1: string
+  tag2: string
+  isRevoked: boolean
+  createdAt: string
+}
+
+const MAX_REVIEWS = 200
+
 /** 样本量 → 置信度分级（0/1–4/5–19/≥20）。 */
 export function confidenceFor(sampleCount: number): ReputationConfidence {
   if (sampleCount <= 0) return 'none'
@@ -164,4 +177,48 @@ export async function buildReputationLens(chain: ChainKey, agentId: number): Pro
     oracleAvailable,
     updatedAt: new Date().toISOString(),
   }
+}
+
+/**
+ * 逐条用户评价（canonical 事件索引库）。
+ *
+ * 只返回用户提交的 feedback：Oracle 的 `payment-settlement` 聚合镜像不计入 ——
+ * 它是客观分（O）的来源，不是一条用户评价。
+ * 已撤销的行保留（前端标注），不做静默丢弃。
+ */
+export async function loadAgentReviews(
+  chain: ChainKey,
+  agentId: number,
+  limit = 50,
+): Promise<AgentReview[]> {
+  const capped = Math.min(Math.max(1, Math.trunc(limit) || 50), MAX_REVIEWS)
+  const { rows } = await getPool().query(
+    `SELECT client_address, feedback_index, value, value_decimals, tag1, tag2, revoked, created_at
+       FROM reputation_feedback
+      WHERE chain = $1 AND agent_id = $2
+        AND tag1 NOT ILIKE '%payment-settlement%'
+        AND tag2 NOT ILIKE '%payment-settlement%'
+      ORDER BY created_at DESC, feedback_index DESC
+      LIMIT $3`,
+    [chain, agentId, capped],
+  )
+
+  return (rows as Array<{
+    client_address: string
+    feedback_index: string | number
+    value: string | number
+    value_decimals: number
+    tag1: string | null
+    tag2: string | null
+    revoked: boolean
+    created_at: Date | string | null
+  }>).map((r) => ({
+    client: String(r.client_address),
+    index: Number(r.feedback_index),
+    score: round6(normalizeScore(r.value, r.value_decimals) * 100),
+    tag1: String(r.tag1 ?? ''),
+    tag2: String(r.tag2 ?? ''),
+    isRevoked: Boolean(r.revoked),
+    createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at ?? ''),
+  }))
 }

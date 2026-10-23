@@ -9,6 +9,10 @@
 //   POST   /api/v1/spend-policy/check           按策略校验一笔支出（dry-run，不落流水）
 //   GET    /api/v1/spend-policy/approvals       超额审批队列
 //   POST   /api/v1/spend-policy/approvals/:id/decide   approve / reject
+//   GET    /api/v1/spend-policy/session         按次 session 授权状态
+//   POST   /api/v1/spend-policy/session/enable  创建 session + 返回 owner 待签 digest
+//   POST   /api/v1/spend-policy/session/confirm 提交 owner 签名（enable 上链）
+//   POST   /api/v1/spend-policy/session/revoke  两段式撤销：无签名=返回 digest，有签名=上链
 //
 // caveat 组合只是「给外部钱包建 ERC-7715 grant 用的描述」（enforcer 名称 + ABI
 // terms）；平台侧的强制点在 authorizeSpend（自动代付前），二者共用同一份策略。
@@ -30,7 +34,13 @@ import {
   type SpendChain,
   SPEND_CHAINS,
 } from '../services/spend-policy'
-import { confirmSpendSession, createSpendSession, getSpendSession } from '../services/aa-session'
+import {
+  confirmSpendSession,
+  createSpendSession,
+  getSpendSession,
+  prepareSpendSessionRevoke,
+  revokeSpendSession,
+} from '../services/aa-session'
 
 const router = Router()
 
@@ -130,6 +140,41 @@ router.post('/session/confirm', async (req: Request, res: Response) => {
     const status = Number(err?.status) || 500
     if (status >= 500) console.error('[spend-session] confirm failed:', err?.message ?? err)
     fail(res, status, 'SESSION_CONFIRM_FAILED', err?.message ?? '确认 session 授权失败')
+  }
+})
+
+router.post('/session/revoke', async (req: Request, res: Response) => {
+  const subscriber = requester(req)
+  if (!subscriber) return fail(res, 403, 'NO_WALLET', '当前登录态没有钱包地址')
+  const body = (req.body ?? {}) as Record<string, unknown>
+  const chain = typeof body.chain === 'string' ? body.chain : undefined
+  const ownerSignature = typeof body.ownerSignature === 'string' ? body.ownerSignature.trim() : ''
+  const userOpHash = typeof body.userOpHash === 'string' ? body.userOpHash.trim() : undefined
+
+  // 两段式：不带 ownerSignature = 冻结撤销 op 并返回 digest；带了 = 提交上链。
+  if (!ownerSignature) {
+    try {
+      res.json(await prepareSpendSessionRevoke({ subscriber, chain }))
+    } catch (err: any) {
+      const status = Number(err?.status) || 500
+      if (status >= 500) console.error('[spend-session] revoke prepare failed:', err?.message ?? err)
+      fail(res, status, status === 404 ? 'NO_SESSION' : 'SESSION_REVOKE_PREPARE_FAILED', err?.message ?? '准备撤销失败')
+    }
+    return
+  }
+
+  if (!/^0x[0-9a-fA-F]{130}$/.test(ownerSignature)) {
+    return fail(res, 400, 'INVALID_SIGNATURE', 'ownerSignature 必须是 65 字节十六进制（0x + 130 hex）')
+  }
+  if (userOpHash !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(userOpHash)) {
+    return fail(res, 400, 'INVALID_USER_OP_HASH', 'userOpHash 必须是 32 字节十六进制（0x + 64 hex）')
+  }
+  try {
+    res.json(await revokeSpendSession({ subscriber, chain, ownerSignature, userOpHash }))
+  } catch (err: any) {
+    const status = Number(err?.status) || 500
+    if (status >= 500) console.error('[spend-session] revoke failed:', err?.message ?? err)
+    fail(res, status, status === 404 ? 'NO_SESSION' : 'SESSION_REVOKE_FAILED', err?.message ?? '撤销 session 授权失败')
   }
 })
 

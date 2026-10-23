@@ -25,7 +25,7 @@ vi.mock('../src/services/reputation-chain', () => ({
   readOracleReputation: chainMocks.readOracleReputation,
 }))
 
-import { buildReputationLens, confidenceFor } from '../src/services/reputation-lens'
+import { buildReputationLens, confidenceFor, loadAgentReviews } from '../src/services/reputation-lens'
 
 const ORACLE = '0x00000000000000000000000000000000000000a1'
 const PAYER = '0x00000000000000000000000000000000000000b2'
@@ -179,5 +179,76 @@ describe('buildReputationLens — 加权与过滤', () => {
     const lens = await buildReputationLens('bsc', 12)
     expect(lens.subjective.value).toBe(0.85)
     expect(lens.subjective.sampleCount).toBe(1)
+  })
+})
+
+describe('loadAgentReviews — 逐条用户评价', () => {
+  it('把 canonical 行映射为 0–100 分并保留撤销标记', async () => {
+    dbMocks.query.mockResolvedValue({
+      rows: [
+        {
+          client_address: PAYER,
+          feedback_index: '3',
+          value: '80',
+          value_decimals: 0,
+          tag1: 'user-review',
+          tag2: 'quality',
+          revoked: false,
+          created_at: new Date('2026-10-20T10:00:00Z'),
+        },
+        {
+          client_address: OUTSIDER,
+          feedback_index: '1',
+          // 400 / 10^1 = 40 分（canonical 允许小数位）
+          value: '400',
+          value_decimals: 1,
+          tag1: 'user-review',
+          tag2: null,
+          revoked: true,
+          created_at: '2026-10-19T10:00:00Z',
+        },
+      ],
+    })
+
+    const reviews = await loadAgentReviews('bsc', 12)
+
+    expect(reviews).toEqual([
+      {
+        client: PAYER,
+        index: 3,
+        score: 80,
+        tag1: 'user-review',
+        tag2: 'quality',
+        isRevoked: false,
+        createdAt: '2026-10-20T10:00:00.000Z',
+      },
+      {
+        client: OUTSIDER,
+        index: 1,
+        score: 40,
+        tag1: 'user-review',
+        tag2: '',
+        isRevoked: true,
+        createdAt: '2026-10-19T10:00:00Z',
+      },
+    ])
+
+    const [sql, params] = dbMocks.query.mock.calls[0] as [string, unknown[]]
+    // Oracle 的支付聚合镜像不算用户评价
+    expect(sql).toContain("tag1 NOT ILIKE '%payment-settlement%'")
+    expect(params).toEqual(['bsc', 12, 50])
+  })
+
+  it('limit 收敛到 1–200（0/NaN → 50，超大 → 200）', async () => {
+    dbMocks.query.mockResolvedValue({ rows: [] })
+
+    await loadAgentReviews('bsc', 12, 0)
+    expect((dbMocks.query.mock.calls[0] as [string, unknown[]])[1]).toEqual(['bsc', 12, 50])
+
+    await loadAgentReviews('bsc', 12, 9999)
+    expect((dbMocks.query.mock.calls[1] as [string, unknown[]])[1]).toEqual(['bsc', 12, 200])
+
+    await loadAgentReviews('bsc', 12, Number.NaN)
+    expect((dbMocks.query.mock.calls[2] as [string, unknown[]])[1]).toEqual(['bsc', 12, 50])
   })
 })

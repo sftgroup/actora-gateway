@@ -8,8 +8,9 @@ dotenv.config()
 
 /**
  * 按链前缀读取 AA 栈（`AA_<PREFIX>_*`）。
- * 五项全非空才算该链「具备 AA 能力」——判定见 lib/aa-relay 的 aaStackFor /
+ * 四项全非空才算该链「具备 AA 能力」——判定见 lib/aa-relay 的 aaStackFor /
  * aaChainSupported。留空的链一律拒绝自动续订，绝不回退到其他链。
+ * 2026-10-23：Keel v1 已不使用旧 session module，`AA_<CHAIN>_SESSION_MODULE` 退役。
  */
 function aaStackFromEnv(prefix: string) {
   return {
@@ -17,7 +18,6 @@ function aaStackFromEnv(prefix: string) {
     kernelFactory: process.env[`AA_${prefix}_FACTORY`] || '',
     kernelImplementation: process.env[`AA_${prefix}_IMPLEMENTATION`] || '',
     ecdsaValidator: process.env[`AA_${prefix}_ECDSA_VALIDATOR`] || '',
-    sessionModule: process.env[`AA_${prefix}_SESSION_MODULE`] || '',
   }
 }
 
@@ -212,7 +212,7 @@ export const config = {
 
   // ── x402 pay-per-request (A2) ────────────────────────────────────────────
   // Enabled when X402_ENABLED=true; pay-to wallet receives native-token
-  // micropayments; verify endpoints credit x402_balances.
+  // micropayments; verify endpoints record receipts only (no balance ledger).
   x402Enabled: process.env.X402_ENABLED === 'true',
   x402PayTo: process.env.X402_PAY_TO || '',
   x402PriceWei: process.env.X402_PRICE_WEI || '5000000000000000', // 0.005 native（2026-10-22 口径 #6）

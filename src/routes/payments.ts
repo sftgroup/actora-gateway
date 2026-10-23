@@ -193,13 +193,11 @@ router.post('/verify', async (req: Request, res: Response, next) => {
       res.status(422).json({ error: 'Transaction is not a valid payment to the platform wallet' })
       return
     }
-    const balance = await paymentsService.balanceOf(verified.payer)
     res.json({
       verified: true,
       creditedWei: verified.creditedWei,
       payer: verified.payer,
       chain: verified.chain,
-      balanceWei: balance.toString(),
     })
   } catch (err) {
     if (sendPaymentError(res, err)) return
@@ -391,7 +389,7 @@ router.post('/a2a/settle', async (req: Request, res: Response, next) => {
       res.status(422).json({ error: 'Transaction is not a valid payment to the platform wallet' })
       return
     }
-    res.json({ verified: true, paymentId: String(paymentId), payer: result.payer, creditedWei: result.creditedWei, balanceWei: result.balanceWei })
+    res.json({ verified: true, paymentId: String(paymentId), payer: result.payer, creditedWei: result.creditedWei })
   } catch (err) {
     if (sendPaymentError(res, err)) return
     log.error(`a2a settle failed: ${(err as Error).message}`)
