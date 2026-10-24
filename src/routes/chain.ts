@@ -7,6 +7,7 @@
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
+import type { PlanDetail } from '@actora/sdk'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import type { ChainKey } from '../services/chain-data-reader'
 import { hasSubscriptionAccess } from '../services/subscription-access'
@@ -32,8 +33,16 @@ function assertChainConfigured(chain: ChainKey): boolean {
   return chainDataReader.isChainConfigured(chain)
 }
 
-function serializePlan(plan: { planId: number; agentId: number; creator: string; price: bigint; period: string; active: boolean; payToken: string; trialDays: number }) {
-  return { ...plan, price: plan.price.toString() }
+/** JSON 化：PlanDetail 的 5 个 bigint 字段全部转字符串（漏一个就 500）。 */
+function serializePlan(plan: PlanDetail) {
+  return {
+    ...plan,
+    price: plan.price.toString(),
+    subscriptionPrice: plan.subscriptionPrice.toString(),
+    usagePrice: plan.usagePrice.toString(),
+    maxUsage: plan.maxUsage.toString(),
+    totalUsageLimit: plan.totalUsageLimit.toString(),
+  }
 }
 
 // GET /api/v1/chain/health?chain= → live chain status (block number + totals)
