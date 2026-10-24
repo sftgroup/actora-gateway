@@ -449,6 +449,10 @@ export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHA
  */
 const POLL_INTERVAL_MS = 15_000
 const POLL_CHUNK_BLOCKS = 2_000
+// 公共 RPC 是负载均衡的多节点，`eth_blockNumber` 与紧随其后的 `eth_getLogs`
+// 可能落到链头相差 1–2 块的节点上，直接取 latest 会偶发
+// "block range extends beyond current head block"。留 2 块安全边距。
+const POLL_HEAD_LAG = 2
 
 const pollTimers: NodeJS.Timeout[] = []
 
@@ -470,12 +474,13 @@ function startLogPoller(opts: {
     try {
       const latest = await provider.getBlockNumber()
       if (lastBlock === null) {
-        lastBlock = latest
+        lastBlock = Math.max(0, latest - POLL_HEAD_LAG)
         return
       }
-      while (lastBlock < latest) {
+      const safeLatest = latest - POLL_HEAD_LAG
+      while (lastBlock < safeLatest) {
         const from = lastBlock + 1
-        const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, latest)
+        const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, safeLatest)
         const logs = (await contract.queryFilter(filter, from, to)) as ethers.EventLog[]
         for (const log of logs) onLog(log)
         lastBlock = to
