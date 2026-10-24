@@ -11,6 +11,7 @@
 // ---------------------------------------------------------------------------
 
 import { getPool } from '../lib/db'
+import { isPrimaryInstance } from '../lib/instance'
 import { CHAINS } from './chain-config'
 import {
   AGENT_CHAIN_KEYS,
@@ -109,6 +110,10 @@ async function runAllChains(): Promise<void> {
  * 立即跑一轮，之后 setInterval；返回定时器便于测试 / 优雅退出时清理。
  */
 export function startAgentDiscovery(): NodeJS.Timeout | null {
+  if (!isPrimaryInstance()) {
+    log.info('非 0 号实例，跳过发现器')
+    return null
+  }
   const raw = process.env.AGENT_DISCOVERY_INTERVAL_SEC
   const intervalSec = raw === undefined || raw === '' ? 300 : Number(raw)
   if (!Number.isFinite(intervalSec) || intervalSec <= 0) {

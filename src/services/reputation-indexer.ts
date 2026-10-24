@@ -17,6 +17,7 @@
 // ---------------------------------------------------------------------------
 
 import { getPool } from '../lib/db'
+import { isPrimaryInstance } from '../lib/instance'
 import { MARKET_CHAINS } from './chain-config'
 import type { ChainKey } from './chain-config'
 import {
@@ -234,6 +235,10 @@ async function tick(): Promise<void> {
  * 返回定时器（关闭时可 clearInterval）；未启动返回 null。
  */
 export function startReputationIndexer(): NodeJS.Timeout | null {
+  if (!isPrimaryInstance()) {
+    console.log('[reputation-indexer] skipped on this worker (NODE_APP_INSTANCE=' + process.env.NODE_APP_INSTANCE + ')')
+    return null
+  }
   const sec = Number(process.env.REPUTATION_INDEXER_INTERVAL_SEC ?? 300)
   if (!Number.isFinite(sec) || sec <= 0) {
     console.log('[reputation-indexer] disabled (REPUTATION_INDEXER_INTERVAL_SEC <= 0)')

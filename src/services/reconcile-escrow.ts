@@ -14,6 +14,7 @@
 
 import { createPublicClient, type Address } from 'viem'
 import { getPool } from '../lib/db'
+import { isPrimaryInstance } from '../lib/instance'
 import { config } from '../config'
 import { sendAlert } from '../lib/alert'
 import { log } from './chain-data-reader'
@@ -238,6 +239,10 @@ export async function runEscrowReconciliation(): Promise<EscrowReconcileResult> 
 }
 
 export function startEscrowReconciler(): void {
+  if (!isPrimaryInstance()) {
+    log.info('非 0 号实例，跳过 escrow 对账')
+    return
+  }
   if (timer) return
   const intervalSec = config.aaEscrowReconcileIntervalSec
   log.info(`[escrow-reconcile] starting (every ${intervalSec}s)`)

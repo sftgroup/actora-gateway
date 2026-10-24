@@ -28,6 +28,7 @@ import { createWalletClient, type Address, type Hex } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { config } from '../config'
 import { getPool } from '../lib/db'
+import { isPrimaryInstance } from '../lib/instance'
 import { CHAINS, normalizeChain, rpcTransport, type ChainKey } from './chain-config'
 import { log } from './chain-data-reader'
 import { oracleAddressFor, PAYMENT_REPUTATION_ORACLE_ABI, readOracleReputation } from './reputation-chain'
@@ -251,6 +252,10 @@ let timer: NodeJS.Timeout | null = null
  * 返回定时器（便于停止/测试）；关闭返回 null。
  */
 export function startReputationMirror(): NodeJS.Timeout | null {
+  if (!isPrimaryInstance()) {
+    console.log('[reputation-mirror] skipped on this worker (NODE_APP_INSTANCE=' + process.env.NODE_APP_INSTANCE + ')')
+    return null
+  }
   const raw = process.env.REPUTATION_MIRROR_INTERVAL_SEC
   const sec = raw === undefined || raw === '' ? 300 : Number(raw)
   if (!Number.isFinite(sec) || sec <= 0) {

@@ -50,6 +50,7 @@ import { startBackgroundJobs, stopBackgroundJobs } from './services/background-j
 import { startAgentDiscovery, stopAgentDiscovery } from './services/agent-discovery'
 import { startReputationIndexer } from './services/reputation-indexer'
 import { startReputationMirror, stopReputationMirror } from './services/reputation-mirror'
+import { getKeelStatusSnapshot, startKeelStatusMonitor } from './services/keel-status'
 
 const app = express()
 
@@ -327,5 +328,11 @@ app.listen(config.port, () => {
     startReputationMirror()
   } catch (err: any) {
     console.error('[Actora Gateway] reputation mirror failed to start:', err?.message)
+  }
+  // Keel chain-rpc 配额可观测（KEEL_STATUS_POLL_INTERVAL_SEC=0 关闭）。
+  try {
+    startKeelStatusMonitor()
+  } catch (err: any) {
+    console.error('[Actora Gateway] keel status monitor failed to start:', err?.message)
   }
 })

@@ -12,6 +12,7 @@ import { getPool } from '../lib/db'
 import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { CHAINS, MARKET_CHAINS, getProvider, type ChainKey } from './chain-config'
+import { isPrimaryInstance } from '../lib/instance'
 
 /** 默认链（未显式指定时同步的对外市场默认链）。 */
 const DEFAULT_CHAIN: ChainKey = 'bsc'
@@ -461,14 +462,8 @@ const POLL_HEAD_LAG = 2
 
 const pollTimers: NodeJS.Timeout[] = []
 
-/**
- * 集群下只让 0 号实例跑 indexer（pm2 cluster 会为每个 worker 注入
- * NODE_APP_INSTANCE=0/1）；否则两个 worker 双倍消耗 RPC 配额。
- */
-function indexerOwner(): boolean {
-  const instance = process.env.NODE_APP_INSTANCE
-  return instance === undefined || instance === '0'
-}
+/** 集群下只让 0 号实例跑 indexer（见 lib/instance.ts）。 */
+const indexerOwner = isPrimaryInstance
 
 function startLogPoller(opts: {
   label: string
