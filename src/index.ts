@@ -53,6 +53,11 @@ import { startReputationMirror, stopReputationMirror } from './services/reputati
 
 const app = express()
 
+// 网关只经 nginx（443）反代，8080 未对外放行；信任一跳代理才能拿到真实客户端 IP。
+// 不设的话 express-rate-limit 会把所有请求都当成 127.0.0.1，按 IP 限流（/rpc/:chain）
+// 退化成全局限流，并持续向 err.log 打 ERR_ERL_UNEXPECTED_X_FORWARDED_FOR。
+app.set('trust proxy', 1)
+
 // ── Security ──────────────────────────────────────────────────────────────
 
 app.use(helmet({
