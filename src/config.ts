@@ -185,7 +185,7 @@ export const config = {
   chainRpcUrlBase: process.env.CHAIN_RPC_URL_BASE || '',
 
   // ── Keel Chain RPC 鉴权（2026-10-22）─────────────────────────────────────
-  // Keel 的 chain-rpc 网关要求 `X-Service-Key`（另兼容 X-API-Key / Bearer）。
+  // Keel B 端 chain-rpc 只认 `Authorization: Bearer sk_wallet_*`（X-API-Key / X-Service-Key 会 401）。
   //   - CHAIN_RPC_KEY：统一 key；CHAIN_RPC_KEY_<CHAIN> 按链覆盖（优先级更高）。
   // 仅当该链 RPC 走 CHAIN_RPC_URL* 下沉入口时才随请求发送；走公共节点时**不发送**，
   // 避免把 key 泄露给第三方节点。解析见 services/chain-config.ts 的 rpcHeadersFor()。

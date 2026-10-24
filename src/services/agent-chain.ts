@@ -2,7 +2,7 @@
 // Actora Gateway — Agent Chain Reads (ERC-8004 IdentityRegistry)
 // ---------------------------------------------------------------------------
 // P2 后端唯一链读入口：认领 / 上架 / 发现器都经本文件读链，便于单测整体 mock。
-// 只依赖 CHAINS[chain] + rpcTransport(chain)（带 Keel X-Service-Key 鉴权头），
+// 只依赖 CHAINS[chain] + rpcTransport(chain)（带 Keel `Authorization: Bearer` 鉴权头），
 // 不使用公共节点裸 URL。
 // ---------------------------------------------------------------------------
 

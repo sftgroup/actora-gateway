@@ -123,7 +123,7 @@ export function x402CollectorFor(chain: ChainKey): X402Collector | null {
 
 export interface ChainInfo {
   rpcUrl: string
-  /** 该链 RPC 的鉴权头（Keel Chain RPC 的 `X-Service-Key`；走公共节点时为空对象）。 */
+  /** 该链 RPC 的鉴权头（Keel wallet chain-rpc 的 `Authorization: Bearer`；走公共节点时为空对象）。 */
   rpcHeaders: Record<string, string>
   chainId: number
   identityRegistry: string
@@ -208,7 +208,7 @@ export function rpcHeadersFor(chain: ChainKey): Record<string, string> {
 
 /**
  * 构建带鉴权头的 viem transport —— 所有 viem 客户端（public / wallet / AA SDK 注入）
- * 都应经此创建，避免下沉到 Keel 后因缺 `X-Service-Key` 收到 401。
+ * 都应经此创建，避免下沉到 Keel 后因缺 `Authorization: Bearer` 收到 401。
  */
 export function rpcTransport(chain: ChainKey): Transport {
   const headers = rpcHeadersFor(chain)
