@@ -196,7 +196,7 @@ export async function refreshWhitelistSnapshot(chain: ChainKey): Promise<Whiteli
 
   const inserted = await pool.query(
     `INSERT INTO reputation_whitelist_snapshots (chain, version, clients)
-     SELECT $1, COALESCE(MAX(version), 0) + 1, $2::jsonb
+     SELECT $1::varchar(16), COALESCE(MAX(version), 0) + 1, $2::jsonb
        FROM reputation_whitelist_snapshots WHERE chain = $1
      RETURNING version`,
     [chain, JSON.stringify(clients)],
