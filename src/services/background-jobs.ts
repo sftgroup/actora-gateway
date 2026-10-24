@@ -59,6 +59,12 @@ export function startBackgroundJobs(): void {
     )
 
     // Full-sync fallback timer (keeps agents table consistent if events are missed)
+    // 与 indexer 一致：仅集群 0 号实例执行，避免双份 RPC 消耗。
+    const indexerInstance = process.env.NODE_APP_INSTANCE
+    if (indexerInstance !== undefined && indexerInstance !== '0') {
+      console.log('[Actora Gateway] Agent sync skipped on this worker (NODE_APP_INSTANCE=' + indexerInstance + ')')
+      return
+    }
     if (config.agentsSyncIntervalSec > 0) {
       setInterval(() => {
         syncAgents().then(({ synced, total }) => {

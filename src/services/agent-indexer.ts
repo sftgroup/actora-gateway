@@ -446,8 +446,13 @@ export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHA
  * 也不请求历史状态，公共节点可用。
  *
  * 基线取「启动时最新块」，更早的事件由各 `sync*History()` 的启动回填补齐。
+ *
+ * 限流（Keel 上游 publicnode 仅 60 rpm）防控：
+ *  - 每链只开一个 poller，多个事件用 OR topics 合并成一次 `eth_getLogs`；
+ *  - 30s 一轮；失败指数退避（30s → 300s），避免 503 时形成重试风暴；
+ *  - 仅 pm2 集群的 0 号实例启动（见 indexerOwner()）。
  */
-const POLL_INTERVAL_MS = 15_000
+const POLL_INTERVAL_MS = 30_000
 const POLL_CHUNK_BLOCKS = 2_000
 // 公共 RPC 是负载均衡的多节点，`eth_blockNumber` 与紧随其后的 `eth_getLogs`
 // 可能落到链头相差 1–2 块的节点上，直接取 latest 会偶发
@@ -456,37 +461,68 @@ const POLL_HEAD_LAG = 2
 
 const pollTimers: NodeJS.Timeout[] = []
 
+/**
+ * 集群下只让 0 号实例跑 indexer（pm2 cluster 会为每个 worker 注入
+ * NODE_APP_INSTANCE=0/1）；否则两个 worker 双倍消耗 RPC 配额。
+ */
+function indexerOwner(): boolean {
+  const instance = process.env.NODE_APP_INSTANCE
+  return instance === undefined || instance === '0'
+}
+
 function startLogPoller(opts: {
   label: string
   provider: ethers.JsonRpcProvider
   contract: ethers.Contract
-  filter: ethers.DeferredTopicFilter
+  filter: ethers.DeferredTopicFilter | ethers.DeferredTopicFilter[]
   onLog: (log: ethers.EventLog) => void
 }): void {
   const { label, provider, contract, filter, onLog } = opts
+  const address = opts.contract.target as string
+  const filters = Array.isArray(filter) ? filter : [filter]
+  // topic0 = 事件签名哈希；本文件所有 filter 都不带索引参数过滤，直接取 fragment 即可
+  // （DeferredTopicFilter.getTopicFilter() 返回 Promise，不能在这里同步用）。
+  const topic0 = filters.map(f => f.fragment.topicHash)
+  const topics = topic0.length === 1 ? [topic0[0]] : [topic0]
+
   let lastBlock: number | null = null
   let running = false
   let lastWarnAt = 0
+  let failures = 0
+  let nextAttempt = 0
 
   const tick = async () => {
-    if (running) return
+    if (running || Date.now() < nextAttempt) return
     running = true
     try {
       const latest = await provider.getBlockNumber()
       if (lastBlock === null) {
         lastBlock = Math.max(0, latest - POLL_HEAD_LAG)
+        failures = 0
         return
       }
       const safeLatest = latest - POLL_HEAD_LAG
       while (lastBlock < safeLatest) {
         const from = lastBlock + 1
         const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, safeLatest)
-        const logs = (await contract.queryFilter(filter, from, to)) as ethers.EventLog[]
-        for (const log of logs) onLog(log)
+        const logs = await provider.getLogs({ address, topics, fromBlock: from, toBlock: to })
+        for (const log of logs) {
+          let parsed
+          try {
+            parsed = contract.interface.parseLog({ topics: [...log.topics], data: log.data })
+          } catch {
+            continue
+          }
+          if (!parsed) continue
+          onLog({ ...log, args: parsed.args } as unknown as ethers.EventLog)
+        }
         lastBlock = to
       }
+      failures = 0
     } catch (err) {
-      // 限流 / 临时故障：每分钟最多告警一次，下一轮自动重试（不推进基线）。
+      // 限流 / 临时故障：指数退避（30s × 2^n，上限 300s），每分钟最多告警一次。
+      failures = Math.min(failures + 1, 4)
+      nextAttempt = Date.now() + Math.min(POLL_INTERVAL_MS * 2 ** failures, 300_000)
       if (Date.now() - lastWarnAt > 60_000) {
         lastWarnAt = Date.now()
         console.warn(`[agent-indexer] ${label} poll failed:`, (err as Error).message)
@@ -615,6 +651,7 @@ async function fetchAgentOwner(contract: ethers.Contract, agentId: number): Prom
 
 /** Backfill the subscription_plans table from PlanCreated history (runs once on boot). */
 export async function syncPlanHistory(): Promise<number> {
+  if (!indexerOwner()) return 0
   let total = 0
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) continue
@@ -735,6 +772,7 @@ export async function syncSubscriptionHistory(): Promise<number> {
 
 /** Watch SubscriptionManager lifecycle events on all market chains → keep chain_subscriptions fresh. */
 export function startSubscriptionSyncWatchers(): void {
+  if (!indexerOwner()) return
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) {
       console.warn(`[agent-indexer] ${chain} not configured yet — subscription watcher skipped`)
@@ -753,31 +791,17 @@ export function startSubscriptionSyncWatchers(): void {
       )
     }
 
-    for (const eventName of ['SubscriptionCreated', 'SubscriptionRenewed'] as const) {
-      startLogPoller({
-        label: `${eventName} [${chain}]`,
-        provider,
-        contract,
-        filter: contract.filters[eventName](),
-        onLog: (log) => resync(Number(log.args.subscriptionId)),
-      })
-    }
-
-    // Cancellation is a cheap SQL update — no chain read needed (DB status 3 = Cancelled).
+    // 三种生命周期事件合并为一次 eth_getLogs（OR topics），每链每轮只发一次请求。
     startLogPoller({
-      label: `SubscriptionCancelled [${chain}]`,
+      label: `subscriptions [${chain}]`,
       provider,
       contract,
-      filter: contract.filters.SubscriptionCancelled(),
-      onLog: (log) => {
-        const subscriptionId = Number(log.args.subscriptionId)
-        getPool().query(
-          `UPDATE chain_subscriptions SET status = 3, updated_at = NOW() WHERE chain = $1 AND subscription_id = $2`,
-          [chain, subscriptionId]
-        ).catch(err =>
-          console.error(`[agent-indexer] subscription status update failed for #${subscriptionId} on ${chain}:`, err.message)
-        )
-      },
+      filter: [
+        contract.filters.SubscriptionCreated(),
+        contract.filters.SubscriptionRenewed(),
+        contract.filters.SubscriptionCancelled(),
+      ],
+      onLog: (log) => resync(Number(log.args.subscriptionId)),
     })
 
     console.log(`[agent-indexer] Subscription sync watcher started for ${chain}`)
