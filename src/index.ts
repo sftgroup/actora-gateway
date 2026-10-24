@@ -119,6 +119,7 @@ app.get('/api/v1/health', async (_req, res) => {
     services.lastSyncAt = (row.last_sync as Date | null)?.toISOString?.() ?? null
   }
   services.autoRenew = autoRenewResult.status === 'fulfilled' ? autoRenewResult.value : null
+  services.keel = getKeelStatusSnapshot()
 
   const degraded = services.chain === 'disconnected' || services.database === 'disconnected'
   res.status(degraded ? 503 : 200).json({ status: degraded ? 'degraded' : 'ok', services, time: new Date().toISOString() })
