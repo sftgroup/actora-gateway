@@ -21,7 +21,7 @@ import { createPublicClient, createWalletClient } from 'viem'
 import type { Address, PublicClient, WalletClient } from 'viem'
 import { AgentRegistry, SubscriptionManager, subscribeToEvents } from '@actora/sdk'
 import type { AgentSummary, ActoraChainEvent, ActoraEventType, PlanDetail, SubscriptionDetail } from '@actora/sdk'
-import { CHAINS, rpcTransport } from './chain-config'
+import { CHAINS, rpcTransport, isCanonicalIdentity } from './chain-config'
 import type { ChainInfo, ChainKey } from './chain-config'
 import { ZERO_ADDRESS } from '../lib/constants'
 
@@ -137,6 +137,12 @@ export class ChainDataReader {
 
   /** Total number of registered agents (monotonic max agent ID). */
   async totalAgents(chain: ChainKey): Promise<number> {
+    // canonical 共享单例的 totalAgents 需要全量日志推导（38 万+），对外只暴露我们索引的白名单规模。
+    if (isCanonicalIdentity(chain)) {
+      const n = CHAINS[chain].agentWhitelist.length
+      log.info(`totalAgents(chain=${chain}, canonical) → ${n} (whitelist)`)
+      return n
+    }
     const n = await this.getRegistry(chain).totalAgents()
     log.info(`totalAgents(chain=${chain}) → ${n}`)
     return n
@@ -149,6 +155,20 @@ export class ChainDataReader {
   async listAgents(chain: ChainKey, options: ListAgentsOptions = {}): Promise<AgentSummary[]> {
     const t0 = Date.now()
     try {
+      // canonical：只遍历白名单（避免 SDK 从 0 扫到 38 万），逐 id 直读。
+      if (isCanonicalIdentity(chain)) {
+        const from = options.fromId ?? Number.NEGATIVE_INFINITY
+        const to = options.toId ?? Number.POSITIVE_INFINITY
+        const picked = CHAINS[chain].agentWhitelist.filter((id) => id >= from && id <= to)
+        const registry = this.getRegistry(chain)
+        const agents: AgentSummary[] = []
+        for (const id of picked) {
+          const [agent] = await registry.getAllAgents({ ...options, fromId: id, toId: id, batchSize: 1 })
+          if (agent) agents.push(agent)
+        }
+        log.info(`listAgents(chain=${chain}, canonical) → ${agents.length}/${picked.length} in ${Date.now() - t0}ms`)
+        return agents
+      }
       const agents = await this.getRegistry(chain).getAllAgents(options)
       log.info(
         `listAgents(chain=${chain}, ${JSON.stringify(options)}) → ${agents.length} agents in ${Date.now() - t0}ms`

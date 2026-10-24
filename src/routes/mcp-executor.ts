@@ -12,6 +12,7 @@ import { chainDataReader } from '../services/chain-data-reader'
 import { CHAINS, getProvider, normalizeChainIn } from '../services/chain-config'
 import type { ChainKey } from '../services/chain-config'
 import { hasSubscriptionAccess } from '../services/subscription-access'
+import { listOwnedAgentIds } from '../services/agent-access'
 import { MCP_TOOLS } from './mcp-tools'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { isEvmAddress } from '../lib/address'
@@ -209,7 +210,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       // ── Identity (SDK-backed via ChainDataReader) ─────────────────
       case 'actora_identity_list': {
         const owner = args.ownerAddress as string
-        const ids = await chainDataReader.getAgentsByOwner(ck, owner as Address)
+        const ids = await listOwnedAgentIds(ck, owner)
         return { agentIds: ids, owner, chain: chainLabel, chainId }
       }
       case 'actora_identity_get': {

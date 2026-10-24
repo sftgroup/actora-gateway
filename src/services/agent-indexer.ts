@@ -11,7 +11,7 @@ import { parseTokenURIJSON } from '@actora/sdk'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'
-import { CHAINS, MARKET_CHAINS, getProvider, type ChainKey } from './chain-config'
+import { CHAINS, MARKET_CHAINS, getProvider, isCanonicalIdentity, type ChainKey } from './chain-config'
 import { isPrimaryInstance } from '../lib/instance'
 
 /** 默认链（未显式指定时同步的对外市场默认链）。 */
@@ -20,6 +20,15 @@ const DEFAULT_CHAIN: ChainKey = 'bsc'
 /** 链是否已开通（IdentityRegistry + SubscriptionManager 均已配置真实地址）。 */
 function chainConfigured(chain: ChainKey): boolean {
   return CHAINS[chain].identityRegistry !== ZERO_ADDRESS && CHAINS[chain].subscriptionManager !== ZERO_ADDRESS
+}
+
+/**
+ * 该 agentId 是否允许进入索引：legacy 链全收；canonical 共享单例只收白名单，
+ * 避免 watcher 把外部项目铸造的 agent 写进我们的 agents 表。
+ */
+function isIndexableAgent(chain: ChainKey, agentId: number): boolean {
+  if (!isCanonicalIdentity(chain)) return true
+  return CHAINS[chain].agentWhitelist.includes(agentId)
 }
 
 /** 按链选择 RPC provider（进程内单例，带 Keel 鉴权头；勿每次 new，会泄漏重试循环）。 */
@@ -376,14 +385,15 @@ export async function syncAgentsForChain(chain: ChainKey = DEFAULT_CHAIN): Promi
     ids = []
     for (let i = 1; i <= total; i++) ids.push(i)
   } else {
-    const fromBlock = CHAINS[chain].identitySyncFromBlock
-    const logs = (await contract.queryFilter(contract.filters.Transfer(), fromBlock).catch(() => [])) as readonly ethers.EventLog[]
-    const seen = new Set<number>()
-    for (const log of logs) {
-      const tokenId = log.args?.tokenId
-      if (tokenId !== undefined) seen.add(Number(tokenId))
+    // canonical 是共享单例（BSC 38 万+ agent），日志派生会拖垮 RPC —— 只同步白名单。
+    const whitelist = CHAINS[chain].agentWhitelist
+    if (whitelist.length === 0) {
+      console.error(
+        `[agent-indexer] ${chain} identity 已切 canonical 但未配置 CANONICAL_AGENT_WHITELIST —— 拒绝全量扫描`
+      )
+      return { synced: 0, total: 0 }
     }
-    ids = [...seen].sort((a, b) => a - b)
+    ids = [...whitelist].sort((a, b) => a - b)
   }
 
   if (ids.length === 0) return { synced: 0, total: 0 }
@@ -425,6 +435,7 @@ export async function syncAgents(): Promise<{ synced: number; total: number }> {
 
 /** Sync a single agent (mint/transfer event). Returns true when upserted. */
 export async function syncAgentId(agentId: number, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
+  if (!isIndexableAgent(chain, agentId)) return false
   const provider = chainProvider(chain)
   const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, provider)
   return fetchAndUpsertAgent(agentId, contract, chain)
@@ -563,6 +574,7 @@ export function startAgentSyncWatchers(): void {
       onLog: (log) => {
         const to = String(log.args.to)
         const agentId = Number(log.args.tokenId)
+        if (!isIndexableAgent(chain, agentId)) return
         if (to.toLowerCase() === ZERO_ADDRESS) {
           removeAgent(agentId, chain).catch(err =>
             console.error(`[agent-indexer] remove failed for #${agentId} on ${chain}:`, err.message)

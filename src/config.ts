@@ -21,6 +21,26 @@ function aaStackFromEnv(prefix: string) {
   }
 }
 
+/**
+ * 解析 canonical 身份白名单：`bsc:382297,382298;base:1123065`。
+ *
+ * canonical IdentityRegistry 是跨项目共享单例（BSC 已有 38 万+ agent），无法全量枚举；
+ * 索引器只处理白名单内的 id。留空 = 该链不做 canonical 索引（拒绝全量扫描）。
+ */
+function parseAgentWhitelist(raw: string): Record<string, number[]> {
+  const out: Record<string, number[]> = {}
+  for (const part of raw.split(';')) {
+    const [chain, ids] = part.split(':')
+    if (!chain || !ids) continue
+    const list = ids
+      .split(',')
+      .map((x) => parseInt(x.trim(), 10))
+      .filter((n) => Number.isSafeInteger(n) && n >= 0)
+    if (list.length > 0) out[chain.trim().toLowerCase()] = list
+  }
+  return out
+}
+
 export const config = {
   port: parseInt(process.env.PORT || '3090', 10),
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -108,8 +128,9 @@ export const config = {
   // 付费层 2026-10-24 换代（新 SM/A2A 由 DeployCanonicalExtensions 部署，绑定 legacy identity）
   plansSyncFromBlockBsc: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_BSC || '129441669', 10),
   subscriptionsSyncFromBlockBsc: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_BSC || '129441669', 10),
-  identitySyncFromBlockBsc: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_BSC || '122277574', 10),
-  identityRegistryBsc: process.env.IDENTITY_REGISTRY_BSC || '0xeF96D883e1082E3e102d925c8190A13EEC1ffF33',
+  // 身份层 2026-10-24 迁移：切 ERC-8004 canonical 单例（旧 0xeF96 仅作只读存档）
+  identitySyncFromBlockBsc: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_BSC || '129441669', 10),
+  identityRegistryBsc: process.env.IDENTITY_REGISTRY_BSC || '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
   subscriptionManagerBsc: process.env.SUBSCRIPTION_MANAGER_BSC || '0x5a36150C5865B4dA16218724a1c5668561E4d981',
   a2aProtocolBsc: process.env.A2A_PROTOCOL_BSC || '0x97cad48D250C00A394449A5E613773e82b20089D',
   reputationRegistryBsc: process.env.REPUTATION_REGISTRY_BSC || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
@@ -123,8 +144,8 @@ export const config = {
   chainIdEthereum: parseInt(process.env.CHAIN_ID_ETHEREUM || '1', 10),
   plansSyncFromBlockEthereum: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_ETHEREUM || '26259798', 10),
   subscriptionsSyncFromBlockEthereum: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_ETHEREUM || '26259798', 10),
-  identitySyncFromBlockEthereum: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_ETHEREUM || '25992521', 10),
-  identityRegistryEthereum: process.env.IDENTITY_REGISTRY_ETHEREUM || '0xb38BC382aA438F8B4f0BFA902041330Bc14DD02e',
+  identitySyncFromBlockEthereum: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_ETHEREUM || '26259798', 10),
+  identityRegistryEthereum: process.env.IDENTITY_REGISTRY_ETHEREUM || '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
   subscriptionManagerEthereum: process.env.SUBSCRIPTION_MANAGER_ETHEREUM || '0xF3D14ac4D51BC4B7354838af3137248476D540BD',
   a2aProtocolEthereum: process.env.A2A_PROTOCOL_ETHEREUM || '0x5a36150C5865B4dA16218724a1c5668561E4d981',
   reputationRegistryEthereum: process.env.REPUTATION_REGISTRY_ETHEREUM || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
@@ -134,8 +155,8 @@ export const config = {
   chainIdBase: parseInt(process.env.CHAIN_ID_BASE || '8453', 10),
   plansSyncFromBlockBase: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_BASE || '53011518', 10),
   subscriptionsSyncFromBlockBase: parseInt(process.env.SUBSCRIPTIONS_SYNC_FROM_BLOCK_BASE || '53011518', 10),
-  identitySyncFromBlockBase: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_BASE || '51401326', 10),
-  identityRegistryBase: process.env.IDENTITY_REGISTRY_BASE || '0x37f3919D64d648ddF70747e159fd9A1c6890CA3b',
+  identitySyncFromBlockBase: parseInt(process.env.IDENTITY_SYNC_FROM_BLOCK_BASE || '53011518', 10),
+  identityRegistryBase: process.env.IDENTITY_REGISTRY_BASE || '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
   subscriptionManagerBase: process.env.SUBSCRIPTION_MANAGER_BASE || '0x41A42cDe1bd7AA39a9beB3745Ae08f50e8656B36',
   a2aProtocolBase: process.env.A2A_PROTOCOL_BASE || '0x88cce24854505e2d3DC8625a0Bf27Cca10f901C1',
   reputationRegistryBase: process.env.REPUTATION_REGISTRY_BASE || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
@@ -146,6 +167,8 @@ export const config = {
   // 身份层唯一来源；扩展合约（Oracle / Validation / Settlement）以它为构造依赖。
   canonicalIdentityRegistry:
     process.env.CANONICAL_IDENTITY_REGISTRY || '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
+  /** canonical 身份索引白名单（`bsc:1,2;base:3`）；空 = 该链不再索引，禁止全量扫描。 */
+  canonicalAgentWhitelist: parseAgentWhitelist(process.env.CANONICAL_AGENT_WHITELIST || ''),
   canonicalReputationRegistry:
     process.env.CANONICAL_REPUTATION_REGISTRY || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
 

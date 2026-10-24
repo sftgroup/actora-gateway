@@ -26,6 +26,12 @@ vi.mock('../src/services/aa-account', () => ({
   predictSmartAccount: predictSmartAccountMock,
 }))
 
+// 这些用例覆盖 legacy 行为（链上枚举兜底）：显式关闭 canonical 分支。
+vi.mock('../src/services/chain-config', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/chain-config')>()
+  return { ...actual, isCanonicalIdentity: () => false }
+})
+
 import { canAccessAgent, resolveAgentAccess } from '../src/services/agent-access'
 
 const SA = '0x39d8a86772f6cd25526a0cc2e5a2971fdcdcf6d2'
@@ -96,6 +102,14 @@ describe('canAccessAgent', () => {
     expect(predictSmartAccountMock).toHaveBeenCalledTimes(1)
   })
 
+  it('放行：agents 表归属（canonical 迁移后不依赖链上枚举）', async () => {
+    queryMock.mockResolvedValue({ rows: [{ id: 382277 }] })
+
+    expect(await canAccessAgent('0xDDD1', 382277)).toBe(true)
+    expect(hasSubscriptionAccessMock).not.toHaveBeenCalled()
+    expect(predictSmartAccountMock).not.toHaveBeenCalled()
+  })
+
   it('拒绝：unknown / 空订阅者', async () => {
     expect(await canAccessAgent('unknown', 65)).toBe(false)
     expect(await canAccessAgent('', 65)).toBe(false)
@@ -145,11 +159,11 @@ describe('canAccessAgent — 缺省链按 agents 表解析（多链）', () => {
     expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xbbb3', 88, 'bsc')
   })
 
-  it('显式传 chain 时不查表', async () => {
+  it('显式传 chain 时不查链解析表', async () => {
     mockChain('bsc')
 
     expect(await canAccessAgent('0xBBB4', 89, 'bsc')).toBe(false)
-    expect(queryMock).not.toHaveBeenCalled()
+    expect(chainQueries()).toBe(0)
   })
 
   it('中心化 agent（负 ID）不查链，走 agents 表归属判定', async () => {

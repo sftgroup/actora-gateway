@@ -146,6 +146,8 @@ export interface ChainInfo {
   identitySyncFromBlock: number
   /** canonical ReputationRegistry `NewFeedback` 扫描起始块（0 = 从最新块开始）。 */
   reputationSyncFromBlock: number
+  /** canonical 身份索引白名单（非空且地址为 canonical 时，索引器只处理这些 id）。 */
+  agentWhitelist: number[]
 }
 
 /** 各链的默认（公共节点）RPC —— WS3 前的直连口径，留作回滚兜底。 */
@@ -269,6 +271,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlock,
     identitySyncFromBlock: config.identitySyncFromBlock,
     reputationSyncFromBlock: 0,
+    agentWhitelist: [],
   },
   bsc: {
     rpcUrl: rpcUrlFor('bsc'),
@@ -287,6 +290,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBsc,
     identitySyncFromBlock: config.identitySyncFromBlockBsc,
     reputationSyncFromBlock: config.reputationSyncFromBlockBsc,
+    agentWhitelist: config.canonicalAgentWhitelist?.bsc ?? [],
   },
   // ── 预留：Ethereum / Base（合约未部署，地址为 ZERO_ADDRESS → watcher 自动跳过）──
   ethereum: {
@@ -306,6 +310,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockEthereum,
     identitySyncFromBlock: config.identitySyncFromBlockEthereum,
     reputationSyncFromBlock: config.reputationSyncFromBlockEthereum,
+    agentWhitelist: config.canonicalAgentWhitelist?.ethereum ?? [],
   },
   base: {
     rpcUrl: rpcUrlFor('base'),
@@ -324,7 +329,24 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionsSyncFromBlock: config.subscriptionsSyncFromBlockBase,
     identitySyncFromBlock: config.identitySyncFromBlockBase,
     reputationSyncFromBlock: config.reputationSyncFromBlockBase,
+    agentWhitelist: config.canonicalAgentWhitelist?.base ?? [],
   },
+}
+
+/**
+ * 该链是否已切到 ERC-8004 canonical 身份单例。
+ *
+ * canonical 是跨项目共享单例（BSC 38 万+ agent），**不能**做全量枚举 / 日志派生；
+ * 所有身份读取路径必须改走 DB 或白名单。
+ */
+export function isCanonicalIdentity(chain: ChainKey): boolean {
+  const address = CHAINS[chain]?.identityRegistry
+  const canonical = config.canonicalIdentityRegistry
+  return (
+    typeof address === 'string' &&
+    typeof canonical === 'string' &&
+    address.toLowerCase() === canonical.toLowerCase()
+  )
 }
 
 /** 已注册链名的运行时集合（normalizeChain 的白名单来源，即 CHAINS 的键）。 */

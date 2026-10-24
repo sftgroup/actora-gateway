@@ -10,7 +10,7 @@
 // ---------------------------------------------------------------------------
 
 import type { ChainKey } from './chain-config'
-import { CHAINS } from './chain-config'
+import { CHAINS, isCanonicalIdentity } from './chain-config'
 import { hasSubscriptionAccess } from './subscription-access'
 import { predictSmartAccount } from './aa-account'
 import { isAaChain } from '../lib/aa-relay'
@@ -72,6 +72,34 @@ async function resolveAgentChains(agentId: number): Promise<ChainKey[]> {
   return chains
 }
 
+// ── 归属判定：DB 优先，链上枚举仅用于 legacy ──────────────────────────────
+// canonical 实现下 `getAgentsByOwner` 需全量扫 Transfer 日志（共享单例 38 万+ agent），
+// 因此 canonical 链一律以 `agents` 表（索引器已写入 owner）为准；legacy 链保留链上兜底。
+/** 某地址在指定链上拥有的 agentId（DB 优先；legacy 链再并上链上枚举结果）。 */
+export async function listOwnedAgentIds(chain: ChainKey, owner: string): Promise<number[]> {
+  const ids = new Set<number>()
+  try {
+    const { rows } = await getPool().query(
+      `SELECT id FROM agents WHERE chain = $1 AND LOWER(owner) = $2`,
+      [chain, owner.toLowerCase()]
+    )
+    for (const r of rows) {
+      const id = Number(r.id)
+      if (Number.isInteger(id)) ids.add(id)
+    }
+  } catch (err) {
+    log.warn(`listOwnedAgentIds db failed (chain=${chain}): ${(err as Error).message}`)
+  }
+  if (!isCanonicalIdentity(chain)) {
+    try {
+      for (const id of await chainDataReader.getAgentsByOwner(chain, owner as `0x${string}`)) ids.add(id)
+    } catch (err) {
+      log.warn(`listOwnedAgentIds chain failed (chain=${chain}): ${(err as Error).message}`)
+    }
+  }
+  return [...ids].sort((a, b) => a - b)
+}
+
 // ── owner EOA → 派生智能账户（进程内缓存；派生失败不缓存，避免误固化） ──────
 const smartAccountCache = new Map<string, string>()
 
@@ -101,27 +129,26 @@ async function hasAccess(sub: string, agentId: number, chain: ChainKey): Promise
 
   let ok = false
   try {
-    // 1. Owned by the caller (IdentityRegistry owner)
-    const owned = await chainDataReader.getAgentsByOwner(chain, sub as `0x${string}`)
-    if (owned.includes(agentId)) {
-      ok = true
-    } else {
-      // 1b. Centralized agent — ownership lives in the agents table (no chain token).
-      if (agentId < 0) {
-        const { rows } = await getPool().query(
-          `SELECT 1 FROM agents WHERE id = $1 AND LOWER(owner) = $2 AND is_active`,
-          [agentId, sub]
-        )
-        ok = rows.length > 0
-      }
-      // 2. Subscribed (chain OR fiat/x402 — fiat_subscriptions covers central plans)
-      if (!ok) ok = await hasSubscriptionAccess(sub, agentId, chain)
-      // 3. 主体是 EOA，但订阅可能记在其派生智能账户名下（App 内 escrow 付款的
-      //    Deposited.user = 智能账户）——派生仅在 内部测试链（AA 栈所在链）。
-      if (!ok && isAaChain(chain)) {
-        const sa = await resolveSmartAccount(sub)
-        if (sa) ok = await hasSubscriptionAccess(sa, agentId, chain)
-      }
+    // 1. Owned by the caller (canonical 走 DB；legacy 走链上枚举)
+    if (agentId >= 0) {
+      const owned = await listOwnedAgentIds(chain, sub)
+      if (owned.includes(agentId)) ok = true
+    }
+    // 1b. Centralized agent — ownership lives in the agents table (no chain token).
+    if (!ok && agentId < 0) {
+      const { rows } = await getPool().query(
+        `SELECT 1 FROM agents WHERE id = $1 AND LOWER(owner) = $2 AND is_active`,
+        [agentId, sub]
+      )
+      ok = rows.length > 0
+    }
+    // 2. Subscribed (chain OR fiat/x402 — fiat_subscriptions covers central plans)
+    if (!ok) ok = await hasSubscriptionAccess(sub, agentId, chain)
+    // 3. 主体是 EOA，但订阅可能记在其派生智能账户名下（App 内 escrow 付款的
+    //    Deposited.user = 智能账户）——派生仅在 内部测试链（AA 栈所在链）。
+    if (!ok && isAaChain(chain)) {
+      const sa = await resolveSmartAccount(sub)
+      if (sa) ok = await hasSubscriptionAccess(sa, agentId, chain)
     }
   } catch (err) {
     log.warn(`hasAccess failed: ${(err as Error).message}`)
@@ -202,11 +229,11 @@ export async function filterAccessibleAgents<T extends { id: number; owner?: str
   const sub = (subscriber || '').toLowerCase()
   if (!sub || sub === 'unknown') return []
 
-  // Fast path: on-chain owned IDs in one read (仅显式链), then per-agent checks
+  // Fast path: DB-owned IDs in one query（canonical）/ on-chain enumeration（legacy）
   let owned = new Set<number>()
   if (chain) {
     try {
-      owned = new Set(await chainDataReader.getAgentsByOwner(chain, sub as `0x${string}`))
+      owned = new Set(await listOwnedAgentIds(chain, sub))
     } catch {
       // fall through to per-agent checks below
     }

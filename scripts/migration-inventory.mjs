@@ -132,7 +132,7 @@ async function scanDb(pool) {
          FROM subscription_plans ORDER BY chain, plan_id`,
     ),
     pool.query(
-      `SELECT chain, subscription_id, agent_id, plan_id, subscriber, status, end_time
+      `SELECT chain, subscription_id, agent_id, subscriber, status, expires_at
          FROM chain_subscriptions ORDER BY chain, subscription_id`,
     ),
   ])

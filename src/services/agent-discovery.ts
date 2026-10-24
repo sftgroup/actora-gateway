@@ -12,7 +12,7 @@
 
 import { getPool } from '../lib/db'
 import { isPrimaryInstance } from '../lib/instance'
-import { CHAINS } from './chain-config'
+import { CHAINS, isCanonicalIdentity } from './chain-config'
 import {
   AGENT_CHAIN_KEYS,
   latestBlockNumber,
@@ -96,6 +96,12 @@ let timer: NodeJS.Timeout | null = null
 
 async function runAllChains(): Promise<void> {
   for (const chain of AGENT_CHAIN_KEYS) {
+    // canonical 是共享单例：Registered 事件里绝大多数是外部项目的 agent，
+    // 纳入候选池既无意义又会瞬间灌入几十万行 —— 该链关闭自动发现。
+    if (isCanonicalIdentity(chain)) {
+      log.info(`chain=${chain} identity=canonical — discovery skipped`)
+      continue
+    }
     try {
       await runAgentDiscoveryOnce(chain)
     } catch (err) {
