@@ -56,6 +56,11 @@ export type KeelStatusSnapshot = {
 
 let timer: NodeJS.Timeout | null = null
 let snapshot: KeelStatusSnapshot | null = null
+/** 累计计数器（rpmExhausted / getLogsRejected）的上一轮值 —— 只在「新增」时告警。 */
+const lastCounters = new Map<string, { rpmExhausted: number; getLogsRejected: number }>()
+
+/** 只关注我们实际使用的链；status 还会返回 oxa/solana/polygon 等无关链。 */
+const MONITORED_CHAINS = new Set(['sepolia', 'bsc', 'ethereum', 'base'])
 
 export function getKeelStatusSnapshot(): KeelStatusSnapshot | null {
   return snapshot
@@ -112,6 +117,7 @@ async function poll(url: string, key: string): Promise<void> {
     const body = (await res.json()) as { data?: { chains?: Record<string, KeelChainStatus> } }
     const chains: Record<string, KeelChainSummary> = {}
     for (const [name, chain] of Object.entries(body.data?.chains ?? {})) {
+      if (!MONITORED_CHAINS.has(name)) continue
       const summary = summarize(chain)
       chains[name] = summary
       const peak = summary.peak
@@ -121,13 +127,15 @@ async function poll(url: string, key: string): Promise<void> {
         `[keel-status] ${name} active=${summary.active}/${summary.total} ` +
         `rpmExhausted=${summary.rpmExhausted} cooling=${summary.coolingDown} ` +
         `getLogsRejected=${summary.getLogsRejected} peak=${peak}`
-      if (
-        summary.rpmExhausted > 0 ||
-        summary.getLogsRejected > 0 ||
-        summary.active === 0 ||
-        (summary.peak?.pct ?? 0) >= 0.9
-      ) {
-        console.warn(`[keel-status] WARN ${line}`)
+      const prev = lastCounters.get(name)
+      const newExhausted = prev ? Math.max(0, summary.rpmExhausted - prev.rpmExhausted) : 0
+      const newRejected = prev ? Math.max(0, summary.getLogsRejected - prev.getLogsRejected) : 0
+      lastCounters.set(name, {
+        rpmExhausted: summary.rpmExhausted,
+        getLogsRejected: summary.getLogsRejected,
+      })
+      if (newExhausted > 0 || newRejected > 0 || summary.active === 0 || (summary.peak?.pct ?? 0) >= 0.9) {
+        console.warn(`${line} newExhausted=${newExhausted} newRejected=${newRejected}`)
       } else {
         console.log(line)
       }
