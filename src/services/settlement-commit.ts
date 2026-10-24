@@ -53,11 +53,10 @@ export interface SettleCommitResult {
   txHash?: Hex
 }
 
-/** 是否具备提交条件（开启 + 地址 + writer 私钥）。 */
+/** 是否具备提交条件（开关 + writer 私钥；registry 地址按结算所在链取，见下）。 */
 export function settlementCommitEnabled(): boolean {
   return (
     config.settlementCommitEnabled &&
-    /^0x[0-9a-fA-F]{40}$/.test(config.settlementRegistryAddress) &&
     /^0x[0-9a-fA-F]{64}$/.test(config.settlementWriterPrivateKey)
   )
 }
@@ -78,24 +77,29 @@ function resolveRail(record: SettlementRecord): string | null {
   return method || null
 }
 
-function commitChain(): ChainKey | null {
-  return normalizeChain(config.settlementCommitChain, 'bsc')
+function resolveRegistry(chain: ChainKey): string {
+  return (CHAINS[chain].settlementRegistry ?? '').trim()
 }
 
 /**
  * 读取 PC-4 结算记录并写入链上 SettlementRegistry。
+ * 目标链由 `record.chain` 决定（逐链路由），registry 地址同样按链取。
  * 任何不可提交的原因都返回 `committed:false`（不抛错，调用方无需 try/catch）；
  * 链上广播失败会被记录并返回 `reason:'failed'`。
  */
 export async function commitSettlementByReference(reference: string): Promise<SettleCommitResult> {
   if (!settlementCommitEnabled()) return { committed: false, reason: 'disabled' }
 
-  const chain = commitChain()
-  if (!chain) return { committed: false, reason: 'invalid_chain_config' }
-
   const record = await getSettlement(reference)
   if (!record) return { committed: false, reason: 'not_found' }
-  if (record.chain !== chain) return { committed: false, reason: 'chain_mismatch' }
+
+  const chain = normalizeChain(record.chain)
+  if (!chain) return { committed: false, reason: 'invalid_chain_config' }
+
+  const registryAddress = resolveRegistry(chain)
+  if (!/^0x[0-9a-fA-F]{40}$/.test(registryAddress)) {
+    return { committed: false, reason: 'no_registry' }
+  }
 
   const agentId = parseAgentId(record)
   if (agentId === null) return { committed: false, reason: 'missing_agent' }
@@ -126,7 +130,7 @@ export async function commitSettlementByReference(reference: string): Promise<Se
     const txHash = await wallet.writeContract({
       chain: chainObj as any,
       account,
-      address: config.settlementRegistryAddress as Address,
+      address: registryAddress as Address,
       abi: SETTLEMENT_REGISTRY_ABI,
       functionName: 'writeSettlement',
       args: [settlementRef, agentId, payer, asset, BigInt(record.amountWei), rail, settledAt],

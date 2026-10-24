@@ -17,9 +17,9 @@ vi.mock('../src/config', async (importOriginal) => {
     config: {
       ...actual.config,
       settlementCommitEnabled: true,
-      settlementRegistryAddress: '0x9999999999999999999999999999999999999999',
+      settlementRegistryBsc: '0x9999999999999999999999999999999999999999',
+      settlementRegistryBase: '0x8888888888888888888888888888888888888888',
       settlementWriterPrivateKey: `0x${'11'.repeat(32)}`,
-      settlementCommitChain: 'bsc',
     },
   }
 })
@@ -95,11 +95,19 @@ describe('settlement-commit — WS9 Option A 中继', () => {
     expect(writeContractMock).not.toHaveBeenCalled()
   })
 
-  it('结算链与提交链不一致 → chain_mismatch', async () => {
+  it('该链未配置 SettlementRegistry → no_registry', async () => {
     mockRow(row({ chain: 'ethereum', chain_id: 1 }))
     const r = await commitSettlementByReference(REF)
-    expect(r).toEqual({ committed: false, reason: 'chain_mismatch' })
+    expect(r).toEqual({ committed: false, reason: 'no_registry' })
     expect(writeContractMock).not.toHaveBeenCalled()
+  })
+
+  it('按 record.chain 逐链路由：base 结算写 base registry', async () => {
+    mockRow(row({ chain: 'base', chain_id: 8453 }))
+    const r = await commitSettlementByReference(REF)
+    expect(r).toEqual({ committed: true, txHash: '0xfeed' })
+    const args = writeContractMock.mock.calls[0][0]
+    expect(args.address).toBe('0x8888888888888888888888888888888888888888')
   })
 
   it('缺少 metadata.agentId → missing_agent（不猜测 agent）', async () => {
