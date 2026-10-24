@@ -192,7 +192,9 @@ function usesChainRpcGateway(chain: ChainKey): boolean {
 /**
  * 该链 RPC 的鉴权头。
  *   优先级：CHAIN_RPC_KEY_<CHAIN> > CHAIN_RPC_KEY；均未配置或走公共节点 → `{}`。
- * Keel chain-rpc 以 `X-Service-Key` 鉴权（同一把 key 亦可用 `X-API-Key` / Bearer）。
+ * Keel B 端 chain-rpc（`/v1/wallet/chain/rpc/<chain>`）**只认
+ * `Authorization: Bearer sk_wallet_*`**：X-API-Key / X-Service-Key 一律 401
+ * （旧的 rx_/bx_ 是另一套产品，端点也不同）。
  */
 export function rpcHeadersFor(chain: ChainKey): Record<string, string> {
   if (!usesChainRpcGateway(chain)) return {}
@@ -203,7 +205,7 @@ export function rpcHeadersFor(chain: ChainKey): Record<string, string> {
     base: config.chainRpcKeyBase,
   }
   const key = perChain[chain] || config.chainRpcKey
-  return key ? { 'X-Service-Key': key } : {}
+  return key ? { Authorization: `Bearer ${key}` } : {}
 }
 
 /**
