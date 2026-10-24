@@ -28,6 +28,15 @@ import {
 /** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 内部测试链）。 */
 const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc']
 
+/** ERC8004SubscriptionManager.BillingPeriod 枚举（日/周/月/季/年）。 */
+const BILLING_PERIOD_ENUM: Record<string, number> = {
+  day: 0,
+  week: 1,
+  month: 2,
+  quarter: 3,
+  year: 4,
+}
+
 /**
  * 归一化 MCP 链参数（#12）：省略 → sepolia（工具 schema 声明的默认值，保持不变）；
  * 传了但不在声明域内 → null，由 executeToolCall 显式返回错误——此前会静默当成
@@ -255,7 +264,16 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       case 'actora_subscription_plans': {
         const planId = Number(args.planId)
         const plan = await chainDataReader.getPlan(ck, planId)
-        return { planId: plan.planId, agentId: plan.agentId, creator: plan.creator, price: plan.price.toString(), period: plan.period, active: plan.active, payToken: plan.payToken, trialDays: plan.trialDays, chain: chainLabel, chainId }
+        return {
+          planId: plan.planId, agentId: plan.agentId, creator: plan.creator,
+          price: plan.price.toString(), period: plan.period, active: plan.active,
+          payToken: plan.payToken, trialDays: plan.trialDays,
+          name: plan.name, description: plan.description, planType: plan.planType,
+          subscriptionPrice: plan.subscriptionPrice.toString(), usagePrice: plan.usagePrice.toString(),
+          billingPeriod: plan.billingPeriod, maxUsage: plan.maxUsage.toString(),
+          totalUsageLimit: plan.totalUsageLimit.toString(), platformFeePercentage: plan.platformFeePercentage,
+          chain: chainLabel, chainId,
+        }
       }
       case 'actora_subscription_check': {
         // Accept both 'subscriberAddress' and 'subscriber' parameter names
@@ -268,10 +286,15 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         const d = await chainDataReader.getSubscriptionDetail(ck, Number(args.subscriptionId))
         if (!d) return { error: `Subscription ${args.subscriptionId} not found`, chain: chainLabel, chainId }
         return {
-          subscriptionId: d.subscriptionId, subscriber: d.subscriber, agentId: d.agentId, status: d.status,
-          startedAt: d.startedAt, expiresAt: d.expiresAt, period: d.period, payToken: d.payToken,
+          subscriptionId: d.subscriptionId, planId: d.planId, subscriber: d.subscriber, agentId: d.agentId,
+          status: d.status, planType: d.planType,
+          startedAt: d.startedAt, nextBillingDate: d.nextBillingDate, endDate: d.endDate,
+          period: d.period, payToken: d.payToken,
           amountPaid: d.amountPaid > 2n ** 53n ? d.amountPaid.toString() : Number(d.amountPaid),
-          trialActive: d.trialActive, trialEndsAt: d.trialEndsAt, fundsReleased: d.fundsReleased,
+          currentPeriodUsage: d.currentPeriodUsage.toString(),
+          totalUsage: d.totalUsage.toString(),
+          remainingUsage: d.remainingUsage.toString(),
+          lastPaymentDate: d.lastPaymentDate,
           chain: chainLabel, chainId,
         }
       }
@@ -285,26 +308,38 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       case 'actora_subscription_cancel':
         return { _writeOp: true, message: `WRITE. Cancel via wallet client on ${chainLabel}.`, contract: chain.subscriptionManager, chain: chainLabel, chainId }
       case 'actora_subscription_release':
-        return { _writeOp: true, message: `WRITE. Release via wallet client on ${chainLabel}.`, contract: chain.subscriptionManager, chain: chainLabel, chainId }
+        return { error: 'release is not supported: ERC8004SubscriptionManager settles payments on subscribe/renew (no escrow)', chain: chainLabel, chainId }
       case 'actora_subscription_fee': {
         const fee = await chainDataReader.platformFeeBps(ck)
         return { platformFeeBps: fee, chain: chainLabel, chainId }
       }
-      case 'actora_subscription_create_plan':
+      case 'actora_subscription_create_plan': {
+        const period = String(args.period ?? 'month')
+        const billingPeriod = BILLING_PERIOD_ENUM[period]
+        if (billingPeriod === undefined) {
+          return { error: `period must be one of: ${Object.keys(BILLING_PERIOD_ENUM).join(', ')}`, chain: chainLabel, chainId }
+        }
+        const agentId = Number(args.agentId)
         return {
           _writeOp: true,
           message: `WRITE. Create plan via wallet client on ${chainLabel}.`,
           contract: chain.subscriptionManager,
           args: {
-            agentId: Number(args.agentId),
-            price: String(args.price),
-            period: String(args.period),
-            payToken: args.payToken ? String(args.payToken) : ZERO_ADDRESS,
-            trialDays: Number(args.trialDays ?? 0),
+            agentId,
+            name: String(args.name ?? `Plan #${agentId}`),
+            description: String(args.description ?? ''),
+            planType: Number(args.planType ?? 0),
+            token: args.payToken ? String(args.payToken) : ZERO_ADDRESS,
+            subscriptionPrice: String(args.price ?? args.subscriptionPrice ?? '0'),
+            usagePrice: String(args.usagePrice ?? '0'),
+            billingPeriod,
+            maxUsage: String(args.maxUsage ?? '0'),
+            totalUsageLimit: String(args.totalUsageLimit ?? '0'),
           },
           chain: chainLabel,
           chainId,
         }
+      }
 
       // ── Centralized agents (C-6, off-chain gateway DB) ──────────────
       case 'actora_central_agent_list': {

@@ -133,20 +133,42 @@ const IDENTITY_ABI = [
   'event MetadataSet(uint256 indexed agentId, string indexed indexedMetadataKey, string metadataKey, bytes metadataValue)',
 ]
 
+// ERC8004SubscriptionManager.SubscriptionPlan tuple:
+// (planId, agentId, name, description, planType, token, subscriptionPrice,
+//  usagePrice, billingPeriod, maxUsage, totalUsageLimit, isActive, createdAt,
+//  platformFeePercentage)
+const PLAN_TUPLE = '((uint256,uint256,string,string,uint8,address,uint256,uint256,uint8,uint256,uint256,bool,uint256,uint256))'
+
 const SUBSCRIPTION_ABI = [
-  // Contract returns `SubscriptionPlan memory` (struct) — tuple encoding.
-  'function getPlan(uint256 planId) view returns ((uint256,uint256,address,uint256,string,bool,address,uint256))',
-  'event PlanCreated(uint256 indexed planId, uint256 indexed agentId, uint256 price, string period, address payToken, uint256 trialDays)',
+  `function getPlan(uint256 planId) view returns ${PLAN_TUPLE}`,
+  'function identityRegistry() view returns (address)',
+  'event PlanCreated(uint256 indexed planId, uint256 indexed agentId, string name, uint8 planType, address token, uint256 subscriptionPrice, uint256 usagePrice, uint8 billingPeriod, uint256 platformFeePercentage)',
 ]
 
-// Subscription struct: (subscriptionId, subscriber, agentId, status, startedAt,
-// expiresAt, period, payToken, amountPaid, trialActive, trialEndsAt, fundsReleased)
+// ERC8004SubscriptionManager.Subscription tuple:
+// (subscriptionId, planId, agentId, subscriber, status, planType, startDate,
+//  nextBillingDate, endDate, currentPeriodUsage, totalUsage, remainingUsage,
+//  totalPaid, createdAt, lastPaymentDate, paymentToken)
+const SUBSCRIPTION_TUPLE = '((uint256,uint256,uint256,address,uint8,uint8,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,address))'
+
 const SUBSCRIPTION_DETAIL_ABI = [
-  'function getSubscriptionDetail(uint256 subscriptionId) view returns ((uint256,address,uint256,uint8,uint256,uint256,string,address,uint256,bool,uint256,bool))',
-  'event Subscribed(uint256 indexed subscriptionId, address indexed subscriber, uint256 indexed agentId, uint256 expiresAt)',
-  'event SubscriptionCancelled(uint256 indexed subscriptionId)',
-  'event SubscriptionExpired(uint256 indexed subscriptionId)',
+  `function getSubscription(uint256 subscriptionId) view returns ${SUBSCRIPTION_TUPLE}`,
+  `function getPlan(uint256 planId) view returns ${PLAN_TUPLE}`,
+  'event SubscriptionCreated(uint256 indexed subscriptionId, uint256 indexed planId, uint256 indexed agentId, address subscriber, uint8 planType, uint256 startDate, uint256 nextBillingDate)',
+  'event SubscriptionRenewed(uint256 indexed subscriptionId, uint256 indexed planId, address subscriber, uint256 amount, uint256 nextBillingDate)',
+  'event SubscriptionCancelled(uint256 indexed subscriptionId, uint256 indexed planId, address subscriber, uint256 cancelledAt)',
 ]
+
+/**
+ * On-chain `SubscriptionStatus` (new contract) → legacy DB status vocabulary.
+ * `chain_subscriptions.status` is consumed by stats SQL and auto-renew
+ * (1=active, 2=expired, 3=cancelled, 0=inactive), so the indexer normalizes:
+ *   0 Active → 1 · 1 Cancelled → 3 · 2 Expired → 2 · 3 PaymentFailed → 0 · 4 Suspended → 0
+ */
+const CHAIN_STATUS_TO_DB: Record<number, number> = { 0: 1, 1: 3, 2: 2, 3: 0, 4: 0 }
+
+/** On-chain `BillingPeriod` enum → DB period name. */
+const BILLING_PERIOD_NAMES = ['day', 'week', 'month', 'quarter', 'year']
 
 // ── Structured metadata extraction ──────────────────────────────────────────
 
@@ -462,14 +484,16 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
 
   const raw = await contract.getPlan(planId).catch(() => null)
   if (!raw) return false
-  // ethers v6 tuple → [planId, agentId, creator, price, period, active, payToken, trialDays]
-  const [, agentId, creator, price, rawPeriod, active, payToken, trialDays] = raw as [
-    bigint, bigint, string, bigint, string, boolean, string, bigint,
+  // ethers v6 tuple → [planId, agentId, name, description, planType, token,
+  // subscriptionPrice, usagePrice, billingPeriod, maxUsage, totalUsageLimit,
+  // isActive, createdAt, platformFeePercentage]
+  const [, agentId, , , , token, subscriptionPrice, , billingPeriod, , , active] = raw as [
+    bigint, bigint, string, string, bigint, string, bigint, bigint, bigint,
+    bigint, bigint, boolean, bigint, bigint,
   ]
-  // Normalize legacy non-standard period strings ('monthly' etc.) to the
-  // contract-valid enum so DB consumers always see day/week/month/year.
-  const PERIOD_NORMALIZE: Record<string, string> = { daily: 'day', weekly: 'week', monthly: 'month', yearly: 'year' }
-  const period = PERIOD_NORMALIZE[rawPeriod] ?? rawPeriod
+  // New contract has no `creator` field — the plan creator is the identity owner.
+  const creator = await fetchAgentOwner(contract, Number(agentId))
+  const period = BILLING_PERIOD_NAMES[Number(billingPeriod)] ?? 'month'
 
   await pool.query(
     `INSERT INTO subscription_plans (chain, plan_id, agent_id, creator, price, period, pay_token, trial_days, active, updated_at)
@@ -483,9 +507,20 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
        trial_days = EXCLUDED.trial_days,
        active = EXCLUDED.active,
        updated_at = NOW()`,
-    [chain, planId, Number(agentId), creator, price.toString(), period, payToken, Number(trialDays), active]
+    [chain, planId, Number(agentId), creator, subscriptionPrice.toString(), period, token, 0, active]
   )
   return true
+}
+
+/** Resolve the identity owner of an agent through the manager's identityRegistry. */
+async function fetchAgentOwner(contract: ethers.Contract, agentId: number): Promise<string> {
+  try {
+    const registry = (await contract.identityRegistry()) as string
+    const identity = new ethers.Contract(registry, ['function ownerOf(uint256 tokenId) view returns (address)'], contract.runner)
+    return (await identity.ownerOf(agentId)) as string
+  } catch {
+    return ethers.ZeroAddress
+  }
 }
 
 /** Backfill the subscription_plans table from PlanCreated history (runs once on boot). */
@@ -535,20 +570,31 @@ export function startPlanSyncWatchers(): void {
 }
 
 // ── Subscriptions sync (SubscriptionManager) ────────────────────────────────
-// The v2 contract has no "list subscriptions by agent" view, so the per-agent
+// The contract has no "list subscriptions by agent" view, so the per-agent
 // stats endpoint (GET /agents/:id/stats) cannot enumerate chain subscriptions
-// directly. We maintain the chain_subscriptions table from Subscribed /
-// SubscriptionCancelled / SubscriptionExpired events (same pattern as plans).
+// directly. We maintain the chain_subscriptions table from SubscriptionCreated
+// / SubscriptionRenewed / SubscriptionCancelled events (same pattern as plans).
 
 /** Fetch one subscription from chain and upsert it into chain_subscriptions. */
 async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
 
-  const raw = await contract.getSubscriptionDetail(subscriptionId).catch(() => null)
+  const raw = await contract.getSubscription(subscriptionId).catch(() => null)
   if (!raw) return false
-  const [sid, subscriber, agentId, status, startedAt, expiresAt, period, payToken, amountPaid, , , fundsReleased] = raw as [
-    bigint, string, bigint, bigint, bigint, bigint, string, string, bigint, boolean, bigint, boolean,
+  // ethers v6 tuple → [subscriptionId, planId, agentId, subscriber, status,
+  // planType, startDate, nextBillingDate, endDate, currentPeriodUsage,
+  // totalUsage, remainingUsage, totalPaid, createdAt, lastPaymentDate, paymentToken]
+  const [, planId, agentId, subscriber, status, , startDate, nextBillingDate, , , , , totalPaid, , , paymentToken] = raw as [
+    bigint, bigint, bigint, string, bigint, bigint, bigint, bigint, bigint,
+    bigint, bigint, bigint, bigint, bigint, bigint, string,
   ]
+
+  // Billing period lives on the plan; the subscription only references planId.
+  const plan = await contract.getPlan(planId).catch(() => null)
+  const billingPeriod = plan ? Number(plan[8]) : 2 // default: monthly
+  const period = BILLING_PERIOD_NAMES[billingPeriod] ?? 'month'
+  // New contract settles funds immediately (no escrow), so funds_released = true.
+  const dbStatus = CHAIN_STATUS_TO_DB[Number(status)] ?? 0
 
   await pool.query(
     `INSERT INTO chain_subscriptions (chain, subscription_id, agent_id, subscriber, status, started_at, expires_at, period, pay_token, amount_wei, funds_released, updated_at)
@@ -564,12 +610,12 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
        amount_wei = EXCLUDED.amount_wei,
        funds_released = EXCLUDED.funds_released,
        updated_at = NOW()`,
-    [chain, subscriptionId, Number(agentId), subscriber, Number(status), Number(startedAt), Number(expiresAt), period, payToken, amountPaid.toString(), fundsReleased]
+    [chain, subscriptionId, Number(agentId), subscriber, dbStatus, Number(startDate), Number(nextBillingDate), period, paymentToken, totalPaid.toString(), true]
   )
   return true
 }
 
-/** Backfill chain_subscriptions from Subscribed history on all market chains (runs once on boot). */
+/** Backfill chain_subscriptions from SubscriptionCreated history (runs once on boot). */
 export async function syncSubscriptionHistory(): Promise<number> {
   let total = 0
   for (const chain of MARKET_CHAINS) {
@@ -577,7 +623,7 @@ export async function syncSubscriptionHistory(): Promise<number> {
 
     const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, chainProvider(chain))
     const fromBlock = CHAINS[chain].subscriptionsSyncFromBlock
-    const filter = contract.filters.Subscribed()
+    const filter = contract.filters.SubscriptionCreated()
     const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
     if (logs.length === 0) continue
 
@@ -603,26 +649,26 @@ export function startSubscriptionSyncWatchers(): void {
     const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, chainProvider(chain))
     subscriptionWatchers.push(contract) // keep provider/contract alive (event listeners)
 
-    // Fresh subscribe → full detail read (reflects current status at read time).
-    contract.on('Subscribed', (subscriptionId: bigint | number) => {
+    // Fresh subscribe / renewal → full detail read (reflects status at read time).
+    const resync = (subscriptionId: bigint | number) => {
       fetchAndUpsertSubscription(Number(subscriptionId), contract, chain).then(ok => {
         if (!ok) console.warn(`[agent-indexer] subscription sync returned nothing for #${subscriptionId} on ${chain}`)
       }).catch(err =>
         console.error(`[agent-indexer] subscription sync failed for #${subscriptionId} on ${chain}:`, err.message)
       )
-    })
+    }
+    contract.on('SubscriptionCreated', resync)
+    contract.on('SubscriptionRenewed', resync)
 
-    // Status transitions are cheap SQL updates — no chain read needed.
-    const setStatus = (subscriptionId: bigint | number, status: number) => {
+    // Cancellation is a cheap SQL update — no chain read needed (legacy status 3).
+    contract.on('SubscriptionCancelled', (subscriptionId: bigint | number) => {
       getPool().query(
-        `UPDATE chain_subscriptions SET status = $1, updated_at = NOW() WHERE chain = $2 AND subscription_id = $3`,
-        [status, chain, Number(subscriptionId)]
+        `UPDATE chain_subscriptions SET status = 3, updated_at = NOW() WHERE chain = $1 AND subscription_id = $2`,
+        [chain, Number(subscriptionId)]
       ).catch(err =>
         console.error(`[agent-indexer] subscription status update failed for #${subscriptionId} on ${chain}:`, err.message)
       )
-    }
-    contract.on('SubscriptionCancelled', (subscriptionId: bigint | number) => setStatus(subscriptionId, 3))
-    contract.on('SubscriptionExpired', (subscriptionId: bigint | number) => setStatus(subscriptionId, 2))
+    })
 
     console.log(`[agent-indexer] Subscription sync watcher started for ${chain}`)
   }

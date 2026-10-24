@@ -29,7 +29,11 @@ export type { ChainKey }
 
 /** Minimal ABI for raw viem reads the SDK does not wrap yet. */
 const PLATFORM_FEES_ABI = [
-  { name: 'platformFeesCollected', type: 'function', stateMutability: 'view', inputs: [{ name: 'token', type: 'address' }], outputs: [{ name: '', type: 'uint256' }] },
+  { name: 'platformFeeCollector', type: 'function', stateMutability: 'view', inputs: [], outputs: [{ name: '', type: 'address' }] },
+] as const
+
+const ERC20_BALANCE_ABI = [
+  { name: 'balanceOf', type: 'function', stateMutability: 'view', inputs: [{ name: 'account', type: 'address' }], outputs: [{ name: '', type: 'uint256' }] },
 ] as const
 
 // SDK classes require a WalletClient at construction but we never sign —
@@ -237,18 +241,30 @@ export class ChainDataReader {
   }
 
   /**
-   * Cumulative platform fees held by the protocol for a token
-   * (address(0) = native ETH/内部测试币). Raw viem read — the SDK does not wrap
-   * `platformFeesCollected` yet.
+   * Platform fees held by the fee collector for a token
+   * (address(0) = native ETH/内部测试币).
+   *
+   * ERC8004SubscriptionManager pushes fees to `platformFeeCollector` at payment
+   * time (no escrow), so the collector balance is the protocol's fee revenue.
    */
   async platformFeesCollected(chain: ChainKey, token: Address = ZERO_ADDRESS): Promise<bigint> {
     const info = this.resolve(chain)
-    const fees = await this.getPublicClient(chain).readContract({
+    const publicClient = this.getPublicClient(chain)
+    const collector = await publicClient.readContract({
       address: info.subscriptionManager as Address,
       abi: PLATFORM_FEES_ABI,
-      functionName: 'platformFeesCollected',
-      args: [token],
-    })
+      functionName: 'platformFeeCollector',
+    }) as Address
+
+    const fees = token === ZERO_ADDRESS
+      ? await publicClient.getBalance({ address: collector })
+      : await publicClient.readContract({
+          address: token,
+          abi: ERC20_BALANCE_ABI,
+          functionName: 'balanceOf',
+          args: [collector],
+        }) as bigint
+
     log.info(`platformFeesCollected(chain=${chain}, token=${token}) → ${fees}`)
     return fees
   }
@@ -257,7 +273,7 @@ export class ChainDataReader {
 
   /**
    * Watch on-chain events (Transfer / AgentRegistered on IdentityRegistry,
-   * PlanCreated / Subscribed on SubscriptionManager). Returns an unsubscribe fn.
+   * PlanCreated / SubscriptionCreated on SubscriptionManager). Returns an unsubscribe fn.
    */
   async watchEvents(
     chain: ChainKey,

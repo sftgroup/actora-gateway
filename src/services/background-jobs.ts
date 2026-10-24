@@ -53,7 +53,7 @@ export function startBackgroundJobs(): void {
       console.error('[Actora Gateway] Plan history sync failed:', err.message)
     )
 
-    // Backfill chain_subscriptions from Subscribed history (non-blocking)
+    // Backfill chain_subscriptions from SubscriptionCreated history (non-blocking)
     syncSubscriptionHistory().catch(err =>
       console.error('[Actora Gateway] Subscription history sync failed:', err.message)
     )

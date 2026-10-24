@@ -193,7 +193,7 @@ router.get('/count', async (req: Request, res: Response) => {
 })
 
 // ── Agent subscription stats ────────────────────────────────────────────────
-// Aggregates the event-indexed chain_subscriptions table (Subscribed / Cancelled
+// Aggregates the event-indexed chain_subscriptions table (SubscriptionCreated / Cancelled
 // / Expired events synced by the indexer). The v2 SubscriptionManager contract
 // has no "subscriptions by agent" view, so this table is the only per-agent
 // aggregate. Revenue/MRR = sum of amountPaid; trial refunds are not tracked

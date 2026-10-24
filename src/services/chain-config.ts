@@ -140,7 +140,7 @@ export interface ChainInfo {
   settlementRegistry: string
   /** PlanCreated 历史扫描起始块（0 = genesis；部署后建议设为 SubscriptionManager 部署块）。 */
   plansSyncFromBlock: number
-  /** Subscribed 历史扫描起始块（0 = genesis；部署后建议设为 SubscriptionManager 部署块）。 */
+  /** SubscriptionCreated 历史扫描起始块（0 = genesis；部署后建议设为 SubscriptionManager 部署块）。 */
   subscriptionsSyncFromBlock: number
   /** IdentityRegistry 日志（Registered/Transfer）扫描起始块（0 = genesis；canonical 注册表建议设为部署块）。 */
   identitySyncFromBlock: number

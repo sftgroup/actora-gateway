@@ -114,7 +114,7 @@ const MCP_TOOLS: MCPTool[] = [
   },
   {
     name: 'actora_subscription_release',
-    description: 'Release escrowed funds. WRITE operation.',
+    description: 'Deprecated: ERC8004SubscriptionManager settles payments on subscribe/renew, so there is no escrow to release.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), subscriptionId: { type: 'integer', description: 'Subscription ID' } }, required: ['subscriptionId'] },
   },
   {
@@ -124,18 +124,23 @@ const MCP_TOOLS: MCPTool[] = [
   },
   {
     name: 'actora_subscription_create_plan',
-    description: 'Create a subscription plan for an agent. WRITE operation. Note: period must be one of "day" | "week" | "month" | "year" (contract `_periodToSeconds` only recognizes these; anything else silently falls back to 30 days).',
+    description: 'Create a subscription plan for an agent. WRITE operation. period is one of "day" | "week" | "month" | "quarter" | "year"; planType 0=subscription (default), 1=usage-based, 2=hybrid.',
     inputSchema: {
       type: 'object',
       properties: {
         ...commonArgs(),
         agentId: { type: 'integer', description: 'Agent ID' },
-        price: { type: 'string', description: 'Price in wei (string)' },
-        period: { type: 'string', description: '"day" | "week" | "month" | "year"' },
+        name: { type: 'string', description: 'Plan name (required on-chain; defaults to "Plan #<agentId>")' },
+        description: { type: 'string', description: 'Plan description' },
+        planType: { type: 'integer', description: '0=subscription (default), 1=usage-based, 2=hybrid' },
+        price: { type: 'string', description: 'Recurring price in wei/token units (required unless planType=1)' },
+        usagePrice: { type: 'string', description: 'Per-use price (required when planType is 1 or 2)' },
+        period: { type: 'string', description: '"day" | "week" | "month" | "quarter" | "year"' },
         payToken: { type: 'string', description: 'ERC20 token address; omit for native ETH' },
-        trialDays: { type: 'integer', description: 'Trial days, 0-30 (default 0)' },
+        maxUsage: { type: 'string', description: 'Max usage per billing period (0 = unlimited)' },
+        totalUsageLimit: { type: 'string', description: 'Total usage limit (0 = unlimited)' },
       },
-      required: ['agentId', 'price', 'period'],
+      required: ['agentId', 'period'],
     },
   },
 
