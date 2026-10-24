@@ -438,13 +438,77 @@ export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHA
 // ── Event-driven incremental sync watcher ──────────────────────────────────
 
 /**
+ * 日志轮询器 —— 替代 ethers `contract.on()`。
+ *
+ * 公共 RPC（publicnode 等）对 `eth_newFilter` 要求个人 token，直接返回
+ * `Archive requests require a personal token`，导致事件订阅整体失效。这里改用
+ * `eth_getLogs`（queryFilter）按固定间隔拉取最近区块：不依赖 filter id，
+ * 也不请求历史状态，公共节点可用。
+ *
+ * 基线取「启动时最新块」，更早的事件由各 `sync*History()` 的启动回填补齐。
+ */
+const POLL_INTERVAL_MS = 15_000
+const POLL_CHUNK_BLOCKS = 2_000
+
+const pollTimers: NodeJS.Timeout[] = []
+
+function startLogPoller(opts: {
+  label: string
+  provider: ethers.JsonRpcProvider
+  contract: ethers.Contract
+  filter: ethers.DeferredTopicFilter
+  onLog: (log: ethers.EventLog) => void
+}): void {
+  const { label, provider, contract, filter, onLog } = opts
+  let lastBlock: number | null = null
+  let running = false
+  let lastWarnAt = 0
+
+  const tick = async () => {
+    if (running) return
+    running = true
+    try {
+      const latest = await provider.getBlockNumber()
+      if (lastBlock === null) {
+        lastBlock = latest
+        return
+      }
+      while (lastBlock < latest) {
+        const from = lastBlock + 1
+        const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, latest)
+        const logs = (await contract.queryFilter(filter, from, to)) as ethers.EventLog[]
+        for (const log of logs) onLog(log)
+        lastBlock = to
+      }
+    } catch (err) {
+      // 限流 / 临时故障：每分钟最多告警一次，下一轮自动重试（不推进基线）。
+      if (Date.now() - lastWarnAt > 60_000) {
+        lastWarnAt = Date.now()
+        console.warn(`[agent-indexer] ${label} poll failed:`, (err as Error).message)
+      }
+    } finally {
+      running = false
+    }
+  }
+
+  const timer = setInterval(() => { void tick() }, POLL_INTERVAL_MS)
+  timer.unref?.()
+  pollTimers.push(timer)
+}
+
+/** 停止全部轮询（优雅退出 / 测试清理）。 */
+export function stopSyncPollers(): void {
+  for (const t of pollTimers) clearInterval(t)
+  pollTimers.length = 0
+}
+
+/**
  * Watch IdentityRegistry Transfer events on all market chains and keep the
  * agents table fresh:
  * - mint / ownership transfer (to != 0x0) → upsert the agent (re-reads chain state)
  * - burn (to == 0x0) → remove the agent row
  * Covers AgentRegistered indirectly (mint emits Transfer from 0x0).
  */
-const agentWatchers: ethers.Contract[] = []
 export function startAgentSyncWatchers(): void {
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) {
@@ -452,22 +516,29 @@ export function startAgentSyncWatchers(): void {
       continue
     }
 
-    const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, chainProvider(chain))
-    agentWatchers.push(contract) // keep provider/contract alive (event listeners)
+    const provider = chainProvider(chain)
+    const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, provider)
 
-    contract.on('Transfer', (from: string, to: string, tokenId: bigint | number) => {
-      const agentId = Number(tokenId)
-      if (to.toLowerCase() === ZERO_ADDRESS) {
-        removeAgent(agentId, chain).catch(err =>
-          console.error(`[agent-indexer] remove failed for #${agentId} on ${chain}:`, err.message)
-        )
-      } else {
-        syncAgentId(agentId, chain).then(ok => {
-          if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId} on ${chain}`)
-        }).catch(err =>
-          console.error(`[agent-indexer] incremental sync failed for #${agentId} on ${chain}:`, err.message)
-        )
-      }
+    startLogPoller({
+      label: `agent Transfer [${chain}]`,
+      provider,
+      contract,
+      filter: contract.filters.Transfer(),
+      onLog: (log) => {
+        const to = String(log.args.to)
+        const agentId = Number(log.args.tokenId)
+        if (to.toLowerCase() === ZERO_ADDRESS) {
+          removeAgent(agentId, chain).catch(err =>
+            console.error(`[agent-indexer] remove failed for #${agentId} on ${chain}:`, err.message)
+          )
+        } else {
+          syncAgentId(agentId, chain).then(ok => {
+            if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId} on ${chain}`)
+          }).catch(err =>
+            console.error(`[agent-indexer] incremental sync failed for #${agentId} on ${chain}:`, err.message)
+          )
+        }
+      },
     })
 
     console.log(`[agent-indexer] Event-driven sync watcher started for ${chain}`)
@@ -546,7 +617,6 @@ export async function syncPlanHistory(): Promise<number> {
 }
 
 /** Watch SubscriptionManager PlanCreated events on all market chains → keep the plans table fresh. */
-const planWatchers: ethers.Contract[] = []
 export function startPlanSyncWatchers(): void {
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) {
@@ -554,15 +624,22 @@ export function startPlanSyncWatchers(): void {
       continue
     }
 
-    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_ABI, chainProvider(chain))
-    planWatchers.push(contract) // keep provider/contract alive (event listeners)
+    const provider = chainProvider(chain)
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_ABI, provider)
 
-    contract.on('PlanCreated', (planId: bigint | number) => {
-      fetchAndUpsertPlan(Number(planId), contract, chain).then(ok => {
-        if (!ok) console.warn(`[agent-indexer] plan sync returned nothing for #${planId} on ${chain}`)
-      }).catch(err =>
-        console.error(`[agent-indexer] plan sync failed for #${planId} on ${chain}:`, err.message)
-      )
+    startLogPoller({
+      label: `PlanCreated [${chain}]`,
+      provider,
+      contract,
+      filter: contract.filters.PlanCreated(),
+      onLog: (log) => {
+        const planId = Number(log.args.planId)
+        fetchAndUpsertPlan(planId, contract, chain).then(ok => {
+          if (!ok) console.warn(`[agent-indexer] plan sync returned nothing for #${planId} on ${chain}`)
+        }).catch(err =>
+          console.error(`[agent-indexer] plan sync failed for #${planId} on ${chain}:`, err.message)
+        )
+      },
     })
 
     console.log(`[agent-indexer] Plan sync watcher started for ${chain}`)
@@ -638,7 +715,6 @@ export async function syncSubscriptionHistory(): Promise<number> {
 }
 
 /** Watch SubscriptionManager lifecycle events on all market chains → keep chain_subscriptions fresh. */
-const subscriptionWatchers: ethers.Contract[] = []
 export function startSubscriptionSyncWatchers(): void {
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) {
@@ -646,28 +722,43 @@ export function startSubscriptionSyncWatchers(): void {
       continue
     }
 
-    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, chainProvider(chain))
-    subscriptionWatchers.push(contract) // keep provider/contract alive (event listeners)
+    const provider = chainProvider(chain)
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, provider)
 
     // Fresh subscribe / renewal → full detail read (reflects status at read time).
-    const resync = (subscriptionId: bigint | number) => {
-      fetchAndUpsertSubscription(Number(subscriptionId), contract, chain).then(ok => {
+    const resync = (subscriptionId: number) => {
+      fetchAndUpsertSubscription(subscriptionId, contract, chain).then(ok => {
         if (!ok) console.warn(`[agent-indexer] subscription sync returned nothing for #${subscriptionId} on ${chain}`)
       }).catch(err =>
         console.error(`[agent-indexer] subscription sync failed for #${subscriptionId} on ${chain}:`, err.message)
       )
     }
-    contract.on('SubscriptionCreated', resync)
-    contract.on('SubscriptionRenewed', resync)
 
-    // Cancellation is a cheap SQL update — no chain read needed (legacy status 3).
-    contract.on('SubscriptionCancelled', (subscriptionId: bigint | number) => {
-      getPool().query(
-        `UPDATE chain_subscriptions SET status = 3, updated_at = NOW() WHERE chain = $1 AND subscription_id = $2`,
-        [chain, Number(subscriptionId)]
-      ).catch(err =>
-        console.error(`[agent-indexer] subscription status update failed for #${subscriptionId} on ${chain}:`, err.message)
-      )
+    for (const eventName of ['SubscriptionCreated', 'SubscriptionRenewed'] as const) {
+      startLogPoller({
+        label: `${eventName} [${chain}]`,
+        provider,
+        contract,
+        filter: contract.filters[eventName](),
+        onLog: (log) => resync(Number(log.args.subscriptionId)),
+      })
+    }
+
+    // Cancellation is a cheap SQL update — no chain read needed (DB status 3 = Cancelled).
+    startLogPoller({
+      label: `SubscriptionCancelled [${chain}]`,
+      provider,
+      contract,
+      filter: contract.filters.SubscriptionCancelled(),
+      onLog: (log) => {
+        const subscriptionId = Number(log.args.subscriptionId)
+        getPool().query(
+          `UPDATE chain_subscriptions SET status = 3, updated_at = NOW() WHERE chain = $1 AND subscription_id = $2`,
+          [chain, subscriptionId]
+        ).catch(err =>
+          console.error(`[agent-indexer] subscription status update failed for #${subscriptionId} on ${chain}:`, err.message)
+        )
+      },
     })
 
     console.log(`[agent-indexer] Subscription sync watcher started for ${chain}`)
