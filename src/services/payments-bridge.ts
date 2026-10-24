@@ -18,14 +18,17 @@ import type {
   PaymentIntentStatus,
   PaymentStore,
 } from '@keelcodes/payments'
+import { NATIVE_ASSET } from '@keelcodes/payments'
 import { getPool } from '../lib/db'
 import { PERIOD_SECONDS } from '../lib/constants'
 import { usdToWei } from '../lib/money'
 import { chainDataReader, log } from './chain-data-reader'
 import { PENDING_RAIL } from './a2a-pay-log'
+import { recordSettlement } from './payment-settlements'
+import { commitSettlementByReference } from './settlement-commit'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
-import { type ChainKey as LocalChainKey } from './chain-config'
+import { CHAINS, type ChainKey as LocalChainKey } from './chain-config'
 
 // ── Access sub-decisions (PC-1/AX-5 injected composer sources) ─────────────
 // 宿主只提供「子判定来源」，OR 组合与优先级交由引擎默认组合器执行。
@@ -223,7 +226,7 @@ export class PaymentsBridge {
     const credited = await input.verify(input.txHash, input.chain)
     if (credited === null) return null
     const { rows: payRows } = await getPool().query(
-      'SELECT from_address FROM x402_payments WHERE tx_hash = $1',
+      'SELECT from_address, chain_id FROM x402_payments WHERE tx_hash = $1',
       [input.txHash.toLowerCase()]
     )
     const from = (payRows[0]?.from_address ?? '').toLowerCase()
@@ -249,6 +252,32 @@ export class PaymentsBridge {
       txHash: input.txHash,
       chain: input.chain,
     })
+
+    // WS9：订阅付款同时落结算记录（reference = txHash），并异步写链上 SettlementRegistry，
+    // 让 B 端订阅路径也有结算/信誉数据。结算属辅助链路：失败只记日志，不影响订阅结果。
+    try {
+      const { created } = await recordSettlement({
+        reference: input.txHash.toLowerCase(),
+        chainId:
+          Number(payRows[0]?.chain_id ?? 0) || CHAINS[input.chain as LocalChainKey]?.chainId || 0,
+        chain: String(input.chain),
+        payer: from,
+        amountWei: credited.toString(),
+        asset: NATIVE_ASSET,
+        method: 'x402',
+        metadata: {
+          agentId: input.agentId,
+          planId: input.planId,
+          rail: 'x402',
+          purpose: 'agent-subscription',
+        },
+        txHash: input.txHash,
+      })
+      if (created) void commitSettlementByReference(input.txHash.toLowerCase())
+    } catch (err) {
+      log.warn(`subscribeX402 settlement record failed: ${(err as Error).message}`)
+    }
+
     return { subscriptionId: sub.id, expiresAt: sub.expires_at.toISOString(), creditedWei: credited.toString() }
   }
 
