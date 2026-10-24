@@ -11,7 +11,7 @@ import { parseTokenURIJSON } from '@actora/sdk'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'
-import { CHAINS, MARKET_CHAINS, rpcFetchRequestFor, type ChainKey } from './chain-config'
+import { CHAINS, MARKET_CHAINS, getProvider, type ChainKey } from './chain-config'
 
 /** 默认链（未显式指定时同步的对外市场默认链）。 */
 const DEFAULT_CHAIN: ChainKey = 'bsc'
@@ -21,9 +21,9 @@ function chainConfigured(chain: ChainKey): boolean {
   return CHAINS[chain].identityRegistry !== ZERO_ADDRESS && CHAINS[chain].subscriptionManager !== ZERO_ADDRESS
 }
 
-/** 按链选择 RPC provider（带 Keel Chain RPC 鉴权头）。 */
+/** 按链选择 RPC provider（进程内单例，带 Keel 鉴权头；勿每次 new，会泄漏重试循环）。 */
 function chainProvider(chain: ChainKey): ethers.JsonRpcProvider {
-  return new ethers.JsonRpcProvider(rpcFetchRequestFor(chain))
+  return getProvider(chain)
 }
 
 /**

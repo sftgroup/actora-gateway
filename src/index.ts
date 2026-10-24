@@ -6,10 +6,9 @@ import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
-import { ethers } from 'ethers'
 import { config } from './config'
 import { getPool, closePool } from './lib/db'
-import { CHAINS, rpcFetchRequestFor } from './services/chain-config'
+import { CHAINS, getProvider } from './services/chain-config'
 import { getChallenge, verifyChallenge, authMiddleware, getApiKey, apiKeyAuth } from './middleware/auth'
 import { tenantRateLimiter } from './middleware/rate-limiter'
 import { globalErrorHandler } from './middleware/error-handler'
@@ -101,7 +100,7 @@ app.get('/api/v1/health', async (_req, res) => {
   }
 
   const [block, poolResult, autoRenewResult] = await Promise.allSettled([
-    new ethers.JsonRpcProvider(rpcFetchRequestFor('bsc')).getBlockNumber(),
+    getProvider('bsc').getBlockNumber(),
     getPool().query('SELECT COUNT(*) AS total, MAX(synced_at) AS last_sync FROM agents'),
     import('./services/aa-autorenew').then((m) => m.getAutoRenewStats()),
   ])

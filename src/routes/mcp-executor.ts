@@ -9,7 +9,7 @@ import { ethers } from 'ethers'
 import type { Address } from 'viem'
 import { config } from '../config'
 import { chainDataReader } from '../services/chain-data-reader'
-import { CHAINS, normalizeChainIn, rpcFetchRequestFor } from '../services/chain-config'
+import { CHAINS, getProvider, normalizeChainIn } from '../services/chain-config'
 import type { ChainKey } from '../services/chain-config'
 import { hasSubscriptionAccess } from '../services/subscription-access'
 import { MCP_TOOLS } from './mcp-tools'
@@ -56,12 +56,7 @@ function isDeployed(address: string | undefined): address is string {
 }
 
 // ── Cached Providers ───────────────────────────────────────────────────────
-
-const providers: Partial<Record<ChainKey, ethers.JsonRpcProvider>> = {}
-function getProvider(chain: ChainKey): ethers.JsonRpcProvider {
-  if (!providers[chain]) providers[chain] = new ethers.JsonRpcProvider(rpcFetchRequestFor(chain))
-  return providers[chain]!
-}
+// 复用 chain-config 的进程内单例（每链一个），不要在此处 new。
 
 function getContract(chain: ChainKey, address: string, abi: string[]): ethers.Contract {
   return new ethers.Contract(address, abi, getProvider(chain))

@@ -9,7 +9,7 @@
 
 import { Router, Request, Response } from 'express'
 import { config } from '../config'
-import { CHAINS, rpcFetchRequestFor } from '../services/chain-config'
+import { getProvider as getChainProvider } from '../services/chain-config'
 import { ethers } from 'ethers'
 
 const router = Router()
@@ -60,13 +60,11 @@ interface AgentSkills {
   tenantId: string  // agent owner wallet
 }
 
-// Cached provider and contract — created once, reused globally
-let cachedProvider: ethers.JsonRpcProvider | null = null
+// Contract 复用；provider 走 chain-config 的进程内单例（勿每次 new）。
 let cachedContract: ethers.Contract | null = null
 
 function getProvider(): ethers.JsonRpcProvider {
-  if (!cachedProvider) cachedProvider = new ethers.JsonRpcProvider(rpcFetchRequestFor('sepolia'))
-  return cachedProvider
+  return getChainProvider('sepolia')
 }
 
 function getIdentityContract(): ethers.Contract {

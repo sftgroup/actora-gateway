@@ -8,7 +8,7 @@
 
 import { http } from 'viem'
 import type { Transport } from 'viem'
-import { FetchRequest } from 'ethers'
+import { FetchRequest, JsonRpcProvider } from 'ethers'
 import { config } from '../config'
 
 export type ChainKey = 'sepolia' | 'bsc' | 'ethereum' | 'base'
@@ -228,6 +228,27 @@ export function rpcFetchRequestFor(chain: ChainKey): FetchRequest {
   const request = new FetchRequest(rpcUrlFor(chain))
   for (const [name, value] of Object.entries(rpcHeadersFor(chain))) request.setHeader(name, value)
   return request
+}
+
+const providerCache = new Map<ChainKey, JsonRpcProvider>()
+
+/**
+ * 进程内单例 ethers provider（每链一个）。
+ *
+ * **必须复用，不要每次 `new`**：ethers v6 在启动探测 `getNetwork()` 失败后会每秒
+ * 重试且不退出；公共/网关 RPC 一旦 503（如 Keel 上游 RPM 打满），每个新建的
+ * provider 都会留下一个每秒 `eth_chainId` 的重试循环，把配额彻底打穿。
+ * 同时传 `staticNetwork: true` + 已知 chainId，跳过启动探测，省掉一次 eth_chainId。
+ */
+export function getProvider(chain: ChainKey): JsonRpcProvider {
+  let provider = providerCache.get(chain)
+  if (!provider) {
+    provider = new JsonRpcProvider(rpcFetchRequestFor(chain), CHAINS[chain].chainId, {
+      staticNetwork: true,
+    })
+    providerCache.set(chain, provider)
+  }
+  return provider
 }
 
 export const CHAINS: Record<ChainKey, ChainInfo> = {
