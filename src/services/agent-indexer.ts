@@ -558,7 +558,8 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
   // ethers v6 tuple → [planId, agentId, name, description, planType, token,
   // subscriptionPrice, usagePrice, billingPeriod, maxUsage, totalUsageLimit,
   // isActive, createdAt, platformFeePercentage]
-  const [, agentId, , , , token, subscriptionPrice, , billingPeriod, , , active] = raw as [
+  const [, agentId, name, description, planType, token, subscriptionPrice, usagePrice,
+    billingPeriod, maxUsage, totalUsageLimit, active, , platformFee] = raw as [
     bigint, bigint, string, string, bigint, string, bigint, bigint, bigint,
     bigint, bigint, boolean, bigint, bigint,
   ]
@@ -567,18 +568,31 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
   const period = BILLING_PERIOD_NAMES[Number(billingPeriod)] ?? 'month'
 
   await pool.query(
-    `INSERT INTO subscription_plans (chain, plan_id, agent_id, creator, price, period, pay_token, trial_days, active, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+    `INSERT INTO subscription_plans (chain, plan_id, agent_id, creator, name, description,
+       plan_type, price, usage_price, period, pay_token, trial_days, max_usage,
+       total_usage_limit, platform_fee_bps, active, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,0,$12,$13,$14,$15,NOW())
      ON CONFLICT (chain, plan_id) DO UPDATE SET
        agent_id = EXCLUDED.agent_id,
        creator = EXCLUDED.creator,
+       name = EXCLUDED.name,
+       description = EXCLUDED.description,
+       plan_type = EXCLUDED.plan_type,
        price = EXCLUDED.price,
+       usage_price = EXCLUDED.usage_price,
        period = EXCLUDED.period,
        pay_token = EXCLUDED.pay_token,
        trial_days = EXCLUDED.trial_days,
+       max_usage = EXCLUDED.max_usage,
+       total_usage_limit = EXCLUDED.total_usage_limit,
+       platform_fee_bps = EXCLUDED.platform_fee_bps,
        active = EXCLUDED.active,
        updated_at = NOW()`,
-    [chain, planId, Number(agentId), creator, subscriptionPrice.toString(), period, token, 0, active]
+    [
+      chain, planId, Number(agentId), creator, name, description,
+      Number(planType), subscriptionPrice.toString(), usagePrice.toString(), period, token,
+      maxUsage.toString(), totalUsageLimit.toString(), Number(platformFee), active,
+    ]
   )
   return true
 }

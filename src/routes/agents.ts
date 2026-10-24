@@ -289,14 +289,20 @@ router.get('/:id', async (req: Request, res: Response) => {
     } else {
       // On-chain subscription plans maintained by the event-driven plans indexer.
       const { rows: planRows } = await pool.query(
-        `SELECT plan_id, agent_id, creator, price, period, pay_token, trial_days, active
+        `SELECT plan_id, agent_id, creator, name, description, plan_type, price,
+                usage_price, period, pay_token, trial_days, max_usage,
+                total_usage_limit, platform_fee_bps, active
          FROM subscription_plans WHERE agent_id = $1 AND chain = $2 AND active = true
          ORDER BY plan_id ASC`,
         [id, agentChain]
       )
       subscriptionPlans = planRows.map((p) => ({
         planId: Number(p.plan_id),
+        name: p.name ?? null,
+        description: p.description ?? null,
+        planType: Number(p.plan_type ?? 0),
         price: p.price,                    // wei, decimal string (avoids JS precision loss)
+        usagePrice: p.usage_price ?? '0',
         period: p.period,
         // pay_token = address(0) 表示原生币：对外统一成 'native'（与 central 路径同形），
         // 否则同一概念在响应里出现「地址 / 字面量」两种表示，客户端判定易错。
@@ -304,6 +310,9 @@ router.get('/:id', async (req: Request, res: Response) => {
           String(p.pay_token ?? '').toLowerCase() === ZERO_ADDRESS ? 'native' : p.pay_token,
         isActive: p.active,
         trialDays: Number(p.trial_days),
+        maxUsage: p.max_usage ?? '0',
+        totalUsageLimit: p.total_usage_limit ?? '0',
+        platformFeeBps: Number(p.platform_fee_bps ?? 0),
         creator: p.creator,
       }))
     }
