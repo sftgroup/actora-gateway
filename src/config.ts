@@ -95,9 +95,12 @@ export const config = {
 
   reputationRegistry: process.env.REPUTATION_REGISTRY || '0xeb6B410ea71b8d9dA0c96f6A91d35027CE143DC9',
 
-  configurationRegistry: process.env.CONFIGURATION_REGISTRY || '0x68DcE00e4C9077c94BC68016cD14B09557faEA6c',
+  // ConfigurationRegistry / MultiEndpointRegistry 默认不再部署（见
+  // contracts/script/DeployCanonicalExtensions.s.sol 的 DEPLOY_CONFIG / DEPLOY_ENDPOINTS）。
+  // 默认零地址 = 该能力未启用；不得回退到旧版（legacy）合约地址，否则会读到陈旧数据。
+  configurationRegistry: process.env.CONFIGURATION_REGISTRY || ZERO_ADDRESS,
 
-  multiEndpoint: process.env.MULTI_ENDPOINT || '0xEB5e866f186d4B73F97aa0d70B86f2C6e2e21Cb7',
+  multiEndpoint: process.env.MULTI_ENDPOINT || ZERO_ADDRESS,
 
   // BSC Mainnet (chain 56) — Agent 市场开通（2026-09-17 部署 DeployBsc.s.sol）
   rpcUrlBsc: process.env.RPC_URL_BSC || 'https://bsc-rpc.publicnode.com',
@@ -109,8 +112,8 @@ export const config = {
   subscriptionManagerBsc: process.env.SUBSCRIPTION_MANAGER_BSC || '0x6f18Aa693e5062Ef98bBA5A865F225f2e652DF6b',
   a2aProtocolBsc: process.env.A2A_PROTOCOL_BSC || '0x842F0B9E85f5aBd9752B5ea20Cc888b94dBb5E16',
   reputationRegistryBsc: process.env.REPUTATION_REGISTRY_BSC || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
-  configurationRegistryBsc: process.env.CONFIGURATION_REGISTRY_BSC || '0xd9B984cF591dc1C3663991e7D75c44C2bDE1a9BB',
-  multiEndpointBsc: process.env.MULTI_ENDPOINT_BSC || '0x80Bc36634693d7935109f5cdbc95E64a9c1bdA6a',
+  configurationRegistryBsc: process.env.CONFIGURATION_REGISTRY_BSC || ZERO_ADDRESS,
+  multiEndpointBsc: process.env.MULTI_ENDPOINT_BSC || ZERO_ADDRESS,
 
   // ── Ethereum Mainnet / Base — 合约已部署（真实地址由 env 注入）──
   // chainConfigured() 会跳过未配置链（地址缺省为 ZERO_ADDRESS 时不启动 watcher）。

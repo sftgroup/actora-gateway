@@ -37,6 +37,15 @@ function resolveMcpChain(args: Record<string, unknown>): ChainKey | null {
   return normalizeChainIn(args.chain, MCP_CHAINS, 'sepolia')
 }
 
+/**
+ * 扩展合约是否已部署。零地址 = 未启用（ConfigurationRegistry /
+ * MultiEndpointRegistry 默认不部署），此时必须直接返回错误，
+ * 不能拿零地址去发 RPC（会抛 provider 错误或被节点当成空数据）。
+ */
+function isDeployed(address: string | undefined): address is string {
+  return !!address && address.toLowerCase() !== ZERO_ADDRESS
+}
+
 // ── Cached Providers ───────────────────────────────────────────────────────
 
 const providers: Partial<Record<ChainKey, ethers.JsonRpcProvider>> = {}
@@ -514,26 +523,32 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
 
       // ── Configuration ──────────────────────────────
       case 'actora_config_get': {
+        if (!isDeployed(chain.configurationRegistry)) return { error: `ConfigurationRegistry not deployed on ${chainLabel}` }
         const v = await getContract(ck, chain.configurationRegistry, CFG_ABI).getConfig(Number(args.agentId), args.configKey as string)
         return { agentId: Number(args.agentId), configKey: v.configKey, configValue: v.configValue, dataType: v.dataType, description: v.description, isActive: v.isActive, chain: chainLabel, chainId }
       }
       case 'actora_config_list': {
+        if (!isDeployed(chain.configurationRegistry)) return { error: `ConfigurationRegistry not deployed on ${chainLabel}` }
         const configs = await getContract(ck, chain.configurationRegistry, CFG_ABI).getAgentConfigs(Number(args.agentId))
         return { agentId: Number(args.agentId), configs: configs.map((c: any) => ({ configKey: c.configKey, configValue: c.configValue, dataType: c.dataType, description: c.description, isActive: c.isActive })), chain: chainLabel, chainId }
       }
       case 'actora_config_set':
+        if (!isDeployed(chain.configurationRegistry)) return { error: `ConfigurationRegistry not deployed on ${chainLabel}` }
         return { _writeOp: true, message: `WRITE. Set config via wallet client on ${chainLabel}.`, contract: chain.configurationRegistry, chain: chainLabel, chainId }
 
       // ── MultiEndpoint ──────────────────────────────
       case 'actora_endpoint_list': {
+        if (!isDeployed(chain.multiEndpoint)) return { error: `MultiEndpointRegistry not deployed on ${chainLabel}` }
         const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getAgentEndpoints(Number(args.agentId))
         return { agentId: Number(args.agentId), endpoints: eps.map((e: any) => ({ endpointId: Number(e[0]), name: e[2], type: e[3], protocol: e[4], url: e[5], isActive: e[7] })), chain: chainLabel, chainId }
       }
       case 'actora_endpoint_active': {
+        if (!isDeployed(chain.multiEndpoint)) return { error: `MultiEndpointRegistry not deployed on ${chainLabel}` }
         const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getActiveAgentEndpoints(Number(args.agentId))
         return { agentId: Number(args.agentId), endpoints: eps.map((e: any) => ({ endpointId: Number(e[0]), name: e[2], type: e[3], protocol: e[4], url: e[5] })), chain: chainLabel, chainId }
       }
       case 'actora_endpoint_best_mcp': {
+        if (!isDeployed(chain.multiEndpoint)) return { error: `MultiEndpointRegistry not deployed on ${chainLabel}` }
         const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getActiveAgentEndpoints(Number(args.agentId))
         const mcp = eps.find((e: any) => e[3] === 'mcp' || e[4] === 'mcp')
         return { agentId: Number(args.agentId), mcpUrl: mcp ? mcp[5] : null, chain: chainLabel, chainId }

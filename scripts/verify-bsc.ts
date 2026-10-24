@@ -8,8 +8,7 @@ const ADDRS = {
   subscriptionManager: (process.env.SUBSCRIPTION_MANAGER_BSC || '0x6f18Aa693e5062Ef98bBA5A865F225f2e652DF6b') as `0x${string}`,
   a2aProtocol: (process.env.A2A_PROTOCOL_BSC || '0x842F0B9E85f5aBd9752B5ea20Cc888b94dBb5E16') as `0x${string}`,
   reputationRegistry: (process.env.REPUTATION_REGISTRY_BSC || '0xBaDB0F3956252DE6e31aE749245E8bA6Fda288ee') as `0x${string}`,
-  configurationRegistry: (process.env.CONFIGURATION_REGISTRY_BSC || '0xd9B984cF591dc1C3663991e7D75c44C2bDE1a9BB') as `0x${string}`,
-  multiEndpoint: (process.env.MULTI_ENDPOINT_BSC || '0x80Bc36634693d7935109f5cdbc95E64a9c1bdA6a') as `0x${string}`,
+  // ConfigurationRegistry / MultiEndpointRegistry 默认不再部署，故不参与核验。
 }
 
 const abi = {
