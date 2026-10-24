@@ -195,6 +195,14 @@ export const config = {
   chainRpcKeyEthereum: process.env.CHAIN_RPC_KEY_ETHEREUM || '',
   chainRpcKeyBase: process.env.CHAIN_RPC_KEY_BASE || '',
 
+  // ── 公开只读 RPC 代理（POST /rpc/:chain）────────────────────────────────
+  // 前端 / App 不带 key，经网关转发。按链限流：Keel 的 ETH/Base 上游目前只有
+  // publicnode 60 rpm 可用，网关留出余量给 indexer；BSC 有多个 Infura 槽位，可放宽。
+  publicRpcLimitBsc: parseInt(process.env.PUBLIC_RPC_LIMIT_BSC || '200', 10),
+  publicRpcLimitEthereum: parseInt(process.env.PUBLIC_RPC_LIMIT_ETHEREUM || '40', 10),
+  publicRpcLimitBase: parseInt(process.env.PUBLIC_RPC_LIMIT_BASE || '40', 10),
+  publicRpcLimitSepolia: parseInt(process.env.PUBLIC_RPC_LIMIT_SEPOLIA || '60', 10),
+
   // ── Fiat subscriptions (A1) ──────────────────────────────────────────────
   // 2026-10-20：@0xinfrax/payments 0.3.0 移除 Stripe rail，故 STRIPE_* 不再读取；
   // 仅保留 FIAT_TOKEN_USD_PRICE 供历史收益换算（usdToWei）。

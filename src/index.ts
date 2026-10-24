@@ -40,6 +40,7 @@ import agentsCentralRouter from './routes/agents-central'
 import agentPayloadKeysRouter from './routes/agent-payload-keys'
 import autoRenewRouter from './routes/auto-renew'
 import bundlerRouter from './routes/bundler'
+import rpcRouter from './routes/rpc'
 import agentClaimsRouter from './routes/agent-claims'
 import agentListingsRouter from './routes/agent-listings'
 import reputationLensRouter from './routes/reputation-lens'
@@ -206,6 +207,10 @@ app.use('/api/v1/spend-policy', spendPolicyRouter)
 // 移动端 / Web 不能内置 Keel wallet key，统一经此转发；方法白名单见 routes/bundler.ts。
 
 app.use('/bundler', bundlerRouter)
+
+// ── Public read-only JSON-RPC proxy (Web / App; server holds sk_wallet_*) ──
+// 浏览器与 APK 不能内置 key：POST /rpc/:chain（只读方法白名单见 routes/rpc.ts）。
+app.use('/rpc', rpcRouter)
 
 // Agent sync (public, for cron)
 app.post('/api/v1/agents-sync', async (_req, res, next) => {
