@@ -16,7 +16,7 @@
   "dependencies": {
     "@actora/sdk": "^0.20.5",
     "@keelcodes/payments": "^0.3.1",
-    "@keelcodes/sdk": "^2.3.2",
+    "@keelcodes/sdk": "^2.6.1",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
     "ethers": "^6.13.0",
