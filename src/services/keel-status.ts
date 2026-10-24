@@ -7,11 +7,10 @@
 // here is the earliest signal before user-facing RPC calls start failing.
 //
 // Interval: KEEL_STATUS_POLL_INTERVAL_SEC (default 300s, <=0 disables).
-// Only the primary pm2 instance polls; the last snapshot is exposed via /health.
+// The last snapshot is exposed via /health.
 // ---------------------------------------------------------------------------
 
 import { config } from '../config'
-import { isPrimaryInstance } from '../lib/instance'
 import { rpcUrlFor } from './chain-config'
 
 interface KeelEndpoint {
@@ -148,9 +147,9 @@ async function poll(url: string, key: string): Promise<void> {
   }
 }
 
+// 每个 worker 都跑：开销只是一次 GET/5min，但 /health 由两个 worker 轮询承接，
+// 只在 0 号实例跑会让另一半请求拿到 keel=null。
 export function startKeelStatusMonitor(): NodeJS.Timeout | null {
-  if (!isPrimaryInstance()) return null
-
   const raw = process.env.KEEL_STATUS_POLL_INTERVAL_SEC
   const sec = raw === undefined || raw === '' ? 300 : Number(raw)
   if (!Number.isFinite(sec) || sec <= 0) {
