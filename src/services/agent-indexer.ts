@@ -467,11 +467,12 @@ export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHA
 const POLL_INTERVAL_MS = 30_000
 const POLL_CHUNK_BLOCKS = 2_000
 /**
- * 历史回填时两块之间的间隔。Keel 单 key 上限 60 rpm（≈1 req/s），而回填是
- * 连续串行请求；间隔取 1.1s 才能稳定压在上限内，否则会 `RPM_EXHAUSTED`，
- * 紧接着的 getPlan / getSubscription 也会因同一个 key 冷却而失败。
+ * 历史回填时两块之间的间隔。Keel 单 key 上限 60 rpm，回填是连续串行请求，
+ * 且同一个 key 还要供 watcher / 余额查询 / 用户请求共用。取 1.5s（≈40 rpm）
+ * 留出余量；若压到 1.1s（≈54 rpm）再叠加其他流量，就会出现 RPM_EXHAUSTED，
+ * 使回填末尾的 getPlan / getSubscription 失败（表现为「找到事件但 upsert 0 条」）。
  */
-const HISTORY_BACKFILL_DELAY_MS = 1_100
+const HISTORY_BACKFILL_DELAY_MS = 1_500
 // 公共 RPC 是负载均衡的多节点，`eth_blockNumber` 与紧随其后的 `eth_getLogs`
 // 可能落到链头相差 1–2 块的节点上，直接取 latest 会偶发
 // "block range extends beyond current head block"。留 2 块安全边距。
