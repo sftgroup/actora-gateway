@@ -38,6 +38,7 @@ import { getPool } from '../lib/db'
 import { CHAINS, normalizeChain, rpcTransport, type ChainKey } from './chain-config'
 import { log } from './chain-data-reader'
 import { getSettlement, type SettlementRecord } from './payment-settlements'
+import { oracleAddressFor } from './reputation-chain'
 import { mirrorSubmission } from './reputation-mirror'
 
 /** Oracle EIP-712 域（与合约 `EIP712("ActoraPaymentSettlement","1")` 逐字一致）。 */
@@ -154,10 +155,6 @@ interface SubmissionRow {
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/
 const SIGNATURE_RE = /^0x[0-9a-fA-F]{130}$/
-
-function oracleAddressFor(chain: ChainKey): string {
-  return String(CHAINS[chain].paymentReputationOracle ?? '').trim()
-}
 
 /** 稳定 settlementRef：keccak256(utf8(reference))，与 SettlementRegistry 中继一致。 */
 export function settlementRefFor(reference: string): Hex {

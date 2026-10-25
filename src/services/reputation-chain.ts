@@ -20,16 +20,20 @@ import { CHAINS, rpcTransport } from './chain-config'
 import type { ChainKey } from './chain-config'
 import { CANONICAL_REPUTATION_ABI, CANONICAL_REPUTATION_REGISTRY } from './reputation-abi'
 
-/** PaymentReputationOracle（contracts/src/erc8004-extensions/PaymentReputationOracle.sol）。 */
+/** PaymentReputationOracle V1/V2（V2 为 V1 超集，见 contracts/src/erc8004-extensions/）。 */
 export const PAYMENT_REPUTATION_ORACLE_ABI = parseAbi([
   'function getPaymentReputation(uint256 agentId) view returns (uint256 weight, uint256 settledCount)',
   // P4.3：由 Oracle 合约自身写入 canonical（client = Oracle 地址）。
   'function mirrorToRegistry(uint256 agentId)',
+  // V2：免签名订阅结算（证据直读 SubscriptionManager）+ 防重放锚点。
+  'function submitSubscriptionSettlement(uint256 agentId, address subscriber, uint256 subscriptionId)',
+  'function lastSubscriptionIdOf(address subscriber, uint256 agentId) view returns (uint256)',
 ])
 
 /** chain-config 中 P3 新增的可选字段（类型可能尚未同步，读侧做结构断言）。 */
 interface ChainReputationExtras {
   paymentReputationOracle?: string
+  paymentReputationOracleV2?: string
   reputationSyncFromBlock?: number
 }
 
@@ -37,9 +41,17 @@ function chainExtras(chain: ChainKey): ChainReputationExtras {
   return CHAINS[chain] as unknown as ChainReputationExtras
 }
 
-/** 该链 PaymentReputationOracle 地址；空串表示未部署。 */
+/** 该链 PaymentReputationOracleV2 地址；空串表示未部署（V2 能力关闭）。 */
+export function oracleV2AddressFor(chain: ChainKey): string {
+  return (chainExtras(chain).paymentReputationOracleV2 ?? '').trim()
+}
+
+/**
+ * 该链实际使用的 PaymentReputationOracle 地址：V2 优先，未配置回退 V1。
+ * 读聚合信誉 / 镜像 / 提交结算全部经此解析，避免 V2 上线后仍读写旧合约。
+ */
 export function oracleAddressFor(chain: ChainKey): string {
-  return (chainExtras(chain).paymentReputationOracle ?? '').trim()
+  return oracleV2AddressFor(chain) || (chainExtras(chain).paymentReputationOracle ?? '').trim()
 }
 
 /** 该链 canonical ReputationRegistry 地址（三链同址；sepolia 回退历史地址）。 */

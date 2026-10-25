@@ -134,6 +134,8 @@ export interface ChainInfo {
   multiEndpoint: string
   /** PaymentReputationOracle（P4；空 = 该链未部署，能力关闭）。 */
   paymentReputationOracle: string
+  /** PaymentReputationOracleV2（ERC-1271 + 订阅结算；空 = 该链未部署，读/写优先走它）。 */
+  paymentReputationOracleV2: string
   /** ValidationRegistry（P5；空 = 该链未部署，能力关闭）。 */
   validationRegistry: string
   /** SettlementRegistry（WS9 结算承诺中继；空 = 该链不开通）。 */
@@ -265,6 +267,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     configurationRegistry: config.configurationRegistry,
     multiEndpoint: config.multiEndpoint,
     paymentReputationOracle: '',
+    paymentReputationOracleV2: '',
     validationRegistry: '',
     settlementRegistry: '',
     plansSyncFromBlock: config.plansSyncFromBlock,
@@ -284,6 +287,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     configurationRegistry: config.configurationRegistryBsc,
     multiEndpoint: config.multiEndpointBsc,
     paymentReputationOracle: config.paymentReputationOracleBsc,
+    paymentReputationOracleV2: config.paymentReputationOracleV2Bsc,
     validationRegistry: config.validationRegistryBsc,
     settlementRegistry: config.settlementRegistryBsc,
     plansSyncFromBlock: config.plansSyncFromBlockBsc,
@@ -304,6 +308,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     configurationRegistry: config.configurationRegistryEthereum,
     multiEndpoint: config.multiEndpointEthereum,
     paymentReputationOracle: config.paymentReputationOracleEthereum,
+    paymentReputationOracleV2: config.paymentReputationOracleV2Ethereum,
     validationRegistry: config.validationRegistryEthereum,
     settlementRegistry: config.settlementRegistryEthereum,
     plansSyncFromBlock: config.plansSyncFromBlockEthereum,
@@ -323,6 +328,7 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     configurationRegistry: config.configurationRegistryBase,
     multiEndpoint: config.multiEndpointBase,
     paymentReputationOracle: config.paymentReputationOracleBase,
+    paymentReputationOracleV2: config.paymentReputationOracleV2Base,
     validationRegistry: config.validationRegistryBase,
     settlementRegistry: config.settlementRegistryBase,
     plansSyncFromBlock: config.plansSyncFromBlockBase,

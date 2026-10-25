@@ -39,6 +39,7 @@ import {
 } from '../lib/aa-keel'
 import { isTokenPlan, resolveAutoRenewChain } from './aa-session'
 import { getAccountFunding } from './aa-account'
+import { recordSubscriptionSettlement } from './reputation-subscription'
 import { log } from './chain-data-reader'
 
 /** 续订调用 calldata 编码 ABI */
@@ -506,6 +507,21 @@ async function renewOne(row: any, nowSec: number, windowSec: number, chain: AaCh
       ],
     )
     log.info(`[aa-renewal] renewed (chain) chain=${chain} plan ${planId} for ${subscriber} (op=${result.userOpHash})`)
+
+    // ⑨ 信誉闭环：本次续订已产生新的链上订阅（subscriber = 智能账户），
+    //    把订阅状态作为结算证据写入 PaymentReputationOracleV2（免签名、第三方可核验）。
+    //    异步执行，失败只记日志 —— 绝不影响续订结果。
+    void recordSubscriptionSettlement({
+      chain,
+      agentId,
+      subscriber: String(row.account_address),
+    })
+      .then((r) => {
+        if (!r.ok) {
+          log.warn(`[aa-renewal] reputation record skipped (${chain}#${agentId}): ${r.status}${r.reason ? ` (${r.reason})` : ''}`)
+        }
+      })
+      .catch((err) => log.warn(`[aa-renewal] reputation record failed (${chain}#${agentId}): ${(err as Error).message}`))
     return true
   }
   if (result.status === 'reverted') {

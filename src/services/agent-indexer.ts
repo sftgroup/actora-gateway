@@ -737,8 +737,8 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
   const dbStatus = CHAIN_STATUS_TO_DB[Number(status)] ?? 0
 
   await pool.query(
-    `INSERT INTO chain_subscriptions (chain, subscription_id, agent_id, subscriber, status, started_at, expires_at, period, pay_token, amount_wei, funds_released, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+    `INSERT INTO chain_subscriptions (chain, subscription_id, agent_id, subscriber, status, started_at, expires_at, period, pay_token, amount_wei, plan_id, funds_released, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
      ON CONFLICT (chain, subscription_id) DO UPDATE SET
        agent_id = EXCLUDED.agent_id,
        subscriber = EXCLUDED.subscriber,
@@ -748,9 +748,10 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
        period = EXCLUDED.period,
        pay_token = EXCLUDED.pay_token,
        amount_wei = EXCLUDED.amount_wei,
+       plan_id = EXCLUDED.plan_id,
        funds_released = EXCLUDED.funds_released,
        updated_at = NOW()`,
-    [chain, subscriptionId, Number(agentId), subscriber, dbStatus, Number(startDate), Number(nextBillingDate), period, paymentToken, totalPaid.toString(), true]
+    [chain, subscriptionId, Number(agentId), subscriber, dbStatus, Number(startDate), Number(nextBillingDate), period, paymentToken, totalPaid.toString(), Number(planId), true]
   )
   return true
 }

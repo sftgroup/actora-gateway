@@ -239,7 +239,7 @@ router.get('/subscriptions', async (req: Request, res: Response, next) => {
     const chain = resolveChain(String(req.query.chain ?? ''))
     const { rows } = await getPool().query(
       `SELECT subscription_id, agent_id, subscriber, status, started_at, expires_at,
-              period, pay_token, amount_wei
+              period, pay_token, amount_wei, plan_id
        FROM chain_subscriptions
        WHERE chain = $1 AND LOWER(subscriber) = $2
        ORDER BY subscription_id DESC
@@ -259,6 +259,7 @@ router.get('/subscriptions', async (req: Request, res: Response, next) => {
         period: r.period ?? null,
         payToken: r.pay_token ?? null,
         amountWei: r.amount_wei ?? null,
+        planId: r.plan_id === null || r.plan_id === undefined ? null : Number(r.plan_id),
       })),
     })
   } catch (err) {

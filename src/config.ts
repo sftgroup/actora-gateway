@@ -183,6 +183,12 @@ export const config = {
   paymentReputationOracleEthereum: process.env.PAYMENT_REPUTATION_ORACLE_ETHEREUM || '',
   paymentReputationOracleBase: process.env.PAYMENT_REPUTATION_ORACLE_BASE || '',
 
+  // ── PaymentReputationOracleV2（ERC-1271 验签 + 免签名订阅结算；空 = 未部署）──
+  // 配置后读/写路径优先走 V2（ABI 为 V1 超集）；清空即回滚到 V1。
+  paymentReputationOracleV2Bsc: process.env.PAYMENT_REPUTATION_ORACLE_V2_BSC || '',
+  paymentReputationOracleV2Ethereum: process.env.PAYMENT_REPUTATION_ORACLE_V2_ETHEREUM || '',
+  paymentReputationOracleV2Base: process.env.PAYMENT_REPUTATION_ORACLE_V2_BASE || '',
+
   // ── ValidationRegistry（P5：三链自部署 verbatim；空 = 未部署）─────────────
   validationRegistryAddress: process.env.VALIDATION_REGISTRY || '',
   validationRegistryBsc: process.env.VALIDATION_REGISTRY_BSC || '',
