@@ -49,15 +49,13 @@ export function startBackgroundJobs(): void {
     startPlanSyncWatchers()
     startSubscriptionSyncWatchers()
 
-    // Backfill plans table from PlanCreated history (non-blocking)
-    syncPlanHistory().catch(err =>
-      console.error('[Actora Gateway] Plan history sync failed:', err.message)
-    )
-
-    // Backfill chain_subscriptions from SubscriptionCreated history (non-blocking)
-    syncSubscriptionHistory().catch(err =>
-      console.error('[Actora Gateway] Subscription history sync failed:', err.message)
-    )
+    // Backfill plans / chain_subscriptions from event history (non-blocking)。
+    // 两者串行执行：每个回填都是连续 eth_getLogs，并行会同时抢同一个 provider key
+    // 的 60 rpm 配额，触发 RPM_EXHAUSTED，连紧随其后的 getPlan/getSubscription 也会失败。
+    syncPlanHistory()
+      .catch(err => console.error('[Actora Gateway] Plan history sync failed:', err.message))
+      .then(() => syncSubscriptionHistory())
+      .catch(err => console.error('[Actora Gateway] Subscription history sync failed:', err.message))
 
     // Full-sync fallback timer (keeps agents table consistent if events are missed)
     // 与 indexer 一致：仅集群 0 号实例执行，避免双份 RPC 消耗。

@@ -466,6 +466,12 @@ export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHA
  */
 const POLL_INTERVAL_MS = 30_000
 const POLL_CHUNK_BLOCKS = 2_000
+/**
+ * 历史回填时两块之间的间隔。Keel 单 key 上限 60 rpm（≈1 req/s），而回填是
+ * 连续串行请求；间隔取 1.1s 才能稳定压在上限内，否则会 `RPM_EXHAUSTED`，
+ * 紧接着的 getPlan / getSubscription 也会因同一个 key 冷却而失败。
+ */
+const HISTORY_BACKFILL_DELAY_MS = 1_100
 // 公共 RPC 是负载均衡的多节点，`eth_blockNumber` 与紧随其后的 `eth_getLogs`
 // 可能落到链头相差 1–2 块的节点上，直接取 latest 会偶发
 // "block range extends beyond current head block"。留 2 块安全边距。
@@ -597,11 +603,27 @@ export function startAgentSyncWatchers(): void {
 // The SubscriptionManager has no "list plans by agent" view, so we maintain a
 // plans table from PlanCreated events (same event-driven pattern as agents).
 
+/** 从链上读一次套餐详情；RPM 冷却时短暂重试。 */
+async function readPlanOnChain(contract: ethers.Contract, planId: number): Promise<unknown> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await contract.getPlan(planId)
+    } catch (err) {
+      if (attempt === 1) {
+        console.warn(`[agent-indexer] getPlan(${planId}) failed: ${(err as Error).message}`)
+        return null
+      }
+      await new Promise((r) => setTimeout(r, 1_500))
+    }
+  }
+  return null
+}
+
 /** Fetch one plan from chain and upsert it into the plans table. */
 async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
 
-  const raw = await contract.getPlan(planId).catch(() => null)
+  const raw = await readPlanOnChain(contract, planId)
   if (!raw) return false
   // ethers v6 tuple → [planId, agentId, name, description, planType, token,
   // subscriptionPrice, usagePrice, billingPeriod, maxUsage, totalUsageLimit,
@@ -696,7 +718,12 @@ export async function syncPlanHistory(): Promise<number> {
           return [] as ethers.EventLog[]
         })
       logs.push(...(chunk as ethers.EventLog[]))
-      await new Promise((r) => setTimeout(r, 250))
+      // 上游整体拒绝该范围的 getLogs 时，继续扫完剩余的块只是徒增 60 rpm 消耗。
+      if (logs.length === 0 && failedChunks >= 5) {
+        console.warn(`[agent-indexer] plan history scan aborted [${chain}] after ${failedChunks} failed chunks`)
+        break
+      }
+      await new Promise((r) => setTimeout(r, HISTORY_BACKFILL_DELAY_MS))
     }
     if (logs.length === 0) {
       console.log(`[agent-indexer] Plan history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
@@ -870,8 +897,11 @@ export async function syncSubscriptionHistory(): Promise<number> {
           return [] as ethers.EventLog[]
         })
       logs.push(...(chunk as ethers.EventLog[]))
-      // 背压：公共 RPC 通常 60 rpm，连续 2k 块分块会瞬间打满 → 失败块被吞成 0 条。
-      await new Promise((r) => setTimeout(r, 250))
+      if (logs.length === 0 && failedChunks >= 5) {
+        console.warn(`[agent-indexer] subscription history scan aborted [${chain}] after ${failedChunks} failed chunks`)
+        break
+      }
+      await new Promise((r) => setTimeout(r, HISTORY_BACKFILL_DELAY_MS))
     }
     if (logs.length === 0) {
       console.log(`[agent-indexer] Subscription history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
