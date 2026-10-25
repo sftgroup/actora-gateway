@@ -729,11 +729,30 @@ async function resolveCanonicalAgentId(chain: ChainKey, onChainAgentId: number):
   return rows.length > 0 ? Number(rows[0].id) : onChainAgentId
 }
 
+/** 从链上读一次订阅详情；RPC 限流时短暂重试（回填期间 provider key 可能处于冷却）。 */
+async function readSubscriptionOnChain(
+  contract: ethers.Contract,
+  subscriptionId: number,
+): Promise<unknown> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await contract.getSubscription(subscriptionId)
+    } catch (err) {
+      if (attempt === 1) {
+        console.warn(`[agent-indexer] getSubscription(${subscriptionId}) failed: ${(err as Error).message}`)
+        return null
+      }
+      await new Promise((r) => setTimeout(r, 1_000))
+    }
+  }
+  return null
+}
+
 /** Fetch one subscription from chain and upsert it into chain_subscriptions. */
 async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
 
-  const raw = await contract.getSubscription(subscriptionId).catch(() => null)
+  const raw = await readSubscriptionOnChain(contract, subscriptionId)
   if (!raw) return false
   // ethers v6 tuple → [subscriptionId, planId, agentId, subscriber, status,
   // planType, startDate, nextBillingDate, endDate, currentPeriodUsage,
@@ -780,6 +799,10 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
  * 旧实现用 `.catch(() => [])` 把失败吞成空数组，于是「回填 0 条」且无任何日志。
  */
 export async function syncSubscriptionHistory(): Promise<number> {
+  // 集群下两个实例都会走 background-jobs；只让 0 号实例回填，避免双份 getLogs
+  // 把 Keel provider key 打到冷却（冷却后随后的 getSubscription 会失败）。
+  if (!indexerOwner()) return 0
+
   let total = 0
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) continue
@@ -809,6 +832,8 @@ export async function syncSubscriptionHistory(): Promise<number> {
           return [] as ethers.EventLog[]
         })
       logs.push(...(chunk as ethers.EventLog[]))
+      // 背压：公共 RPC 通常 60 rpm，连续 2k 块分块会瞬间打满 → 失败块被吞成 0 条。
+      await new Promise((r) => setTimeout(r, 250))
     }
     if (logs.length === 0) {
       console.log(`[agent-indexer] Subscription history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
@@ -819,6 +844,10 @@ export async function syncSubscriptionHistory(): Promise<number> {
       logs.map((log) => fetchAndUpsertSubscription(Number(log.args.subscriptionId), contract, chain))
     )
     const ok = results.filter(r => r.status === 'fulfilled' && r.value).length
+    results
+      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      .slice(0, 3)
+      .forEach((r) => console.warn(`[agent-indexer] subscription upsert failed [${chain}]: ${String(r.reason).slice(0, 200)}`))
     total += ok
     console.log(`[agent-indexer] Subscription history sync [${chain}]: ${ok}/${logs.length} (from block ${fromBlock})`)
   }
