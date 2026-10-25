@@ -614,6 +614,8 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
   // New contract has no `creator` field — the plan creator is the identity owner.
   const creator = await fetchAgentOwner(contract, Number(agentId))
   const period = BILLING_PERIOD_NAMES[Number(billingPeriod)] ?? 'month'
+  // 链上是 legacy agentId，表里统一 canonical id（见 resolveCanonicalAgentId）。
+  const canonicalAgentId = await resolveCanonicalAgentId(chain, Number(agentId))
 
   await pool.query(
     `INSERT INTO subscription_plans (chain, plan_id, agent_id, creator, name, description,
@@ -637,7 +639,7 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
        active = EXCLUDED.active,
        updated_at = NOW()`,
     [
-      chain, planId, Number(agentId), creator, name, description,
+      chain, planId, canonicalAgentId, creator, name, description,
       Number(planType), subscriptionPrice.toString(), usagePrice.toString(), period, token,
       maxUsage.toString(), totalUsageLimit.toString(), Number(platformFee), active,
     ]
@@ -656,23 +658,59 @@ async function fetchAgentOwner(contract: ethers.Contract, agentId: number): Prom
   }
 }
 
-/** Backfill the subscription_plans table from PlanCreated history (runs once on boot). */
+/**
+ * Backfill the subscription_plans table from PlanCreated history (runs once on boot).
+ *
+ * 与 `syncSubscriptionHistory` 同口径：单次大跨度 `eth_getLogs` 会被 Keel 上游
+ * 以 `limit exceeded` / 503 拒绝，旧实现 `.catch(() => [])` 会把它吞成「0 条」，
+ * 因此必须分块 + 背压，并把失败显式打出来。
+ */
 export async function syncPlanHistory(): Promise<number> {
   if (!indexerOwner()) return 0
   let total = 0
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) continue
 
-    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_ABI, chainProvider(chain))
+    const provider = chainProvider(chain)
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_ABI, provider)
     const fromBlock = CHAINS[chain].plansSyncFromBlock
-    const filter = contract.filters.PlanCreated()
-    const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
-    if (logs.length === 0) continue
+
+    let head: number
+    try {
+      head = await provider.getBlockNumber()
+    } catch (err) {
+      console.error(`[agent-indexer] plan history head failed [${chain}]:`, (err as Error).message)
+      continue
+    }
+    const latest = Math.max(fromBlock, head - POLL_HEAD_LAG)
+
+    const logs: ethers.EventLog[] = []
+    let failedChunks = 0
+    for (let from = fromBlock; from <= latest; from += POLL_CHUNK_BLOCKS) {
+      const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, latest)
+      const chunk = await contract
+        .queryFilter(contract.filters.PlanCreated(), from, to)
+        .catch((err) => {
+          failedChunks += 1
+          console.warn(`[agent-indexer] plan history chunk failed [${chain}] ${from}-${to}: ${(err as Error).message}`)
+          return [] as ethers.EventLog[]
+        })
+      logs.push(...(chunk as ethers.EventLog[]))
+      await new Promise((r) => setTimeout(r, 250))
+    }
+    if (logs.length === 0) {
+      console.log(`[agent-indexer] Plan history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
+      continue
+    }
 
     const results = await Promise.allSettled(
       logs.map((log) => fetchAndUpsertPlan(Number(log.args.planId), contract, chain))
     )
     const ok = results.filter(r => r.status === 'fulfilled' && r.value).length
+    results
+      .filter((r): r is PromiseRejectedResult => r.status === 'rejected')
+      .slice(0, 3)
+      .forEach((r) => console.warn(`[agent-indexer] plan upsert failed [${chain}]: ${String(r.reason).slice(0, 200)}`))
     total += ok
     console.log(`[agent-indexer] Plan history sync [${chain}]: ${ok}/${logs.length} plans (from block ${fromBlock})`)
   }
