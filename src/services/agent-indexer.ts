@@ -715,6 +715,20 @@ export function startPlanSyncWatchers(): void {
 // directly. We maintain the chain_subscriptions table from SubscriptionCreated
 // / SubscriptionRenewed / SubscriptionCancelled events (same pattern as plans).
 
+/**
+ * 链上事件/合约里带的是 legacy agentId（M2 canonical 身份迁移前），而 `agents.id`
+ * 已是 canonical tokenId（见 055_agent_legacy_id.sql）。落 `chain_subscriptions` /
+ * `subscription_plans` 前必须换成 canonical id，否则订阅会挂到不存在的 agent 上。
+ * 未命中映射（canonical 原生 agent）时原样返回。
+ */
+async function resolveCanonicalAgentId(chain: ChainKey, onChainAgentId: number): Promise<number> {
+  const { rows } = await getPool().query(
+    'SELECT id FROM agents WHERE chain = $1 AND legacy_agent_id = $2 LIMIT 1',
+    [chain, onChainAgentId]
+  )
+  return rows.length > 0 ? Number(rows[0].id) : onChainAgentId
+}
+
 /** Fetch one subscription from chain and upsert it into chain_subscriptions. */
 async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
@@ -728,6 +742,8 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
     bigint, bigint, bigint, string, bigint, bigint, bigint, bigint, bigint,
     bigint, bigint, bigint, bigint, bigint, bigint, string,
   ]
+
+  const canonicalAgentId = await resolveCanonicalAgentId(chain, Number(agentId))
 
   // Billing period lives on the plan; the subscription only references planId.
   const plan = await contract.getPlan(planId).catch(() => null)
@@ -751,22 +767,53 @@ async function fetchAndUpsertSubscription(subscriptionId: number, contract: ethe
        plan_id = EXCLUDED.plan_id,
        funds_released = EXCLUDED.funds_released,
        updated_at = NOW()`,
-    [chain, subscriptionId, Number(agentId), subscriber, dbStatus, Number(startDate), Number(nextBillingDate), period, paymentToken, totalPaid.toString(), Number(planId), true]
+    [chain, subscriptionId, canonicalAgentId, subscriber, dbStatus, Number(startDate), Number(nextBillingDate), period, paymentToken, totalPaid.toString(), Number(planId), true]
   )
   return true
 }
 
-/** Backfill chain_subscriptions from SubscriptionCreated history (runs once on boot). */
+/**
+ * Backfill chain_subscriptions from SubscriptionCreated history (runs once on boot).
+ *
+ * ⚠️ 必须分块：Keel 上游（publicnode）对单次 `eth_getLogs` 的区块跨度有上限，
+ * 一次性从 `subscriptionsSyncFromBlock` 扫到链头会被拒（`limit exceeded`）；
+ * 旧实现用 `.catch(() => [])` 把失败吞成空数组，于是「回填 0 条」且无任何日志。
+ */
 export async function syncSubscriptionHistory(): Promise<number> {
   let total = 0
   for (const chain of MARKET_CHAINS) {
     if (!chainConfigured(chain)) continue
 
-    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, chainProvider(chain))
+    const provider = chainProvider(chain)
+    const contract = new ethers.Contract(CHAINS[chain].subscriptionManager, SUBSCRIPTION_DETAIL_ABI, provider)
     const fromBlock = CHAINS[chain].subscriptionsSyncFromBlock
-    const filter = contract.filters.SubscriptionCreated()
-    const logs = (await contract.queryFilter(filter, fromBlock).catch(() => [])) as readonly ethers.EventLog[]
-    if (logs.length === 0) continue
+
+    let head: number
+    try {
+      head = await provider.getBlockNumber()
+    } catch (err) {
+      console.error(`[agent-indexer] subscription history head failed [${chain}]:`, (err as Error).message)
+      continue
+    }
+    const latest = Math.max(fromBlock, head - POLL_HEAD_LAG)
+
+    const logs: ethers.EventLog[] = []
+    let failedChunks = 0
+    for (let from = fromBlock; from <= latest; from += POLL_CHUNK_BLOCKS) {
+      const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, latest)
+      const chunk = await contract
+        .queryFilter(contract.filters.SubscriptionCreated(), from, to)
+        .catch((err) => {
+          failedChunks += 1
+          console.warn(`[agent-indexer] subscription history chunk failed [${chain}] ${from}-${to}: ${(err as Error).message}`)
+          return [] as ethers.EventLog[]
+        })
+      logs.push(...(chunk as ethers.EventLog[]))
+    }
+    if (logs.length === 0) {
+      console.log(`[agent-indexer] Subscription history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
+      continue
+    }
 
     const results = await Promise.allSettled(
       logs.map((log) => fetchAndUpsertSubscription(Number(log.args.subscriptionId), contract, chain))
