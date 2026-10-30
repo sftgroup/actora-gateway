@@ -11,6 +11,11 @@
 //   2) 链上 ownerOf == 当前登录钱包；
 //   3) getAgentWallet == ownerOf（口径 #11，否则 409 WALLET_NOT_BOUND）。
 // 探活失败 → status='failed' + retry_after=+24h，24h 内重试返回 429。
+//
+// 067 读路径：端点 / 协议 / 探活 / 冷却以 `agent_endpoints` 为准，标签以
+// `agent_specs` 为准；`agent_listings` 只负责 visibility 与定价。
+// 068：agent_listings 的 endpoint / protocol / tags / status / probe_* / retry_after
+// 已删除 —— 端点与探活只有 agent_endpoints 一个事实源。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -18,6 +23,15 @@ import { getPool } from '../lib/db'
 import { apiKeyAuth, authMiddleware } from '../middleware/auth'
 import { parseAgentChain, parseAgentId, readAgentOwner, readAgentWallet } from '../services/agent-chain'
 import { checkEndpointSafety, probeListing, type ProbeProtocol, type ProbeResult } from '../services/agent-listing-probe'
+import {
+  declareAgentSpecTags,
+  delistOtherAgentEndpoints,
+  getAgentSpec,
+  listAgentEndpoints,
+  setAgentEndpointStatus,
+  upsertAgentEndpoint,
+  type AgentEndpoint,
+} from '../services/agent-spec'
 
 const router = Router()
 
@@ -25,6 +39,42 @@ const RETRY_AFTER_MS = 24 * 60 * 60 * 1000
 const PROTOCOLS: ProbeProtocol[] = ['a2a', 'mcp']
 const VISIBILITIES = ['public', 'unlisted']
 const PRICING_TYPES = ['subscription', 'per_call', 'free']
+
+/** 067：端点/探活的主来源（068 起不再有 listing 回落）。 */
+function primaryEndpointOf(endpoints: AgentEndpoint[]): AgentEndpoint | null {
+  return endpoints.find((e) => e.isPrimary) ?? endpoints[0] ?? null
+}
+
+/**
+ * 068：对外视图。端点 / 协议 / 探活读 `agent_endpoints`，标签读 `agent_specs`，
+ * `agent_listings` 只提供可见性与定价。响应形状与旧版一致（前端无需改动）。
+ */
+async function buildListingView(row: Record<string, any>): Promise<Record<string, unknown>> {
+  const chain = String(row.chain)
+  const agentId = Number(row.agent_id)
+  const [endpoints, spec] = await Promise.all([
+    listAgentEndpoints(chain, agentId),
+    getAgentSpec(chain, agentId),
+  ])
+  const primary = primaryEndpointOf(endpoints)
+
+  return {
+    chain,
+    agent_id: agentId,
+    visibility: row.visibility ?? 'public',
+    pricing_type: row.pricing_type ?? null,
+    price_wei: row.price_wei === undefined ? null : row.price_wei,
+    created_at: row.created_at ?? null,
+    updated_at: row.updated_at ?? null,
+    endpoint: primary?.url ?? '',
+    protocol: primary?.kind ?? 'a2a',
+    tags: spec?.tags ?? [],
+    status: primary?.status ?? 'pending',
+    probe_result: primary?.probeResult ?? null,
+    probed_at: primary?.probedAt ?? null,
+    retry_after: primary?.retryAfter ?? null,
+  }
+}
 
 function fail(res: Response, status: number, code: string, message: string, extra?: Record<string, unknown>): void {
   res.status(status).json({ error: code, message, ...(extra ?? {}) })
@@ -153,55 +203,50 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
 
     const pool = getPool()
 
-    // 24h 重试冷却：失败记录未到期前不允许再次提交探活。
-    const existing = await pool.query(
-      `SELECT status, retry_after FROM agent_listings WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
-      [chain, agentId],
-    )
-    const prev = existing.rows[0]
-    if (prev?.status === 'failed' && prev.retry_after && new Date(prev.retry_after).getTime() > Date.now()) {
+    // 24h 重试冷却：以 agent_endpoints 的主端点为唯一依据（068 后无 listing 回落）。
+    const primaryBefore = primaryEndpointOf(await listAgentEndpoints(chain, agentId))
+    if (
+      primaryBefore?.status === 'failed' &&
+      primaryBefore.retryAfter &&
+      new Date(primaryBefore.retryAfter).getTime() > Date.now()
+    ) {
       return fail(res, 429, 'RETRY_TOO_SOON', '探活失败后 24h 内不能重试', {
-        retryAfter: new Date(prev.retry_after).toISOString(),
+        retryAfter: new Date(primaryBefore.retryAfter).toISOString(),
       })
     }
 
     const probe: ProbeResult = await probeListing(input.endpoint!, input.protocol!)
-    const now = Date.now()
-    const retryAfterDate = probe.ok ? null : new Date(now + RETRY_AFTER_MS)
+    const retryAfterDate = probe.ok ? null : new Date(Date.now() + RETRY_AFTER_MS)
     const status = probe.ok ? 'live' : 'failed'
 
+    // agent_listings 只记上架意图（可见性 + 定价）；端点与探活写 agent_endpoints。
     const { rows } = await pool.query(
       `INSERT INTO agent_listings
-         (chain, agent_id, endpoint, protocol, tags, pricing_type, price_wei, visibility,
-          status, probe_result, probed_at, retry_after, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), $11, NOW())
+         (chain, agent_id, visibility, pricing_type, price_wei, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
        ON CONFLICT (chain, agent_id) DO UPDATE
-         SET endpoint = EXCLUDED.endpoint,
-             protocol = EXCLUDED.protocol,
-             tags = EXCLUDED.tags,
+         SET visibility = EXCLUDED.visibility,
              pricing_type = EXCLUDED.pricing_type,
              price_wei = EXCLUDED.price_wei,
-             visibility = EXCLUDED.visibility,
-             status = EXCLUDED.status,
-             probe_result = EXCLUDED.probe_result,
-             probed_at = EXCLUDED.probed_at,
-             retry_after = EXCLUDED.retry_after,
              updated_at = NOW()
        RETURNING *`,
-      [
-        chain,
-        agentId,
-        input.endpoint,
-        input.protocol,
-        input.tags,
-        input.pricingType,
-        input.priceWei,
-        input.visibility,
-        status,
-        JSON.stringify(probe),
-        retryAfterDate,
-      ],
+      [chain, agentId, input.visibility, input.pricingType, input.priceWei],
     )
+
+    // 端点写入唯一事实源。探活失败也写，保留失败原因与 24h 冷却。
+    await upsertAgentEndpoint({
+      chain,
+      agentId,
+      kind: input.protocol!,
+      url: input.endpoint!,
+      isPrimary: true,
+      status,
+      probeResult: probe,
+      probedAt: new Date(),
+      retryAfter: retryAfterDate,
+    })
+    // 换协议 / 换地址后，其它端点不应再对外可见。
+    await delistOtherAgentEndpoints(chain, agentId, input.protocol!, input.endpoint!)
 
     if (!probe.ok) {
       return fail(res, 422, 'PROBE_FAILED', '探活失败，暂不可上架', {
@@ -210,7 +255,10 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
       })
     }
 
-    res.json({ ok: true, listing: rows[0] })
+    // 上架标签即开发者声明，落进 agent_specs（此后派生刷新不再覆盖）。
+    await declareAgentSpecTags(chain, agentId, input.tags!, gate.address)
+
+    res.json({ ok: true, listing: await buildListingView(rows[0]) })
   } catch (err: any) {
     console.error('[agent-listings] put error:', err?.message)
     fail(res, 500, 'INTERNAL', '上架失败')
@@ -229,12 +277,14 @@ router.delete('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Reques
     const gate = await authorizeOwner(req, chain, agentId)
     if (!gate.ok) return fail(res, gate.status, gate.code, gate.message)
 
-    const { rowCount } = await getPool().query(
-      `UPDATE agent_listings SET status = 'delisted', updated_at = NOW()
-        WHERE chain = $1 AND agent_id = $2`,
+    const { rows } = await getPool().query(
+      `SELECT chain FROM agent_listings WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
       [chain, agentId],
     )
-    if (!rowCount) return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在')
+    if (rows.length === 0) return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在')
+
+    // 068：下架 = 把端点置 delisted（端点表是市场可见性的事实源）。
+    await setAgentEndpointStatus(chain, agentId, 'delisted')
 
     res.json({ ok: true })
   } catch (err: any) {
@@ -253,8 +303,7 @@ router.get('/:chain/:agentId', async (req: Request, res: Response) => {
     if (agentId === null) return fail(res, 400, 'INVALID_AGENT_ID', 'agentId 必须是正整数')
 
     const { rows } = await getPool().query(
-      `SELECT chain, agent_id, endpoint, protocol, tags, pricing_type, price_wei, visibility,
-              status, probe_result, probed_at, retry_after, created_at, updated_at
+      `SELECT chain, agent_id, visibility, pricing_type, price_wei, created_at, updated_at
          FROM agent_listings
         WHERE chain = $1 AND agent_id = $2
         LIMIT 1`,
@@ -262,7 +311,8 @@ router.get('/:chain/:agentId', async (req: Request, res: Response) => {
     )
     if (rows.length === 0) return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在')
 
-    res.json(rows[0])
+    // 068：端点 / 探活 / 标签读新表，输出形状不变。
+    res.json(await buildListingView(rows[0]))
   } catch (err: any) {
     console.error('[agent-listings] get error:', err?.message)
     fail(res, 500, 'INTERNAL', '查询上架状态失败')
@@ -282,38 +332,48 @@ router.post('/:chain/:agentId/probe', apiKeyAuth, authMiddleware, async (req: Re
     if (!gate.ok) return fail(res, gate.status, gate.code, gate.message)
 
     const pool = getPool()
-    const existing = await pool.query(
-      `SELECT endpoint, protocol, status, retry_after FROM agent_listings
-        WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
+    // 068：重探对象只来自 agent_endpoints 的主端点；listing 行仅用于「是否上架过」。
+    const primary = primaryEndpointOf(await listAgentEndpoints(chain, agentId))
+    const { rows: listingRows } = await pool.query(
+      `SELECT chain, agent_id, visibility, pricing_type, price_wei, created_at, updated_at
+         FROM agent_listings WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
       [chain, agentId],
     )
-    const listing = existing.rows[0]
-    if (!listing) return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在')
+    const listing = listingRows[0]
+    if (!listing || !primary) return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在')
+    const protocol = primary.kind as ProbeProtocol
+    if (!PROTOCOLS.includes(protocol)) {
+      return fail(res, 400, 'UNSUPPORTED_PROTOCOL', '只有 a2a / mcp 端点支持探活')
+    }
 
     const force = String(req.query.force ?? '').toLowerCase() === 'true'
     if (
       !force &&
-      listing.status === 'failed' &&
-      listing.retry_after &&
-      new Date(listing.retry_after).getTime() > Date.now()
+      primary.status === 'failed' &&
+      primary.retryAfter &&
+      new Date(primary.retryAfter).getTime() > Date.now()
     ) {
       return fail(res, 429, 'RETRY_TOO_SOON', '探活失败后 24h 内不能重试', {
-        retryAfter: new Date(listing.retry_after).toISOString(),
+        retryAfter: new Date(primary.retryAfter).toISOString(),
       })
     }
 
-    const protocol = listing.protocol as ProbeProtocol
-    const probe = await probeListing(String(listing.endpoint), protocol)
+    const probe = await probeListing(primary.url, protocol)
     const retryAfterDate = probe.ok ? null : new Date(Date.now() + RETRY_AFTER_MS)
     const status = probe.ok ? 'live' : 'failed'
 
-    const { rows } = await pool.query(
-      `UPDATE agent_listings
-          SET status = $3, probe_result = $4, probed_at = NOW(), retry_after = $5, updated_at = NOW()
-        WHERE chain = $1 AND agent_id = $2
-        RETURNING *`,
-      [chain, agentId, status, JSON.stringify(probe), retryAfterDate],
-    )
+    // 重探结果写 agent_endpoints（端点与探活的唯一事实源）。
+    await upsertAgentEndpoint({
+      chain,
+      agentId,
+      kind: protocol,
+      url: primary.url,
+      isPrimary: true,
+      status,
+      probeResult: probe,
+      probedAt: new Date(),
+      retryAfter: retryAfterDate,
+    })
 
     if (!probe.ok) {
       return fail(res, 422, 'PROBE_FAILED', '探活失败', {
@@ -322,7 +382,7 @@ router.post('/:chain/:agentId/probe', apiKeyAuth, authMiddleware, async (req: Re
       })
     }
 
-    res.json({ ok: true, listing: rows[0] })
+    res.json({ ok: true, listing: await buildListingView(listing) })
   } catch (err: any) {
     console.error('[agent-listings] probe error:', err?.message)
     fail(res, 500, 'INTERNAL', '重新探活失败')

@@ -9,7 +9,8 @@
 
 import { Router, type Request, type Response as ExpressResponse } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
-import { canAccessAgent, resolveAgentAccess, resolveAccessSubject } from '../services/agent-access'
+import { authorizeAgentCall } from '../services/agent-authorization'
+import { resolveAccessSubject } from '../services/agent-access'
 import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
 import { updateQuota } from '../middleware/rate-limiter'
@@ -128,11 +129,15 @@ router.post('/sessions', async (req: Request, res: ExpressResponse) => {
     // Access boundary: sessions may only be created for agents the caller
     // owns or has an active subscription to. B-end (partner) callers may
     // proxy an end-user's subscription via X-End-User-Id (0x wallet).
+    // 工单类路径不允许按次付费（allowPay=false）→ 未订阅直接 403。
     if (agentId !== undefined && agentId !== null && agentId !== '') {
       const subject = resolveAccessSubject(req.tenant?.walletAddress || 'unknown', req.tenant?.kind, endUserId)
-      const ok = await canAccessAgent(subject, Number(agentId))
-      if (!ok) {
-        return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
+      const auth = await authorizeAgentCall(subject, Number(agentId), { allowPay: false })
+      if (!auth.allowed) {
+        return res.status(auth.status ?? 403).json({
+          error: auth.reason ?? 'No subscription access to this agent',
+          code: auth.code ?? 'AGENT_ACCESS_DENIED',
+        })
       }
     }
 
@@ -172,10 +177,13 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
     let chain: string | undefined
     if (hasAgentId) {
       const subject = resolveAccessSubject(req.tenant?.walletAddress || 'unknown', req.tenant?.kind, endUserId)
-      const access = await resolveAgentAccess(subject, Number(agentId))
-      chain = access.chain
-      if (!hasInline && !access.granted) {
-        return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
+      const auth = await authorizeAgentCall(subject, Number(agentId), { allowPay: false })
+      chain = auth.chain
+      if (!hasInline && !auth.allowed) {
+        return res.status(auth.status ?? 403).json({
+          error: auth.reason ?? 'No subscription access to this agent',
+          code: auth.code ?? 'AGENT_ACCESS_DENIED',
+        })
       }
     }
 

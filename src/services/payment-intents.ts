@@ -1,13 +1,12 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — Payment intent orchestration (P3-6)
 // ---------------------------------------------------------------------------
-// `POST /api/v1/payments` 的业务分支（purpose 分发：tenant-plan / token-pack /
+// `POST /api/v1/payments` 的业务分支（purpose 分发：tenant-plan /
 // agent-subscription；method 分发：chain / x402 / a2a；fiat 与 mpp 已于
 // payments 0.3.0 退役，调用返回 410）从路由层
 // 下沉到服务层，路由只负责参数解析与 HTTP 响应映射。业务编排涉及：
 //   - paymentsService   （chain 通用引擎调用）
 //   - paymentsBridge    （x402 订阅注册、平台套餐绑定）
-//   - buyTokenPack      （token 包激活）
 //   - a2aPeriodService  （a2a intent）
 // ---------------------------------------------------------------------------
 
@@ -15,8 +14,10 @@ import type { ChainKey, PaymentPeriod } from '@keelcodes/payments'
 import { paymentsService } from './payments'
 import { paymentsBridge } from './payments-bridge'
 import { a2aPeriodService } from './payments-a2a-period'
-import { buyTokenPack } from './token-packs'
 import { verifyAndCredit, x402Available } from './x402'
+import type { ChainKey as GatewayChainKey } from './chain-config'
+import { resolveAgentPayee } from './agent-payout'
+import { verifyNativePaymentTo } from './x402-direct'
 
 /** 业务校验 / 状态码错误：路由层按 status 直接返回，不再走通用 500。 */
 export class PaymentIntentError extends Error {
@@ -33,7 +34,6 @@ export interface CreatePaymentIntentParams {
   agentId?: number
   planId?: number
   tenantPlanId?: string
-  packId?: string
   period?: PaymentPeriod
   currency?: string
   chain: ChainKey
@@ -48,6 +48,10 @@ export interface CreatePaymentIntentParams {
   txHash?: unknown
   payee?: string
   asset?: string
+  /** 可选：把本次支付归到某个 job（复杂项目/里程碑预留）。 */
+  jobId?: string
+  /** 可选：job 内的 milestone 序号，缺省 0。 */
+  milestoneId?: number
   metadata?: Record<string, unknown>
   successUrl?: string
   cancelUrl?: string
@@ -77,15 +81,6 @@ export type CreatePaymentIntentResult =
       planSlug: string
       quotaDaily: string
     }
-  | {
-      kind: 'token-pack'
-      method: 'chain' | 'x402'
-      purpose: 'token-pack'
-      paymentId: string
-      packId: string
-      tokens: number
-      expiresAt: string
-    }
 
 /**
  * 统一支付意图创建：按 purpose 与 method 分发到对应 rail，返回判别结果。
@@ -99,7 +94,6 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
     agentId,
     planId,
     tenantPlanId,
-    packId,
     period,
     currency,
     chain,
@@ -110,6 +104,8 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
     txHash,
     payee,
     asset,
+    jobId,
+    milestoneId,
     metadata,
     successUrl,
     cancelUrl,
@@ -152,38 +148,6 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
     }
   }
 
-  // ── Token pack purchases（ACTORA_CHARGING_PLAN §7.1）──────────────────────
-  if (purpose === 'token-pack') {
-    if (!subscriber || !packId) {
-      throw new PaymentIntentError(400, 'token-pack: subscriber and packId are required')
-    }
-    if (method !== 'chain' && method !== 'x402') {
-      throw new PaymentIntentError(400, 'token-pack: unsupported method (use chain | x402)')
-    }
-    if (!txHash) {
-      throw new PaymentIntentError(400, 'token-pack: txHash is required (chain | x402)')
-    }
-    const pack = await buyTokenPack({
-      subscriber,
-      packId,
-      txHash: String(txHash),
-      chain,
-      verify: verifyAndCredit,
-    })
-    if (!pack) {
-      throw new PaymentIntentError(422, 'Transaction is not a valid payment covering this token pack price')
-    }
-    return {
-      kind: 'token-pack',
-      method: method as 'chain' | 'x402',
-      purpose: 'token-pack',
-      paymentId: String(txHash),
-      packId,
-      tokens: pack.tokens,
-      expiresAt: pack.expiresAt,
-    }
-  }
-
   switch (method) {
     case 'fiat': {
       // payments 0.3.0 移除 Stripe rail。
@@ -199,7 +163,12 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
         chain,
         valueWei: valueWei !== undefined ? String(valueWei) : undefined,
         pricing: { planId },
-        metadata: { agentId, planId },
+        metadata: {
+          agentId,
+          planId,
+          ...(jobId ? { jobId } : {}),
+          ...(milestoneId !== undefined ? { milestoneId } : {}),
+        },
       })
       if (result.method !== 'chain') throw new Error('Unexpected chain payment result')
       return { kind: 'chain', paymentId: result.paymentId }
@@ -211,6 +180,12 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       if (!subscriber || !agentId || planId === undefined || !txHash) {
         throw new PaymentIntentError(400, 'x402: subscriber, agentId, planId and txHash are required')
       }
+      // 收款方 = agent 的 payout_address（钱直达开发者）。链上 agent 未配置 → 409；
+      // 自营 agent 回落平台收款钱包。直付不要求该链配置平台 collector。
+      const payee = await resolveAgentPayee(agentId, String(chain))
+      if (!payee) {
+        throw new PaymentIntentError(409, `PAYOUT_NOT_CONFIGURED: agent ${agentId} 未配置收款地址（payout_address）`)
+      }
       const registered = await paymentsBridge.subscribeX402({
         subscriber,
         agentId,
@@ -218,10 +193,13 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
         period: period ?? 'month',
         txHash: String(txHash),
         chain,
-        verify: verifyAndCredit,
+        jobId,
+        milestoneId,
+        // 直付收款方：校验 tx.to == payout_address 并落回执（幂等）；chain 已解析。
+        verify: () => verifyNativePaymentTo(String(txHash), chain as GatewayChainKey, payee.payTo),
       })
       if (!registered) {
-        throw new PaymentIntentError(422, 'Transaction is not a valid x402 payment to the platform wallet')
+        throw new PaymentIntentError(422, 'Transaction is not a valid x402 payment to the agent payout address')
       }
       return {
         kind: 'x402',

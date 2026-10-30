@@ -17,9 +17,10 @@ import tenantRouter from './routes/tenant'
 // historyRouter deprecated — conversation management moved to conversation-service microservice
 import mcpRouter from './routes/mcp'
 import agentsRouter from './routes/agents'
+import agentPayoutRouter from './routes/agent-payout'
+import agentPublishRouter from './routes/agent-publish'
 import chainRouter from './routes/chain'
 import channelRouter from './routes/channel'
-import developerRouter from './routes/developer'
 import fiatRouter from './routes/fiat'
 import x402Router from './routes/x402'
 import paymentRouter from './routes/payment'
@@ -34,7 +35,6 @@ import tracesRouter from './routes/traces'
 import skillsRouter from './routes/skills'
 import agentMcpRouter from './routes/agent-mcp'
 import schedulesRouter from './routes/schedules'
-import billingRouter from './routes/billing'
 import agentsCentralRouter from './routes/agents-central'
 import agentPayloadKeysRouter from './routes/agent-payload-keys'
 import autoRenewRouter from './routes/auto-renew'
@@ -46,6 +46,8 @@ import reputationLensRouter from './routes/reputation-lens'
 import reputationSubmitRouter from './routes/reputation-submit'
 import proofsRouter, { validationRouter } from './routes/proofs'
 import spendPolicyRouter from './routes/spend-policy'
+import receiptsRouter from './routes/receipts'
+import webhooksRouter from './routes/webhooks'
 import { startBackgroundJobs, stopBackgroundJobs } from './services/background-jobs'
 import { startAgentDiscovery, stopAgentDiscovery } from './services/agent-discovery'
 import { startReputationIndexer } from './services/reputation-indexer'
@@ -148,6 +150,12 @@ app.use('/api/v1/agents/central', apiKeyAuth, authMiddleware, agentsCentralRoute
 // 公共 agentsRouter 挂载，避免 /:id 吞掉 /payload-keys。
 app.use('/api/v1/agents/payload-keys', apiKeyAuth, authMiddleware, agentPayloadKeysRouter)
 
+// 收款地址自助管理（`/:chain/:agentId/payout`，PUT 走 owner 校验）。同属三段路径，
+// 先于公共 agentsRouter 挂载，避免被 /:id 系列规则抢先匹配。
+app.use('/api/v1/agents', agentPayoutRouter)
+// 075：一源多发 —— 发布计划公开可读（只含描述与端点，不含密钥）。
+app.use('/api/v1/agents', agentPublishRouter)
+
 app.use('/api/v1/agents', agentsRouter)
 
 // ── Real-time Chain Data API (public, SDK-based live on-chain reads) ───────
@@ -157,9 +165,8 @@ app.use('/api/v1/chain', chainRouter)
 // ── Channel attribution & revenue share (public) ───────────────────────────
 
 app.use('/api/v1/channel', channelRouter)
-app.use('/api/v1/developer', developerRouter)
 
-// ── Fiat subscriptions (A1; inert without Stripe keys) ─────────────────────
+// ── Fiat subscriptions (read-only historical records; write rail retired) ──
 
 app.use('/api/v1/fiat', fiatRouter)
 
@@ -208,6 +215,9 @@ app.use('/api/v1/proofs', proofsRouter)
 app.use('/api/v1/validation', validationRouter)
 // P6.2：花费策略 + 超额审批队列（路由内部 apiKeyAuth + authMiddleware）。
 app.use('/api/v1/spend-policy', spendPolicyRouter)
+// 065：调用回执公开回查 + 开发者 webhook 订阅（订阅接口需登录态）。
+app.use('/api/v1/receipts', receiptsRouter)
+app.use('/api/v1/webhooks', apiKeyAuth, authMiddleware, webhooksRouter)
 
 // ── Standard ERC-4337 Bundler RPC proxy (public; server holds sk_wallet_*) ─
 // 移动端 / Web 不能内置 Keel wallet key，统一经此转发；方法白名单见 routes/bundler.ts。
@@ -260,8 +270,6 @@ api.use('/traces', tracesRouter)
 api.use('/', chatTasksRouter)
 // User scheduled tasks (R10) — triggers chat tasks automatically.
 api.use('/schedules', schedulesRouter)
-// B-end billing (R19.7 companion): balance query for tenant / end-user wallets.
-api.use('/billing', billingRouter)
 // ERC-4337 auto-renew (t9): enable/confirm/disable/status for on-chain subscriptions.
 api.use('/billing', autoRenewRouter)
 

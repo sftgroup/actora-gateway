@@ -9,6 +9,8 @@
 import { Router, Request, Response } from 'express'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { getPool } from '../lib/db'
+import { getAgentSpec, listAgentEndpoints } from '../services/agent-spec'
+import { getAgentReputation, listAgentReputations } from '../services/reputation-buckets'
 
 const router = Router()
 
@@ -38,10 +40,11 @@ function resolveChainParam(raw: unknown, fallback: string): string {
 }
 
 /**
- * 市场可见性（P1.13 + P2.5）：
+ * 市场可见性（P1.13 + P2.5 + 067）：
  *   - 中心化 agent 始终可见（平台自建，chain='central'）；
  *   - 链上 agent 必须在 platform_agents 白名单内（未确权的 90 万+ 外部 agent 不可见）；
- *   - 外部认领（source='claimed'）的 agent 还必须有 live + public 的上架记录。
+ *   - 外部认领（source='claimed'）的 agent 还必须有 public 的上架记录，
+ *     且该 agent 有一个 live 的主端点（067：端点是唯一事实源，不再信 listing.status）。
  * 用 `agents.` 前缀，保证可安全拼进任意单表查询。
  */
 const MARKET_VISIBILITY_SQL = `(
@@ -59,7 +62,12 @@ const MARKET_VISIBILITY_SQL = `(
       OR EXISTS (
         SELECT 1 FROM agent_listings l
          WHERE l.chain = agents.chain AND l.agent_id = agents.id
-           AND l.status = 'live' AND l.visibility = 'public'
+           AND l.visibility = 'public'
+           AND EXISTS (
+             SELECT 1 FROM agent_endpoints e
+              WHERE e.chain = l.chain AND e.agent_id = l.agent_id
+                AND e.is_primary AND e.status = 'live'
+           )
       )
     )
   )
@@ -139,7 +147,20 @@ router.get('/', async (req: Request, res: Response) => {
     const count = await pool.query(`SELECT COUNT(*) AS total FROM agents ${whereSql}`, params)
     const total = parseInt(count.rows[0]?.total ?? '0', 10)
 
-    res.json({ agents: rows, total, page, pageSize })
+    // 066：声誉三态（一次批量索引查询；无观测的 agent 为 unobserved，前端不显示 0 分）。
+    const reputations = await listAgentReputations(
+      rows.map((r: any) => ({ chain: String(r.chain), agentId: Number(r.id) }))
+    )
+
+    res.json({
+      agents: rows.map((r: any) => ({
+        ...r,
+        reputation: reputations.get(`${r.chain}:${r.id}`) ?? null,
+      })),
+      total,
+      page,
+      pageSize,
+    })
   } catch (err: any) {
     console.error('[agents] list error:', err.message)
     res.status(500).json({ error: 'Failed to fetch agents' })
@@ -317,7 +338,15 @@ router.get('/:id', async (req: Request, res: Response) => {
       }))
     }
 
-    res.json({ ...rows[0], subscriptionPlans })
+    // 064：AgentSpec 快照 + 可调用端点（护照页 / 前端一次性取全）。
+    // 066：声誉三态（unobserved 时前端显示「暂无数据」，不显示 0 分）。
+    const [spec, endpoints, reputation] = await Promise.all([
+      getAgentSpec(agentChain, id),
+      listAgentEndpoints(agentChain, id),
+      getAgentReputation(agentChain, id),
+    ])
+
+    res.json({ ...rows[0], subscriptionPlans, spec, endpoints, reputation })
   } catch (err: any) {
     console.error('[agents] detail error:', err.message)
     res.status(500).json({ error: 'Failed to fetch agent' })

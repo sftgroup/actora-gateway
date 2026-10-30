@@ -2,6 +2,7 @@
 // Actora Gateway — Agent access control (chat & orchestration boundary)
 // ---------------------------------------------------------------------------
 // Unified "who may interact with an agent" check:
+//   - 平台侧发放的调用权（entitlements：中心化套餐 / 按次凭证 / 免费额度），OR
 //   - the caller owns the agent (on-chain IdentityRegistry owner), OR
 //   - the caller has subscription access (chain OR fiat/x402)
 // Used by the conversation path (/agent/runs, sessions/tasks) and the
@@ -12,6 +13,7 @@
 import type { ChainKey } from './chain-config'
 import { CHAINS, isCanonicalIdentity } from './chain-config'
 import { hasSubscriptionAccess } from './subscription-access'
+import { hasActiveEntitlement } from './entitlements'
 import { predictSmartAccount } from './aa-account'
 import { isAaChain } from '../lib/aa-relay'
 import { chainDataReader, log } from './chain-data-reader'
@@ -129,6 +131,9 @@ async function hasAccess(sub: string, agentId: number, chain: ChainKey): Promise
 
   let ok = false
   try {
+    // 0. 平台侧发放的调用权（迁移 061）。中心化 agent 的授权行 chain 固定
+    //    为 'central'（负 ID 无链上 token，候选链解析恒为 bsc）。
+    ok = await hasActiveEntitlement(sub, agentId, agentId < 0 ? 'central' : chain)
     // 1. Owned by the caller (canonical 走 DB；legacy 走链上枚举)
     if (agentId >= 0) {
       const owned = await listOwnedAgentIds(chain, sub)

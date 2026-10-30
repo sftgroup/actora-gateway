@@ -104,6 +104,8 @@ router.post('/x402/verify', async (req: Request, res: Response, next: NextFuncti
       asset: String(req.body?.asset ?? NATIVE_ASSET),
       method: 'x402',
       metadata,
+      jobId: req.body?.jobId !== undefined ? String(req.body.jobId) : undefined,
+      milestoneId: req.body?.milestoneId !== undefined ? Number(req.body.milestoneId) : undefined,
       txHash,
     })
     res.json({ ...record, idempotent: !created })

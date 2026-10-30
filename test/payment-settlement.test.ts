@@ -50,7 +50,7 @@ vi.mock('../src/lib/db', () => ({
   getPool: () => ({
     query: async (sql: string, params: any[] = []) => {
       if (sql.includes('INSERT INTO payment_settlements')) {
-        const [reference, chainId, chain, payer, amountWei, asset, method, metadata] = params
+        const [reference, chainId, chain, payer, amountWei, asset, method, metadata, , jobId, milestoneId] = params
         if (state.settlements.has(reference)) return { rowCount: 0, rows: [] }
         const row = {
           reference,
@@ -62,6 +62,8 @@ vi.mock('../src/lib/db', () => ({
           method,
           metadata: metadata ? JSON.parse(metadata) : null,
           settled_at: new Date('2026-10-20T00:00:00.000Z'),
+          job_id: jobId ?? null,
+          milestone_id: milestoneId ?? null,
         }
         state.settlements.set(reference, row)
         return { rowCount: 1, rows: [row] }
@@ -125,6 +127,46 @@ describe('POST /api/v1/payment/x402/verify', () => {
     })
     expect(res.body).not.toHaveProperty('txHash')
     expect(state.verify).toHaveBeenCalledWith(TX, 'bsc')
+  })
+
+  it('带 jobId 的结算 → 单阶段 job 隐式 milestoneId=0', async () => {
+    const res = await request(app)
+      .post('/api/v1/payment/x402/verify')
+      .send({ txHash: TX, chain: 'bsc', jobId: 'job-42' })
+
+    expect(res.status).toBe(200)
+    expect(res.body.jobId).toBe('job-42')
+    expect(res.body.milestoneId).toBe(0)
+  })
+
+  it('带 jobId + milestoneId 的结算 → 原样记录里程碑归属', async () => {
+    const res = await request(app)
+      .post('/api/v1/payment/x402/verify')
+      .send({ txHash: TX, chain: 'bsc', jobId: 'job-42', milestoneId: 2 })
+
+    expect(res.status).toBe(200)
+    expect(res.body.jobId).toBe('job-42')
+    expect(res.body.milestoneId).toBe(2)
+  })
+
+  it('普通支付不带 job 归属 → 响应不含 jobId / milestoneId', async () => {
+    const res = await request(app)
+      .post('/api/v1/payment/x402/verify')
+      .send({ txHash: TX, chain: 'bsc' })
+
+    expect(res.status).toBe(200)
+    expect(res.body).not.toHaveProperty('jobId')
+    expect(res.body).not.toHaveProperty('milestoneId')
+  })
+
+  it('jobId 超过 64 字符 → 400，且不落结算', async () => {
+    const res = await request(app)
+      .post('/api/v1/payment/x402/verify')
+      .send({ txHash: TX, chain: 'bsc', jobId: 'j'.repeat(65) })
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toContain('at most 64')
+    expect(state.settlements.size).toBe(0)
   })
 
   it('相同 reference 重复提交 → 不重复验链 / 入账，返回首次结果', async () => {

@@ -24,8 +24,9 @@ import { priceWei } from './x402'
 import { log } from './chain-data-reader'
 import { type PaymentRail } from './a2a-pay-log'
 import { authorizeSpend, isSpendPolicyEnabled, recordSpendEvent } from './spend-policy'
-import { readAgentOwner, parseAgentChain, type AgentChainKey } from './agent-chain'
+import { parseAgentChain } from './agent-chain'
 import { loadSpendSession, payWithSessionKey } from './session-pay'
+import { resolveAgentPayee } from './agent-payout'
 
 export interface A2AAccessResult {
   allowed: boolean
@@ -48,19 +49,6 @@ export interface A2AAccessResult {
 
 function denied(reason: string): A2AAccessResult {
   return { allowed: false, mode: 'denied', amountWei: '0', reason }
-}
-
-/** agent owner 短缓存：A2A 高频调用下避免每次链读。 */
-const OWNER_TTL_MS = 60_000
-const ownerCache = new Map<string, { at: number; owner: string | null }>()
-
-async function resolveAgentPayee(chain: AgentChainKey, agentId: number): Promise<string | null> {
-  const key = `${chain}:${agentId}`
-  const hit = ownerCache.get(key)
-  if (hit && Date.now() - hit.at < OWNER_TTL_MS) return hit.owner
-  const owner = await readAgentOwner(chain, BigInt(agentId))
-  ownerCache.set(key, { at: Date.now(), owner })
-  return owner
 }
 
 /** 同一 (payer, agent, ref) 已付款 → 重放直接放行（任务重试不重复付款）。 */
@@ -109,6 +97,9 @@ export async function canAccessAgentOrPay(
   if (entitled) return { allowed: true, mode: 'subscription', amountWei: '0' }
 
   // 2. 解析 402 challenge 的价格与收款方。
+  //    收款方 = agents.payout_address（**直达开发者**，平台不代收）。未配置则
+  //    不生成 402 —— 宁可拒绝，也不把钱收进平台账户再二次出金。自营（负 ID）
+  //    agent 例外：收款进平台自己的钱包（卖自家产品的收入）。
   const rawChain = opts?.chain ?? config.sessionKeyChain
   const chain = parseAgentChain(rawChain)
   if (!chain) return denied(`不支持的结算链：${rawChain}`)
@@ -116,8 +107,17 @@ export async function canAccessAgentOrPay(
   const price = priceWei()
   if (price <= 0n) return denied('按次单价未配置')
 
-  const payee = await resolveAgentPayee(chain, agentId)
-  if (!payee) return denied(`无法解析 Agent #${agentId} 的 owner（收款地址）`)
+  const payout = await resolveAgentPayee(agentId, chain)
+  if (!payout) {
+    return {
+      allowed: false,
+      mode: 'denied',
+      amountWei: '0',
+      reason: `Agent #${agentId} 未配置收款地址（payout_address）`,
+      spendCode: 'PAYOUT_NOT_CONFIGURED',
+    }
+  }
+  const payee = payout.payTo
 
   const payment = { payTo: payee, priceWei: price.toString() }
 

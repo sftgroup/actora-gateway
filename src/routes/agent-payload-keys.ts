@@ -12,6 +12,8 @@
 //   POST   /by-agent/:agentId/export  — 按 agentId 导出私钥（owner 鉴权；可重复导出 + 审计）
 //   POST   /by-agent/:agentId/decrypt — 订阅门控解密：owner 或有效订阅者取回明文 payload
 //                                       （P5.1；未订阅 403，缺托管密钥/密文引用 409）
+//   POST   /by-agent/:agentId/revoke  — owner 撤销平台运行授权（077）：删除密文 +
+//                                       记 revoked_at；此后平台不再解密 / 代跑
 //   GET    /:keyId                    — 单把密钥的公钥
 //   POST   /:keyId/export             — 导出私钥（owner 鉴权；可重复导出 + 审计）
 //   DELETE /:keyId                    — 释放一把**尚未绑定**的密钥（清理孤儿）
@@ -69,12 +71,13 @@ function toPublicKeyObject(row: Record<string, any>) {
     agentId: row.agent_id ?? null,
     exportCount: row.export_count,
     lastExportedAt: row.last_exported_at,
+    revokedAt: row.revoked_at ?? null,
     createdAt: row.created_at,
   }
 }
 
 const PUBLIC_COLUMNS =
-  'key_id, public_key, payload_key_mode, chain, agent_id, export_count, last_exported_at, created_at'
+  'key_id, public_key, payload_key_mode, chain, agent_id, export_count, last_exported_at, revoked_at, created_at'
 
 /** 统一的 500：内部细节只进服务端日志，不回显给调用方（避免泄漏 SQL / 主密钥线索）。 */
 function internalError(res: Response, scope: string, err: unknown): void {
@@ -187,7 +190,7 @@ router.get('/by-agent/:agentId', async (req: Request, res: Response) => {
     const params: unknown[] = [agentId, tenant.walletAddress]
     let sql =
       `SELECT ${PUBLIC_COLUMNS} FROM agent_payload_keys
-       WHERE agent_id = $1 AND LOWER(owner_address) = LOWER($2)`
+       WHERE agent_id = $1 AND LOWER(owner_address) = LOWER($2) AND revoked_at IS NULL`
     if (chain) {
       params.push(chain)
       sql += ` AND chain = $3`
@@ -231,7 +234,8 @@ router.post('/by-agent/:agentId/export', async (req: Request, res: Response) => 
     const params: unknown[] = [agentId, tenant.walletAddress]
     let sql =
       `SELECT ${PUBLIC_COLUMNS}, private_key_ct FROM agent_payload_keys
-       WHERE agent_id = $1 AND LOWER(owner_address) = LOWER($2)`
+       WHERE agent_id = $1 AND LOWER(owner_address) = LOWER($2)
+         AND private_key_ct IS NOT NULL AND private_key_ct <> '' AND revoked_at IS NULL`
     if (chain) {
       params.push(chain)
       sql += ` AND chain = $3`
@@ -289,6 +293,45 @@ router.post('/by-agent/:agentId/decrypt', async (req: Request, res: Response) =>
       return
     }
     internalError(res, 'POST /by-agent/:agentId/decrypt', err)
+  }
+})
+
+// POST /api/v1/agents/payload-keys/by-agent/:agentId/revoke — owner 撤销平台运行授权（077）
+// 撤销即删除托管私钥密文（`private_key_ct = ''`），此后平台无法解密 / 代跑；
+// 审计行保留（revoked_at / revoked_by），且可重新申领新密钥。
+router.post('/by-agent/:agentId/revoke', async (req: Request, res: Response) => {
+  try {
+    const tenant = req.tenant
+    if (!tenant) {
+      res.status(401).json({ error: 'Authentication required' })
+      return
+    }
+    const agentId = parseAgentId(req.params.agentId)
+    if (agentId === null) {
+      res.status(400).json({ error: 'Invalid agentId' })
+      return
+    }
+    const chain = typeof req.query.chain === 'string' && req.query.chain ? req.query.chain : null
+
+    const params: unknown[] = [agentId, tenant.walletAddress]
+    let sql =
+      `UPDATE agent_payload_keys
+          SET revoked_at = NOW(), revoked_by = $2, private_key_ct = ''
+        WHERE agent_id = $1 AND LOWER(owner_address) = LOWER($2) AND revoked_at IS NULL`
+    if (chain) {
+      params.push(chain)
+      sql += ` AND chain = $3`
+    }
+    sql += ' RETURNING key_id'
+
+    const { rows } = await getPool().query(sql, params)
+    if (!rows.length) {
+      res.status(404).json({ error: 'No active payload key for this agent' })
+      return
+    }
+    res.json({ ok: true, revoked: rows.length, keyIds: rows.map((r: any) => r.key_id) })
+  } catch (err) {
+    internalError(res, 'POST /by-agent/:agentId/revoke', err)
   }
 })
 

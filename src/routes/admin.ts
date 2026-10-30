@@ -26,6 +26,7 @@ import { config } from '../config'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import financeRouter from './admin-finance'
 import partnersRouter from './admin-partners'
+import entitlementsRouter from './admin-entitlements'
 
 const router = Router()
 
@@ -378,5 +379,6 @@ router.get('/system', async (_req: Request, res: Response) => {
 // only after the admin key is verified.
 router.use(financeRouter)
 router.use(partnersRouter)
+router.use(entitlementsRouter)
 
 export default router

@@ -1,11 +1,15 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — Fiat payout settlement (平台代收 → 链上代付)
+// Actora Gateway — 历史法币结算（平台代收 → 链上代付）· 仅存量清理
 // ---------------------------------------------------------------------------
-// 方案 A：Stripe 法币收款由平台账户代收；发布者应得收益由**网关热钱包**按 agent
-// 所在链、以该链原生币转给发布者（creator）。本模块只做「链上出金 + 台账回写」；
-// 收款与逐期记账在 payments-bridge 里完成（落 fiat_payouts）。
+// 2026-10-20：@0xinfrax/payments 0.3.0 移除 fiat（Stripe）rail —— 平台**不再持有
+// 任何 Stripe 密钥、不再代收法币**，因此本模块不再产生新的 fiat_payouts 记录。
+// 保留原因：清理历史已代收、尚未结清的 `fiat_payouts`（listCreatorEarnings 只读
+// 查询 + settleCreator 存量出金）。
 //
-// 资金安全边界：
+// 新增按次付费收款一律**直达开发者**：收款方 = `agents.payout_address`
+// （迁移 062），平台不经手、不做二次出金。
+//
+// 资金安全边界（存量子系统沿用）：
 //   - 默认关闭：PAYOUT_ENABLED !== true 或未配 PAYOUT_PRIVATE_KEY 时拒绝一切出金；
 //   - 逐链价格必须显式配置（PAYOUT_USD_PRICE_BSC/ETHEREUM/BASE），未配置的链
 //     **拒绝结算**（宁可不发，不可发错量），绝不回退占位价；

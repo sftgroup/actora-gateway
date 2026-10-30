@@ -11,9 +11,25 @@ const readAgentOwnerMock = vi.hoisted(() => vi.fn())
 const readAgentWalletMock = vi.hoisted(() => vi.fn())
 const probeMock = vi.hoisted(() => vi.fn())
 const safetyMock = vi.hoisted(() => vi.fn())
+const upsertEndpointMock = vi.hoisted(() => vi.fn())
+const setEndpointStatusMock = vi.hoisted(() => vi.fn())
+const listEndpointsMock = vi.hoisted(() => vi.fn())
+const getSpecMock = vi.hoisted(() => vi.fn())
+const declareTagsMock = vi.hoisted(() => vi.fn())
+const delistOthersMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({
   getPool: () => ({ query: queryMock }),
+}))
+
+// 064 / 067：端点与描述快照走共用底座，单测只校验调用，不碰真实表。
+vi.mock('../src/services/agent-spec', () => ({
+  upsertAgentEndpoint: upsertEndpointMock,
+  setAgentEndpointStatus: setEndpointStatusMock,
+  listAgentEndpoints: listEndpointsMock,
+  getAgentSpec: getSpecMock,
+  declareAgentSpecTags: declareTagsMock,
+  delistOtherAgentEndpoints: delistOthersMock,
 }))
 
 vi.mock('../src/services/agent-chain', async (importOriginal) => {
@@ -59,34 +75,45 @@ const probeFail = {
 
 interface QueryOptions {
   source?: string | null
-  existing?: Record<string, unknown> | null
-  insertRow?: Record<string, unknown> | null
-  updateRowCount?: number
+  listing?: Record<string, unknown> | null
 }
 
-/** 按 SQL 分发 PUT 路径所需的四类查询。 */
+/** 按 SQL 分发 PUT / DELETE / GET 路径所需的查询（068 后 listing 只剩可见性与定价）。 */
 function setupQuery(opts: QueryOptions = {}) {
   const source = opts.source === undefined ? 'claimed' : opts.source
+  const listingExists = opts.listing !== undefined ? opts.listing !== null : true
   queryMock.mockImplementation(async (sql: string, params: unknown[]) => {
     const s = String(sql)
     if (s.includes('SELECT source FROM platform_agents')) {
       return { rows: source ? [{ source }] : [], rowCount: source ? 1 : 0 }
     }
-    if (s.includes('SELECT status, retry_after FROM agent_listings')) {
-      return { rows: opts.existing ? [opts.existing] : [], rowCount: opts.existing ? 1 : 0 }
-    }
     if (s.includes('INSERT INTO agent_listings')) {
-      const row = opts.insertRow ?? {
+      return {
+        rows: [
+          {
+            chain: params[0],
+            agent_id: params[1],
+            visibility: params[2],
+            pricing_type: params[3],
+            price_wei: params[4],
+            created_at: 't1',
+            updated_at: 't2',
+          },
+        ],
+        rowCount: 1,
+      }
+    }
+    if (s.includes('FROM agent_listings')) {
+      const row = opts.listing ?? {
         chain: params[0],
         agent_id: params[1],
-        status: params[8],
-        endpoint: params[2],
-        retry_after: params[10],
+        visibility: 'public',
+        pricing_type: null,
+        price_wei: null,
+        created_at: 't1',
+        updated_at: 't2',
       }
-      return { rows: [row], rowCount: 1 }
-    }
-    if (s.includes('UPDATE agent_listings')) {
-      return { rows: [], rowCount: opts.updateRowCount ?? 1 }
+      return { rows: listingExists ? [row] : [], rowCount: listingExists ? 1 : 0 }
     }
     return { rows: [], rowCount: 0 }
   })
@@ -99,6 +126,12 @@ beforeEach(() => {
   readAgentWalletMock.mockReset()
   probeMock.mockReset()
   safetyMock.mockReset()
+  upsertEndpointMock.mockReset()
+  setEndpointStatusMock.mockReset()
+  listEndpointsMock.mockReset()
+  getSpecMock.mockReset()
+  declareTagsMock.mockReset()
+  delistOthersMock.mockReset()
 
   tenant = { id: 'tenant-1', walletAddress: OWNER }
   queryMock.mockResolvedValue({ rows: [], rowCount: 1 })
@@ -106,6 +139,12 @@ beforeEach(() => {
   readAgentWalletMock.mockResolvedValue(OWNER)
   safetyMock.mockReturnValue(null)
   probeMock.mockResolvedValue(probeOk)
+  upsertEndpointMock.mockResolvedValue({})
+  setEndpointStatusMock.mockResolvedValue(1)
+  listEndpointsMock.mockResolvedValue([])
+  getSpecMock.mockResolvedValue(null)
+  declareTagsMock.mockResolvedValue(null)
+  delistOthersMock.mockResolvedValue(0)
 })
 
 describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
@@ -163,19 +202,35 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
     expect(retryAt).toBeGreaterThanOrEqual(before + 24 * 3600 * 1000 - 5000)
     expect(retryAt).toBeLessThanOrEqual(Date.now() + 24 * 3600 * 1000 + 5000)
 
+    // 068：探活失败也要落端点（保留失败原因与 24h 冷却）。
+    expect(upsertEndpointMock).toHaveBeenCalledWith(
+      expect.objectContaining({ status: 'failed', retryAfter: expect.any(Date) }),
+    )
+    // 068：listing 只写可见性与定价，不再有端点/探活列。
     const insert = queryMock.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO agent_listings'),
     )
-    const params = insert![1] as unknown[]
-    expect(params[8]).toBe('failed')
-    expect(params[10]).toBeInstanceOf(Date)
-    expect((params[10] as Date).getTime()).toBeGreaterThanOrEqual(before + 24 * 3600 * 1000 - 5000)
+    expect(String(insert![0])).not.toContain('status')
+    expect(insert![1]).toHaveLength(5)
   })
 
-  it('探活成功 → status=live、retry_after=NULL', async () => {
-    setupQuery({
-      insertRow: { chain: 'bsc', agent_id: 7, status: 'live', endpoint: ENDPOINT, retry_after: null },
-    })
+  it('探活成功 → 端点 live、tags 落为 declared', async () => {
+    setupQuery()
+    listEndpointsMock.mockResolvedValue([
+      {
+        id: 11,
+        chain: 'bsc',
+        agentId: 7,
+        kind: 'a2a',
+        url: ENDPOINT,
+        protocolVersion: '',
+        isPrimary: true,
+        status: 'live',
+        probeResult: probeOk,
+        probedAt: 't3',
+        retryAfter: null,
+      },
+    ])
 
     const res = await request(app)
       .put('/api/v1/agent-listings/bsc/7')
@@ -195,15 +250,33 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
     const insert = queryMock.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO agent_listings'),
     )
-    const params = insert![1] as unknown[]
-    expect(params[8]).toBe('live')
-    expect(params[10]).toBeNull()
-    expect(params[8]).not.toBe('failed')
+    expect(insert![1]).toEqual(['bsc', 7, 'public', 'subscription', '1000000000000000'])
+
+    // 068：端点写入唯一事实源，状态与探活结果一并落库。
+    expect(upsertEndpointMock).toHaveBeenCalledWith(
+      expect.objectContaining({ chain: 'bsc', agentId: 7, kind: 'a2a', url: ENDPOINT, status: 'live' }),
+    )
+    expect(declareTagsMock).toHaveBeenCalledWith('bsc', 7, ['defi', 'swap'], OWNER.toLowerCase())
   })
 
-  it('失败后 24h 内重试 → 429 RETRY_TOO_SOON', async () => {
+  it('失败后 24h 内重试 → 429 RETRY_TOO_SOON（冷却看端点）', async () => {
     const retryAfter = new Date(Date.now() + 60 * 60 * 1000).toISOString()
-    setupQuery({ existing: { status: 'failed', retry_after: retryAfter } })
+    setupQuery()
+    listEndpointsMock.mockResolvedValue([
+      {
+        id: 12,
+        chain: 'bsc',
+        agentId: 7,
+        kind: 'a2a',
+        url: ENDPOINT,
+        protocolVersion: '',
+        isPrimary: true,
+        status: 'failed',
+        probeResult: { ok: false },
+        probedAt: null,
+        retryAfter,
+      },
+    ])
 
     const res = await request(app)
       .put('/api/v1/agent-listings/bsc/7')
@@ -229,17 +302,28 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
 })
 
 describe('DELETE /api/v1/agent-listings/:chain/:agentId', () => {
-  it('owner 下架成功 → status=delisted', async () => {
-    setupQuery({ updateRowCount: 1 })
+  it('owner 下架成功 → 端点置 delisted', async () => {
+    setupQuery()
 
     const res = await request(app).delete('/api/v1/agent-listings/bsc/7')
 
     expect(res.status).toBe(200)
     expect(res.body.ok).toBe(true)
-    const update = queryMock.mock.calls.find(([sql]) =>
-      String(sql).includes("status = 'delisted'"),
-    )
-    expect(update).toBeTruthy()
+    // 068：listing 不再有 status 列，下架只改端点。
+    expect(setEndpointStatusMock).toHaveBeenCalledWith('bsc', 7, 'delisted')
+    expect(
+      queryMock.mock.calls.some(([sql]) => String(sql).includes('UPDATE agent_listings')),
+    ).toBe(false)
+  })
+
+  it('无上架记录 → 404 LISTING_NOT_FOUND', async () => {
+    setupQuery({ listing: null })
+
+    const res = await request(app).delete('/api/v1/agent-listings/bsc/7')
+
+    expect(res.status).toBe(404)
+    expect(res.body.error).toBe('LISTING_NOT_FOUND')
+    expect(setEndpointStatusMock).not.toHaveBeenCalled()
   })
 
   it('非 owner 下架 → 403 NOT_OWNER', async () => {
@@ -254,24 +338,122 @@ describe('DELETE /api/v1/agent-listings/:chain/:agentId', () => {
 })
 
 describe('GET /api/v1/agent-listings/:chain/:agentId', () => {
-  it('公开读取上架状态', async () => {
-    queryMock.mockResolvedValue({
-      rows: [
-        {
-          chain: 'bsc',
-          agent_id: 7,
-          status: 'live',
-          visibility: 'public',
-          probe_result: probeOk,
-          retry_after: null,
-        },
-      ],
-      rowCount: 1,
-    })
+  it('公开读取上架状态（端点来自 agent_endpoints）', async () => {
+    setupQuery()
+    listEndpointsMock.mockResolvedValue([
+      {
+        id: 11,
+        chain: 'bsc',
+        agentId: 7,
+        kind: 'a2a',
+        url: ENDPOINT,
+        protocolVersion: '',
+        isPrimary: true,
+        status: 'live',
+        probeResult: probeOk,
+        probedAt: 't3',
+        retryAfter: null,
+      },
+    ])
 
     const res = await request(app).get('/api/v1/agent-listings/bsc/7')
 
     expect(res.status).toBe(200)
-    expect(res.body).toMatchObject({ status: 'live', visibility: 'public', retry_after: null })
+    expect(res.body).toMatchObject({
+      status: 'live',
+      visibility: 'public',
+      endpoint: ENDPOINT,
+      retry_after: null,
+    })
+  })
+
+  it('端点表尚无数据 → status=pending（不冒充 live）', async () => {
+    setupQuery()
+
+    const res = await request(app).get('/api/v1/agent-listings/bsc/7')
+
+    expect(res.status).toBe(200)
+    expect(res.body.status).toBe('pending')
+    expect(res.body.endpoint).toBe('')
+  })
+})
+
+describe('068 — 端点与探活只有 agent_endpoints 一个事实源', () => {
+  const listingRow = {
+    chain: 'bsc',
+    agent_id: 7,
+    visibility: 'public',
+    pricing_type: 'free',
+    price_wei: null,
+    created_at: 't1',
+    updated_at: 't2',
+  }
+
+  it('GET：端点 + 标签覆盖视图，定价/可见性来自 listing', async () => {
+    setupQuery({ listing: listingRow })
+    listEndpointsMock.mockResolvedValue([
+      {
+        id: 11,
+        chain: 'bsc',
+        agentId: 7,
+        kind: 'mcp',
+        url: 'https://new.example.com/mcp',
+        protocolVersion: '',
+        isPrimary: true,
+        status: 'live',
+        probeResult: { ok: true },
+        probedAt: 't3',
+        retryAfter: null,
+      },
+    ])
+    getSpecMock.mockResolvedValue({ chain: 'bsc', agentId: 7, tags: ['defi'] })
+
+    const res = await request(app).get('/api/v1/agent-listings/bsc/7')
+
+    expect(res.status).toBe(200)
+    expect(res.body.endpoint).toBe('https://new.example.com/mcp')
+    expect(res.body.protocol).toBe('mcp')
+    expect(res.body.status).toBe('live')
+    expect(res.body.tags).toEqual(['defi'])
+    expect(res.body.visibility).toBe('public')
+    expect(res.body.pricing_type).toBe('free')
+  })
+
+  it('PUT：换协议后其它端点下架、标签落为 declared', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7')
+      .send({ endpoint: ENDPOINT, protocol: 'mcp', tags: ['defi'] })
+
+    expect(res.status).toBe(200)
+    expect(delistOthersMock).toHaveBeenCalledWith('bsc', 7, 'mcp', ENDPOINT)
+    expect(declareTagsMock).toHaveBeenCalledWith('bsc', 7, ['defi'], OWNER.toLowerCase())
+  })
+
+  it('PUT：端点已 failed 且未到期 → 429（不再读 listing 旧列）', async () => {
+    const retryAfter = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+    setupQuery()
+    listEndpointsMock.mockResolvedValue([
+      {
+        id: 12,
+        chain: 'bsc',
+        agentId: 7,
+        kind: 'a2a',
+        url: ENDPOINT,
+        protocolVersion: '',
+        isPrimary: true,
+        status: 'failed',
+        probeResult: { ok: false },
+        probedAt: null,
+        retryAfter,
+      },
+    ])
+
+    const res = await request(app).put('/api/v1/agent-listings/bsc/7').send({ endpoint: ENDPOINT })
+
+    expect(res.status).toBe(429)
+    expect(res.body.retryAfter).toBe(retryAfter)
+    expect(probeMock).not.toHaveBeenCalled()
   })
 })

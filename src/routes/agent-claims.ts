@@ -14,6 +14,7 @@ import { Router, Request, Response } from 'express'
 import { verifyMessage } from 'viem'
 import { getPool } from '../lib/db'
 import { parseAgentChain, parseAgentId, readAgentOwner } from '../services/agent-chain'
+import { syncAgentSpecFromAgent } from '../services/agent-spec'
 
 const router = Router()
 
@@ -194,6 +195,12 @@ router.post('/claim', async (req: Request, res: Response) => {
     )
 
     await client.query('COMMIT')
+    client.release()
+    client = null
+
+    // 064：认领后补一份 AgentSpec（该 agent 从此进入市场描述集）。
+    await syncAgentSpecFromAgent(chain, agentId, ownerAddress)
+
     res.json({ ok: true })
   } catch (err: any) {
     if (client) {

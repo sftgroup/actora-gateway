@@ -221,6 +221,10 @@ export class PaymentsBridge {
     period?: string
     txHash: string
     chain: ChainKey
+    /** 可选：把订阅付款归到某个 job（复杂项目预留）。 */
+    jobId?: string
+    /** 可选：job 内的 milestone 序号，缺省 0。 */
+    milestoneId?: number
     verify: (txHash: string, chain: ChainKey) => Promise<bigint | null>
   }): Promise<{ subscriptionId: number; expiresAt: string; creditedWei: string } | null> {
     const credited = await input.verify(input.txHash, input.chain)
@@ -271,6 +275,8 @@ export class PaymentsBridge {
           rail: 'x402',
           purpose: 'agent-subscription',
         },
+        jobId: input.jobId,
+        milestoneId: input.milestoneId,
         txHash: input.txHash,
       })
       if (created) void commitSettlementByReference(input.txHash.toLowerCase())

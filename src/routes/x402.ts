@@ -6,10 +6,8 @@
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
-import { getPool } from '../lib/db'
 import { config } from '../config'
 import {
-  verifyAndCredit,
   priceWei,
   x402Available,
   paymentRequired,
@@ -17,77 +15,72 @@ import {
   stablecoinEntries,
   x402Guard,
   collectorEntries,
-  chainCollectorConfigured,
 } from '../services/x402'
 import { decodeHeader } from '@keelcodes/payments'
 import type { X402PaymentRequired } from '@keelcodes/payments'
-import { chainDataReader, log } from '../services/chain-data-reader'
+import { log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
+import { resolveAgentPayee } from '../services/agent-payout'
+import { verifyNativePaymentTo } from '../services/x402-direct'
 import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey, x402EscrowFor } from '../services/chain-config'
 import { PERIOD_SECONDS } from '../lib/constants'
 
 const router = Router()
 
 // GET /api/v1/x402/info — protocol discovery (v2 accepts[] / pay-to / network)
-router.get('/info', (_req: Request, res: Response) => {
-  const chain = x402ChainKey()
-  const collectors = collectorEntries()
-  const own = collectors.find((c) => c.chain === chain)
-  res.json({
-    enabled: x402Available(),
-    priceWei: (own ? BigInt(own.priceWei) : priceWei()).toString(),
-    payTo: own?.payTo ?? config.x402PayTo,
-    // OE-5: escrow 金库地址（配置时存在）。
-    escrowAddress: own?.escrow ?? (x402EscrowFor(chain) || undefined),
-    network: `eip155:${CHAINS[chain].chainId}`,
-    chain,
-    // x402 v2：本资源可选的付款方式（原生币 exact + 已配置稳定币）。
-    accepts: paymentRequiredChallenge(chain, '/api/v1/x402/info').accepts,
-    stablecoins: stablecoinEntries(chain),
-    // P6.1：三链逐链收款配置（payTo / priceWei / maxAmountWei / escrow / 来源）。
-    collectors,
-  })
-})
-
-// POST /api/v1/x402/verify — verify an on-chain payment tx (stateless proof)
-// body: { txHash, chain? }
-// 只回执「该 tx 是否为有效付款」；不再有余额入账/查询语义。
-router.post('/verify', async (req: Request, res: Response, next) => {
+// `?agentId=`：返回**该 agent 的收款地址**（payout_address），供 SDK 自动付款时
+// 直接付给开发者；未配置 → 409 PAYOUT_NOT_CONFIGURED（不生成可付款的 payTo）。
+router.get('/info', async (req: Request, res: Response, next) => {
   try {
-    const { txHash } = req.body || {}
-    if (!txHash) {
-      res.status(400).json({ error: 'txHash is required' })
-      return
+    const chain = x402ChainKey()
+    const collectors = collectorEntries()
+    const own = collectors.find((c) => c.chain === chain)
+    let payTo = own?.payTo ?? config.x402PayTo
+    let payeeSource: string | undefined
+
+    const agentIdRaw = req.query.agentId
+    if (agentIdRaw !== undefined && agentIdRaw !== '') {
+      const agentId = Number(agentIdRaw)
+      if (!Number.isFinite(agentId)) {
+        res.status(400).json({ error: 'agentId must be a number' })
+        return
+      }
+      const payee = await resolveAgentPayee(agentId, chain)
+      if (!payee) {
+        res.status(409).json({
+          error: 'PAYOUT_NOT_CONFIGURED',
+          message: `Agent ${agentId} 未配置收款地址（payout_address）`,
+        })
+        return
+      }
+      payTo = payee.payTo
+      payeeSource = payee.source
     }
-    const chain = normalizeChainIn(req.body?.chain, SETTLEMENT_CHAINS, x402ChainKey())
-    if (!chain) {
-      res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
-      return
-    }
-    if (!chainCollectorConfigured(chain)) {
-      res.status(409).json({ error: 'NOT_CONFIGURED', message: `x402 collector not configured for chain "${chain}"` })
-      return
-    }
-    const credited = await verifyAndCredit(String(txHash), chain)
-    if (credited === null) {
-      res.status(422).json({ error: 'Transaction is not a valid x402 payment to the platform wallet' })
-      return
-    }
-    const { rows } = await getPool().query('SELECT from_address FROM x402_payments WHERE tx_hash = $1', [String(txHash).toLowerCase()])
-    const payer = rows[0]?.from_address ?? ''
+
     res.json({
-      verified: true,
-      txHash: String(txHash).toLowerCase(),
-      payer,
-      settledAmount: credited.toString(),
-      chain,
+      enabled: x402Available(),
+      priceWei: (own ? BigInt(own.priceWei) : priceWei()).toString(),
+      payTo,
+      // OE-5: escrow 金库地址（配置时存在）。
+      escrowAddress: own?.escrow ?? (x402EscrowFor(chain) || undefined),
       network: `eip155:${CHAINS[chain].chainId}`,
+      chain,
+      ...(payeeSource ? { payeeSource } : {}),
+      // x402 v2：本资源可选的付款方式（原生币 exact + 已配置稳定币）。
+      accepts: paymentRequiredChallenge(chain, '/api/v1/x402/info').accepts,
+      stablecoins: stablecoinEntries(chain),
+      // P6.1：三链逐链收款配置（payTo / priceWei / maxAmountWei / escrow / 来源）。
+      collectors,
     })
   } catch (err) {
-    log.error(`x402/verify failed: ${(err as Error).message}`)
+    log.error(`x402/info failed: ${(err as Error).message}`)
     next(err)
   }
 })
+
+// POST /api/v1/x402/verify 已移除：验链接口统一收敛到
+//   POST /api/v1/payments/verify（统一入口）与 POST /api/v1/payment/x402/verify（Keel 契约 v1）。
+// x402 本路由只保留发现（/info）、402 挑战（/paywall /echo /quote）与订阅（/subscribe）。
 
 // Standalone helper: respond with HTTP 402 payment-required headers.
 router.get('/paywall', (_req: Request, res: Response) => {
@@ -169,8 +162,15 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       res.status(400).json({ error: `Unsupported chain "${String(req.body?.chain)}" (use ${SETTLEMENT_CHAINS.join(' | ')})` })
       return
     }
-    if (!chainCollectorConfigured(chain)) {
-      res.status(409).json({ error: 'NOT_CONFIGURED', message: `x402 collector not configured for chain "${chain}"` })
+
+    // 收款方 = agent 的 payout_address（直达开发者）。链上 agent 未配置 → 409；
+    // 自营 agent 回落平台收款钱包。不再要求该链配置平台 collector——直付不需要。
+    const payee = await resolveAgentPayee(Number(agentId), chain)
+    if (!payee) {
+      res.status(409).json({
+        error: 'PAYOUT_NOT_CONFIGURED',
+        message: `Agent ${Number(agentId)} 未配置收款地址（payout_address）`,
+      })
       return
     }
 
@@ -181,10 +181,12 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       period,
       txHash: String(txHash),
       chain,
-      verify: verifyAndCredit,
+      // 直付收款方：校验 tx.to == payout_address 并落回执（幂等）。
+      // chain 已在上面解析，忽略 verify 回调传入的链参数。
+      verify: () => verifyNativePaymentTo(String(txHash), chain, payee.payTo),
     })
     if (!registered) {
-      res.status(422).json({ error: 'Transaction is not a valid x402 payment to the platform wallet' })
+      res.status(422).json({ error: 'Transaction is not a valid x402 payment to the agent payout address' })
       return
     }
     res.json({

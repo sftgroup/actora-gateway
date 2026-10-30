@@ -2,8 +2,8 @@
 // Actora Gateway — Fiat Subscriptions (A1, SaaS-style card billing)
 // ---------------------------------------------------------------------------
 // 2026-10-20：@0xinfrax/payments 0.3.0 移除 fiat（Stripe）rail —— checkout /
-// webhook 两个写入口已下线（410）；历史 fiat_subscriptions / fiat_payouts 的
-// 只读查询（subscriptions / status / earnings）继续保留。
+// webhook 两个写入口已删除；仅保留历史 fiat_subscriptions / fiat_payouts 的
+// 只读查询（subscriptions / status / earnings）。
 // 新订阅统一走链上（chain）或 x402 rail。
 // ---------------------------------------------------------------------------
 
@@ -14,18 +14,6 @@ import { log } from '../services/chain-data-reader'
 import { listCreatorEarnings } from '../services/payout'
 
 const router = Router()
-
-const FIAT_RAIL_RETIRED = 'Fiat (Stripe) rail was retired in @0xinfrax/payments 0.3.0; use chain or x402'
-
-// POST /api/v1/fiat/checkout — 已下线（payments 0.3.0 移除 Stripe rail）
-router.post('/checkout', (_req: Request, res: Response) => {
-  res.status(410).json({ error: FIAT_RAIL_RETIRED })
-})
-
-// POST /api/v1/fiat/webhook — 已下线（引擎不再提供 webhook 验签与事件分发）
-router.post('/webhook', (_req: Request, res: Response) => {
-  res.status(410).json({ error: FIAT_RAIL_RETIRED })
-})
 
 // GET /api/v1/fiat/subscriptions?subscriber= — 钱包的全部链下订阅（fiat/x402）
 // 中心化 Agent（负 ID）的订阅记录在此表，供用户订阅列表无感展示与续订。

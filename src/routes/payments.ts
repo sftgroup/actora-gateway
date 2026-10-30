@@ -73,7 +73,7 @@ function sendPaymentError(res: Response, err: unknown): boolean {
 // POST /api/v1/payments — unified create (dispatch by rail)
 // body: { method, subscriber, agentId, planId?, period?, amountCents?, currency?,
 //         chain?, txHash?, valueWei?, successUrl?, cancelUrl?,
-//         purpose?: 'agent-subscription' | 'tenant-plan' | 'token-pack', tenantPlanId?, packId? }
+//         purpose?: 'agent-subscription' | 'tenant-plan', tenantPlanId? }
 // 业务分支（purpose / method 分发）已下沉到 services/payment-intents.ts：
 // 路由层只负责参数解析与 HTTP 响应映射。
 router.post('/', async (req: Request, res: Response, next) => {
@@ -89,9 +89,6 @@ router.post('/', async (req: Request, res: Response, next) => {
     const tenantPlanId = body.tenantPlanId !== undefined ? String(body.tenantPlanId)
       : metadata.tenantPlanId !== undefined ? String(metadata.tenantPlanId)
       : ''
-    const packId = body.packId !== undefined ? String(body.packId)
-      : metadata.packId !== undefined ? String(metadata.packId)
-      : ''
     const agentId = Number(body.agentId ?? metadata.agentId ?? 0)
     const planId =
       body.planId !== undefined ? Number(body.planId)
@@ -99,6 +96,15 @@ router.post('/', async (req: Request, res: Response, next) => {
       : metadata.planId !== undefined ? Number(metadata.planId)
       : undefined
     const chain = resolveChain(body.chain)
+    // 复杂项目/里程碑预留：可选 job 归属，可放在顶层或 metadata 里。
+    const rawJobId = body.jobId ?? metadata.jobId
+    const jobId = rawJobId !== undefined && rawJobId !== null && String(rawJobId).trim()
+      ? String(rawJobId).trim()
+      : undefined
+    const rawMilestoneId = body.milestoneId ?? metadata.milestoneId
+    const milestoneId = rawMilestoneId !== undefined && rawMilestoneId !== null && rawMilestoneId !== ''
+      ? Number(rawMilestoneId)
+      : undefined
 
     const result = await createPaymentIntent({
       method,
@@ -107,7 +113,6 @@ router.post('/', async (req: Request, res: Response, next) => {
       agentId,
       planId,
       tenantPlanId,
-      packId,
       period: body.period,
       currency: body.currency,
       chain,
@@ -118,6 +123,8 @@ router.post('/', async (req: Request, res: Response, next) => {
       txHash: body.txHash ?? metadata.txHash,
       payee: body.payee !== undefined ? String(body.payee) : undefined,
       asset: body.asset !== undefined ? String(body.asset) : undefined,
+      jobId,
+      milestoneId,
       metadata,
       successUrl: body.successUrl,
       cancelUrl: body.cancelUrl,
@@ -158,16 +165,6 @@ router.post('/', async (req: Request, res: Response, next) => {
           planId: result.planId,
           planSlug: result.planSlug,
           quotaDaily: result.quotaDaily,
-        })
-        return
-      case 'token-pack':
-        res.json({
-          method: result.method,
-          purpose: result.purpose,
-          paymentId: result.paymentId,
-          packId: result.packId,
-          tokens: result.tokens,
-          expiresAt: result.expiresAt,
         })
         return
     }

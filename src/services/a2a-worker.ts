@@ -38,6 +38,7 @@ import { resolveDelegationPayer, AwaitingPaymentError, assertTopLevelTaskAccess 
 import { emitA2ATaskEvent } from './a2a-events'
 import type { A2APaymentLogInfo } from './a2a-events'
 import { a2aTaskRef, loadTaskPayments } from './a2a-pay-log'
+import { issueA2ATaskReceipt } from './receipts'
 import { rpcTransport } from './chain-config'
 import { rankAgentsByPaymentReputation, type RankedAgent } from './a2a-ranking'
 import { readOracleReputation } from './reputation-chain'
@@ -66,6 +67,14 @@ interface AgentInfo {
   name: string
   owner: string
   description: string
+}
+
+/** 任务从链上创建到此刻的耗时（ms）；时间不可解析时返回 null（回执不写延迟）。 */
+function taskElapsedMs(task: A2ATaskOnChain): number | null {
+  const created = Number(task.createdAt)
+  if (!Number.isFinite(created) || created <= 0) return null
+  const ms = Date.now() - created * 1000
+  return ms >= 0 ? ms : null
 }
 
 // ── Worker State ───────────────────────────────────────────────────────────
@@ -501,6 +510,24 @@ async function processTask(
 
     emitA2ATaskEvent({ type: 'status', taskId, status: 2, outputData: finalContent, payments, ts: Date.now() })
 
+    // 回执：仅顶层链上任务（子委派 taskId 为负），subject = 发起调用的链上地址。
+    if (taskId > 0) {
+      void issueA2ATaskReceipt({
+        chain: 'bsc',
+        agentId: task.agentId,
+        subject: task.clientAddress,
+        status: 'ok',
+        latencyMs: taskElapsedMs(task),
+        taskId,
+        meta: {
+          taskType: task.taskType,
+          tokens: totalTokens,
+          orchestrated: subTaskResults.length,
+          model: llmConfig.model,
+        },
+      }).catch(() => {})
+    }
+
     const orchestrationNote = subTaskResults.length > 0
       ? ` (orchestrated ${subTaskResults.length} sub-task(s): ${subTaskResults.map(s => `#${s.taskId}→${s.agentName}`).join(', ')})`
       : ''
@@ -539,6 +566,18 @@ async function processTask(
       [taskId, err.message.slice(0, 500)]
     )
     emitA2ATaskEvent({ type: 'status', taskId, status: 3, errorMessage: err.message.slice(0, 500), ts: Date.now() })
+    // 回执：顶层链上任务的真实失败（awaiting_payment 不算失败，已在上一分支返回）。
+    if (taskId > 0) {
+      void issueA2ATaskReceipt({
+        chain: 'bsc',
+        agentId: task.agentId,
+        subject: task.clientAddress,
+        status: 'error',
+        latencyMs: taskElapsedMs(task),
+        taskId,
+        meta: { taskType: task.taskType, error: err.message.slice(0, 200) },
+      }).catch(() => {})
+    }
     console.error(`${'  '.repeat(depth)}[A2A] Task #${taskId} failed:`, err.message.slice(0, 100))
     throw err
   }

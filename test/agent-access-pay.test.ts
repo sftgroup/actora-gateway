@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const queryMock = vi.hoisted(() => vi.fn())
 const resolveAccessMock = vi.hoisted(() => vi.fn())
-const readAgentOwnerMock = vi.hoisted(() => vi.fn())
+const resolveAgentPayoutMock = vi.hoisted(() => vi.fn())
 const loadSpendSessionMock = vi.hoisted(() => vi.fn())
 const payWithSessionKeyMock = vi.hoisted(() => vi.fn())
 const authorizeSpendMock = vi.hoisted(() => vi.fn())
@@ -51,8 +51,12 @@ vi.mock('../src/services/spend-policy', () => ({
 }))
 
 vi.mock('../src/services/agent-chain', () => ({
-  readAgentOwner: readAgentOwnerMock,
   parseAgentChain: (c: string) => c,
+}))
+
+// 收款方改为 agents.payout_address（迁移 062）：未配置 → 不生成 402、直接拒绝。
+vi.mock('../src/services/agent-payout', () => ({
+  resolveAgentPayee: resolveAgentPayoutMock,
 }))
 
 vi.mock('../src/services/session-pay', () => ({
@@ -82,7 +86,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockDb()
   resolveAccessMock.mockResolvedValue(false)
-  readAgentOwnerMock.mockResolvedValue(PAYEE)
+  resolveAgentPayoutMock.mockResolvedValue({ payTo: PAYEE, source: 'configured' })
   loadSpendSessionMock.mockResolvedValue(SESSION)
   isSpendPolicyEnabledMock.mockReturnValue(true)
   authorizeSpendMock.mockResolvedValue({
@@ -108,6 +112,19 @@ describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
     const res = await canAccessAgentOrPay('unknown', AGENT)
     expect(res.allowed).toBe(false)
     expect(res.mode).toBe('denied')
+    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
+  })
+
+  it('拒绝：未配置 payout_address → 不生成 402（PAYOUT_NOT_CONFIGURED）', async () => {
+    resolveAgentPayoutMock.mockResolvedValue(null)
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:payout' })
+
+    expect(res.allowed).toBe(false)
+    expect(res.mode).toBe('denied')
+    expect(res.spendCode).toBe('PAYOUT_NOT_CONFIGURED')
+    expect(res.payment).toBeUndefined()
+    expect(loadSpendSessionMock).not.toHaveBeenCalled()
     expect(payWithSessionKeyMock).not.toHaveBeenCalled()
   })
 

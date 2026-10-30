@@ -41,7 +41,6 @@ vi.mock('../src/lib/crypto', () => ({
 }))
 
 import chatTasksRouter from '../src/routes/chat-tasks'
-import { canAccessAgent } from '../src/services/agent-access'
 
 interface TenantCtx {
   id: string
@@ -196,7 +195,7 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-End-User-Id', endUserWallet)
       .send({ agentId: 3 })
     expect(res.status).toBe(201)
-    expect(accessMock.canAccessAgent).toHaveBeenCalledWith(endUserWallet, 3)
+    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith(endUserWallet, 3)
   })
 
   it('also accepts the end-user wallet via body endUserId', async () => {
@@ -216,11 +215,11 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-End-User-Id', 'user-abc') // opaque id — memory isolation only
       .send({ agentId: 3 })
     expect(res.status).toBe(201)
-    expect(accessMock.canAccessAgent).toHaveBeenCalledWith('partner-smoke-1', 3)
+    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith('partner-smoke-1', 3)
   })
 
   it('rejects when the proxied end-user has no access → 403 AGENT_ACCESS_DENIED', async () => {
-    accessMock.canAccessAgent.mockResolvedValue(false)
+    accessMock.resolveAgentAccess.mockResolvedValue({ chain: 'bsc', granted: false })
     const res = await request(app)
       .post('/api/v1/sessions')
       .set('X-End-User-Id', endUserWallet)
@@ -238,7 +237,7 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-End-User-Id', endUserWallet)
       .send({ agentId: 3 })
     expect(res.status).toBe(201)
-    expect(accessMock.canAccessAgent).toHaveBeenCalledWith(endUserWallet, 3)
+    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith(endUserWallet, 3)
   })
 })
 

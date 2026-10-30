@@ -13,6 +13,7 @@ import { config } from '../config'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { CHAINS, MARKET_CHAINS, getProvider, isCanonicalIdentity, type ChainKey } from './chain-config'
 import { isPrimaryInstance } from '../lib/instance'
+import { syncAgentSpecFromAgent } from './agent-spec'
 
 /** 默认链（未显式指定时同步的对外市场默认链）。 */
 const DEFAULT_CHAIN: ChainKey = 'bsc'
@@ -153,6 +154,7 @@ const SUBSCRIPTION_ABI = [
   `function getPlan(uint256 planId) view returns ${PLAN_TUPLE}`,
   'function identityRegistry() view returns (address)',
   'event PlanCreated(uint256 indexed planId, uint256 indexed agentId, string name, uint8 planType, address token, uint256 subscriptionPrice, uint256 usagePrice, uint8 billingPeriod, uint256 platformFeePercentage)',
+  'event PlatformFeeUpdated(uint256 indexed agentId, uint256 oldFee, uint256 newFee, address indexed updatedBy, uint256 timestamp)',
 ]
 
 // ERC8004SubscriptionManager.Subscription tuple:
@@ -317,8 +319,8 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
   }
 
   await pool.query(
-    `INSERT INTO agents (chain, id, owner, name, description, tags, capabilities, skills, category, is_active, agent_created_at, token_uri, metadata_json, synced_at, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),NOW())
+    `INSERT INTO agents (chain, id, owner, name, description, tags, capabilities, skills, category, is_active, agent_created_at, token_uri, metadata_json, payout_address, synced_at, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$3,NOW(),NOW())
      ON CONFLICT (chain, id) DO UPDATE SET
        owner = EXCLUDED.owner,
        name = EXCLUDED.name,
@@ -331,6 +333,8 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
        agent_created_at = EXCLUDED.agent_created_at,
        token_uri = EXCLUDED.token_uri,
        metadata_json = EXCLUDED.metadata_json,
+       -- 收款地址只在「尚未配置」时初始化为 owner；开发者自定义的多签/公司地址不被覆盖。
+       payout_address = COALESCE(agents.payout_address, EXCLUDED.payout_address),
        synced_at = NOW(),
        updated_at = NOW()`,
     [
@@ -338,6 +342,9 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
       category, isActive, agentCreatedAt, tokenURI, JSON.stringify(metadataJson),
     ]
   )
+
+  // 064：链上元数据变化后刷新 AgentSpec 快照（origin='declared' 的不被覆盖）。
+  await syncAgentSpecFromAgent(chain, agentId, owner)
 
   // 托管 payload 密钥回填：发布时作者把网关发放的 keyId 写进链上属性
   // `payload_key_id`，这里按该属性把托管密钥关联到真实 agentId。非致命：
@@ -670,6 +677,32 @@ async function fetchAndUpsertPlan(planId: number, contract: ethers.Contract, cha
   return true
 }
 
+/**
+ * 平台费率变更 → 回写该 agent 的全部 plan。
+ *
+ * 合约的 `setAgentPlatformFee` 会遍历 agent 名下**每个 plan**各发一次
+ * `PlatformFeeUpdated`（旧值不同、新值相同），因此这里按 agentId 一次性
+ * UPDATE 即可；重复事件天然幂等。
+ *
+ * 事件携带的是 legacy agentId，落库前先换成 canonical id。若该 agent 的
+ * plan 尚未索引（UPDATE 影响 0 行），随后的 PlanCreated 回填会用链上实时
+ * 值覆盖，最终一致。
+ */
+async function applyPlatformFeeUpdate(
+  chain: ChainKey,
+  onChainAgentId: number,
+  feePercentage: number,
+): Promise<number> {
+  const canonicalAgentId = await resolveCanonicalAgentId(chain, onChainAgentId)
+  const { rowCount } = await getPool().query(
+    `UPDATE subscription_plans
+        SET platform_fee_bps = $3, updated_at = NOW()
+      WHERE chain = $1 AND agent_id = $2 AND platform_fee_bps <> $3`,
+    [chain, canonicalAgentId, feePercentage]
+  )
+  return rowCount ?? 0
+}
+
 /** Resolve the identity owner of an agent through the manager's identityRegistry. */
 async function fetchAgentOwner(contract: ethers.Contract, agentId: number): Promise<string> {
   try {
@@ -768,6 +801,29 @@ export function startPlanSyncWatchers(): void {
         }).catch(err =>
           console.error(`[agent-indexer] plan sync failed for #${planId} on ${chain}:`, err.message)
         )
+      },
+    })
+
+    // 平台费率变更：合约改费率时不重发 PlanCreated，只发 PlatformFeeUpdated。
+    // 不监听的话 subscription_plans.platform_fee_bps 会永远停在建 plan 时的旧值
+    // （例如费率清零后前端仍显示 2.5%）。
+    startLogPoller({
+      label: `PlatformFeeUpdated [${chain}]`,
+      provider,
+      contract,
+      filter: contract.filters.PlatformFeeUpdated(),
+      onLog: (log) => {
+        const agentId = Number(log.args.agentId)
+        const newFee = Number(log.args.newFee)
+        applyPlatformFeeUpdate(chain, agentId, newFee)
+          .then((n) => {
+            if (n > 0) {
+              console.log(`[agent-indexer] platform fee → ${newFee} bps for agent #${agentId} on ${chain} (${n} plans)`)
+            }
+          })
+          .catch((err) =>
+            console.error(`[agent-indexer] platform fee sync failed for agent #${agentId} on ${chain}:`, err.message)
+          )
       },
     })
 

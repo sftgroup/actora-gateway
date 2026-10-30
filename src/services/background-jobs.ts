@@ -43,6 +43,27 @@ export function startBackgroundJobs(): void {
     console.error('[Actora Gateway] Failed to start escrow reconciler:', err.message)
   })
 
+  // Start webhook retry dispatcher (065): 回执事件投递失败后的退避重试
+  import('./webhooks').then(({ startWebhookDispatcher }) => {
+    startWebhookDispatcher()
+  }).catch(err => {
+    console.error('[Actora Gateway] Failed to start webhook dispatcher:', err.message)
+  })
+
+  // Start reputation bucket refresher (066): 回执 / 结算 / 评价 → 声誉三态，5 分钟一轮
+  import('./reputation-buckets').then(({ startReputationBucketRefresher }) => {
+    startReputationBucketRefresher()
+  }).catch(err => {
+    console.error('[Actora Gateway] Failed to start reputation bucket refresher:', err.message)
+  })
+
+  // Start endpoint probe scheduler (069): 端点按时重探，失败置 failed + 24h 冷却
+  import('./endpoint-probe-scheduler').then(({ startEndpointProbeScheduler }) => {
+    startEndpointProbeScheduler()
+  }).catch(err => {
+    console.error('[Actora Gateway] Failed to start endpoint probe scheduler:', err.message)
+  })
+
   // Start agent sync event watcher (incremental on-chain updates)
   import('./agent-indexer').then(({ startAgentSyncWatchers, startPlanSyncWatchers, startSubscriptionSyncWatchers, syncPlanHistory, syncSubscriptionHistory, syncAgents }) => {
     startAgentSyncWatchers()
@@ -91,5 +112,8 @@ export function stopBackgroundJobs(): Promise<unknown> {
     import('./a2a-worker').then(({ stopA2AWorker }) => stopA2AWorker()),
     import('./schedule-daemon').then(({ stopScheduleDaemon }) => stopScheduleDaemon()),
     import('./aa-autorenew').then(({ stopAutoRenewDaemon }) => stopAutoRenewDaemon()),
+    import('./webhooks').then(({ stopWebhookDispatcher }) => stopWebhookDispatcher()),
+    import('./reputation-buckets').then(({ stopReputationBucketRefresher }) => stopReputationBucketRefresher()),
+    import('./endpoint-probe-scheduler').then(({ stopEndpointProbeScheduler }) => stopEndpointProbeScheduler()),
   ])
 }

@@ -20,6 +20,7 @@
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { syncAgentSpecFromAgent } from '../services/agent-spec'
 
 const router = Router()
 
@@ -173,6 +174,8 @@ router.post('/', async (req: Request, res: Response) => {
          ON CONFLICT DO NOTHING`,
         [agent.id, '1000000000000000000'] // 默认 1 内部测试币/月
       )
+      // 064：自营 agent（负 ID）同样要落一份 AgentSpec，护照/发布/声誉共用同一份描述。
+      await syncAgentSpecFromAgent('central', agent.id, tenant.walletAddress)
     }
     res.status(201).json({ agent: { ...agent, subscriptionPlans: [] } })
   } catch (err: any) {
@@ -259,6 +262,8 @@ router.patch('/:id', async (req: Request, res: Response) => {
        RETURNING id, owner, name, description, tags, capabilities, skills, category, is_active, source, created_at`,
       params
     )
+    // 064：描述变更后同步 AgentSpec 快照（origin='declared' 的不被覆盖）。
+    await syncAgentSpecFromAgent('central', agentId, req.tenant!.walletAddress)
     res.json({ agent: rows[0] })
   } catch (err: any) {
     res.status(500).json({ error: err.message })

@@ -3,12 +3,15 @@
 
 import { Router, Request, Response } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
-import { canAccessAgentOrPay } from '../services/agent-access-pay'
+import { authorizeAgentCall } from '../services/agent-authorization'
 import { resolveAgentAccess, resolveAccessSubject } from '../services/agent-access'
+import type { ChainKey } from '../services/chain-config'
 import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
 import { updateQuota } from '../middleware/rate-limiter'
 import { recordUsage } from '../services/usage'
+import { issueRunReceipt } from '../services/receipts'
+import { consumeEntitlement } from '../services/entitlements'
 
 const router = Router()
 
@@ -18,6 +21,7 @@ const router = Router()
 // subscribed/owned-agent conversations are never charged — the gate is applied
 // in the handler after the access check, not as a blanket middleware.
 router.post('/runs', async (req: Request, res: Response) => {
+  const startedAt = Date.now()
   const { agentId, message, enableMemory, contextBudget, history, prompt, skills, tenantKeyId } = req.body
   const tenantAddress = req.tenant?.walletAddress || 'unknown'
   const endUserId = req.headers['x-end-user-id'] as string || undefined
@@ -48,26 +52,27 @@ router.post('/runs', async (req: Request, res: Response) => {
 
   // Access boundary: chat only with agents the caller owns or is subscribed to.
   // Pure-inline requests (no agentId) skip the boundary entirely. 未订阅的调用方
-  // 走按次付费（402 + session key 凭证 + verify）—— 旧的 x402 预充值余额轨道
-  // 已下线，扣费由 canAccessAgentOrPay 内部完成。B-end (partner) callers may
+  // 走按次付费（402 + session key 凭证 + verify）—— 收款方是 agent 的
+  // payout_address，未配置时回 409 而不是引导付款。判定逻辑收敛在
+  // agent-authorization.ts（与 chat-tasks 共用）。B-end (partner) callers may
   // proxy an end-user's subscription via X-End-User-Id.
   const accessSubject = resolveAccessSubject(tenantAddress, req.tenant?.kind, endUserId)
   // 多链：判权返回所用链，继续下传给 conversation-service，保证判权与取上下文同链
   // （同 ID 跨链冲突时不会取到别的链的同名 agent）。
-  const access = hasAgentId ? await resolveAgentAccess(accessSubject, Number(agentId)) : undefined
-  if (hasAgentId && !hasInline && accessSubject && accessSubject !== 'unknown' && !access?.granted) {
-    const pay = await canAccessAgentOrPay(accessSubject, Number(agentId), { chain: access?.chain })
-    if (!pay.allowed) {
-      if (pay.payment) {
-        return res.status(402).json({
-          error: pay.reason ?? 'Payment required',
-          code: pay.spendCode ?? 'PAYMENT_REQUIRED',
-          payment: pay.payment,
-          ...(pay.approvalId ? { approvalId: pay.approvalId } : {}),
-        })
-      }
-      return res.status(403).json({ error: 'No subscription access to this agent', code: 'AGENT_ACCESS_DENIED' })
+  let chain: ChainKey | undefined
+  if (hasAgentId && !hasInline && accessSubject && accessSubject !== 'unknown') {
+    const auth = await authorizeAgentCall(accessSubject, Number(agentId), { allowPay: true })
+    if (!auth.allowed) {
+      return res.status(auth.status ?? 403).json({
+        error: auth.reason ?? 'No subscription access to this agent',
+        code: auth.code ?? 'AGENT_ACCESS_DENIED',
+        ...(auth.payment ? { payment: auth.payment } : {}),
+        ...(auth.approvalId ? { approvalId: auth.approvalId } : {}),
+      })
     }
+    chain = auth.chain
+  } else if (hasAgentId) {
+    chain = (await resolveAgentAccess(accessSubject, Number(agentId))).chain
   }
 
   try {
@@ -85,10 +90,16 @@ router.post('/runs', async (req: Request, res: Response) => {
       headerModel: llmModel,
       prompt: typeof prompt === 'string' ? prompt : undefined,
       skills,
-      chain: access?.chain,
+      chain,
     })
     if (!upstream.ok) {
       return res.status(upstream.status).json({ error: 'Conversation service error' })
+    }
+
+    // 078：次数配额（仅对设了 quota 的授权行生效；不限次 / 订阅 / owner 均无副作用）。
+    // 放在上游确认可用之后、开始推流之前：一次成功进入运行 = 消耗 1 次。
+    if (hasAgentId && chain) {
+      void consumeEntitlement(accessSubject, Number(agentId), Number(agentId) < 0 ? 'central' : chain)
     }
 
     // Pipe SSE stream from Conversation Service to client.
@@ -138,8 +149,37 @@ router.post('/runs', async (req: Request, res: Response) => {
         agentId: usageAgentId,
       })
     }
+
+    // 065：调用回执（平台签名；rail 由 owner / entitlement / 订阅反查）。
+    // 流已结束，签发失败不影响客户端；可经 GET /api/v1/receipts/:id 回查验签。
+    if (hasAgentId && chain) {
+      void issueRunReceipt({
+        chain,
+        agentId: Number(agentId),
+        subject: accessSubject,
+        latencyMs: Date.now() - startedAt,
+        meta: {
+          model: model ?? null,
+          tokens: platformTokens,
+          promptTokens,
+          completionTokens,
+          toolCalls,
+          llmSource: headerApiKey || tenantKeyId ? 'byok' : 'platform',
+        },
+      })
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
+    if (hasAgentId && chain) {
+      void issueRunReceipt({
+        chain,
+        agentId: Number(agentId),
+        subject: accessSubject,
+        status: 'error',
+        latencyMs: Date.now() - startedAt,
+        meta: { phase: 'stream_failed' },
+      })
+    }
     res.write(`data: ${JSON.stringify({ type: 'error', error: message })}\n\n`)
     res.end()
   }
