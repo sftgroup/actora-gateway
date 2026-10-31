@@ -21,7 +21,7 @@
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { apiKeyAuth, authMiddleware } from '../middleware/auth'
-import { parseAgentChain, parseAgentId, readAgentOwner, readAgentWallet } from '../services/agent-chain'
+import { parseAgentId, readAgentOwner, readAgentWallet } from '../services/agent-chain'
 import { checkEndpointSafety, probeListing, type ProbeProtocol, type ProbeResult } from '../services/agent-listing-probe'
 import {
   declareAgentSpecTags,
@@ -39,6 +39,29 @@ const RETRY_AFTER_MS = 24 * 60 * 60 * 1000
 const PROTOCOLS: ProbeProtocol[] = ['a2a', 'mcp']
 const VISIBILITIES = ['public', 'unlisted']
 const PRICING_TYPES = ['subscription', 'per_call', 'free']
+
+/**
+ * 上架支持的链：三条链上市场 + `central`（平台库里 source='central' 的 Agent）。
+ * 链上 ID 是 canonical tokenId（正整数）；中心化 ID 是 `agents` 负号全局序列。
+ * 其它路由（认领 / 发现器）仍只认 bsc/ethereum/base，因此不改 parseAgentChain。
+ */
+type ListingChain = 'bsc' | 'ethereum' | 'base' | 'central'
+const LISTING_CHAINS: readonly ListingChain[] = ['bsc', 'ethereum', 'base', 'central']
+const CHAIN_LABEL = 'bsc / ethereum / base / central'
+
+function parseListingChain(value: unknown): ListingChain | null {
+  const raw = String(value ?? '').trim().toLowerCase()
+  return (LISTING_CHAINS as readonly string[]).includes(raw) ? (raw as ListingChain) : null
+}
+
+function parseListingAgentId(chain: ListingChain, value: unknown): number | null {
+  if (chain !== 'central') return parseAgentId(value)
+  const raw = String(value ?? '').trim()
+  if (!/^-\d+$/.test(raw)) return null
+  const id = Number(raw)
+  if (!Number.isSafeInteger(id) || id >= 0 || id < -2_147_483_648) return null
+  return id
+}
 
 /** 067：端点/探活的主来源（068 起不再有 listing 回落）。 */
 function primaryEndpointOf(endpoints: AgentEndpoint[]): AgentEndpoint | null {
@@ -94,17 +117,45 @@ function requester(req: Request): { address: string | null; tenantId: string | n
 }
 
 type OwnerGate =
-  | { ok: true; address: string }
+  | { ok: true; address: string; central: boolean }
   | { ok: false; status: number; code: string; message: string }
 
 /**
- * 上架 / 下架 / 重探共用的权限闸门：
- *   - platform_agents.source 必须为 'claimed'；
- *   - 登录钱包必须有 address；
- *   - 链上 ownerOf 必须等于登录地址。
+ * 上架 / 下架 / 重探共用的权限闸门。
+ *   链上（bsc/ethereum/base）：
+ *     - platform_agents.source 必须为 'claimed'；
+ *     - 链上 ownerOf 必须等于登录钱包。
+ *   中心化（central）：
+ *     - 没有代币所有权，归属以平台库 agents.owner 为准（source='central'）；
+ *     - 软下架（is_active=false）的 Agent 不允许上架；
+ *     - 不做任何链上读取，也不要求 agentWallet。
  */
-async function authorizeOwner(req: Request, chain: string, agentId: number): Promise<OwnerGate> {
+async function authorizeOwner(req: Request, chain: ListingChain, agentId: number): Promise<OwnerGate> {
   const pool = getPool()
+  const { address } = requester(req)
+
+  if (chain === 'central') {
+    if (!address) {
+      return { ok: false, status: 403, code: 'NO_WALLET', message: '当前登录态没有钱包地址' }
+    }
+    const { rows } = await pool.query(
+      `SELECT owner, is_active FROM agents
+        WHERE chain = 'central' AND id = $1 AND source = 'central' LIMIT 1`,
+      [agentId],
+    )
+    const row = rows[0]
+    if (!row) {
+      return { ok: false, status: 404, code: 'AGENT_NOT_FOUND', message: '中心化 Agent 不存在' }
+    }
+    if (String(row.owner ?? '').toLowerCase() !== address) {
+      return { ok: false, status: 403, code: 'NOT_OWNER', message: 'Agent 归属与当前登录钱包不一致' }
+    }
+    if (!row.is_active) {
+      return { ok: false, status: 409, code: 'AGENT_INACTIVE', message: 'Agent 已停用，请先重新启用再上架' }
+    }
+    return { ok: true, address, central: true }
+  }
+
   const { rows } = await pool.query(
     `SELECT source FROM platform_agents WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
     [chain, agentId],
@@ -113,16 +164,15 @@ async function authorizeOwner(req: Request, chain: string, agentId: number): Pro
     return { ok: false, status: 403, code: 'NOT_CLAIMED', message: '该 agent 尚未认领，不能上架' }
   }
 
-  const { address } = requester(req)
   if (!address) {
     return { ok: false, status: 403, code: 'NO_WALLET', message: '当前登录态没有钱包地址' }
   }
 
-  const onchainOwner = await readAgentOwner(chain as any, BigInt(agentId))
+  const onchainOwner = await readAgentOwner(chain, BigInt(agentId))
   if (!onchainOwner || onchainOwner.toLowerCase() !== address) {
     return { ok: false, status: 403, code: 'NOT_OWNER', message: '链上 owner 与当前登录钱包不一致' }
   }
-  return { ok: true, address }
+  return { ok: true, address, central: false }
 }
 
 /** 上架字段校验；返回归一化结果或错误信息。 */
@@ -210,10 +260,12 @@ function normalizeListingInput(body: any): {
 
 router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, res: Response) => {
   try {
-    const chain = parseAgentChain(req.params.chain)
-    if (!chain) return fail(res, 400, 'INVALID_CHAIN', 'chain 必须是 bsc / ethereum / base')
-    const agentId = parseAgentId(req.params.agentId)
-    if (agentId === null) return fail(res, 400, 'INVALID_AGENT_ID', 'agentId 必须是正整数')
+    const chain = parseListingChain(req.params.chain)
+    if (!chain) return fail(res, 400, 'INVALID_CHAIN', `chain 必须是 ${CHAIN_LABEL}`)
+    const agentId = parseListingAgentId(chain, req.params.agentId)
+    if (agentId === null) {
+      return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
+    }
 
     const input = normalizeListingInput(req.body ?? {})
     if (!input.ok) return fail(res, 400, 'INVALID_LISTING', input.error!)
@@ -221,10 +273,12 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
     const gate = await authorizeOwner(req, chain, agentId)
     if (!gate.ok) return fail(res, gate.status, gate.code, gate.message)
 
-    // 口径 #11：agentWallet 必须已绑定到 owner，否则不允许上架。
-    const wallet = await readAgentWallet(chain, BigInt(agentId))
-    if (!wallet || wallet.toLowerCase() !== gate.address) {
-      return fail(res, 409, 'WALLET_NOT_BOUND', 'agentWallet 未绑定到 owner，请先完成钱包重绑')
+    // 口径 #11：链上 Agent 的 agentWallet 必须已绑定到 owner。中心化 Agent 没有链上钱包，跳过。
+    if (!gate.central) {
+      const wallet = await readAgentWallet(chain as 'bsc' | 'ethereum' | 'base', BigInt(agentId))
+      if (!wallet || wallet.toLowerCase() !== gate.address) {
+        return fail(res, 409, 'WALLET_NOT_BOUND', 'agentWallet 未绑定到 owner，请先完成钱包重绑')
+      }
     }
 
     const pool = getPool()
@@ -296,10 +350,12 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
 
 router.delete('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, res: Response) => {
   try {
-    const chain = parseAgentChain(req.params.chain)
-    if (!chain) return fail(res, 400, 'INVALID_CHAIN', 'chain 必须是 bsc / ethereum / base')
-    const agentId = parseAgentId(req.params.agentId)
-    if (agentId === null) return fail(res, 400, 'INVALID_AGENT_ID', 'agentId 必须是正整数')
+    const chain = parseListingChain(req.params.chain)
+    if (!chain) return fail(res, 400, 'INVALID_CHAIN', `chain 必须是 ${CHAIN_LABEL}`)
+    const agentId = parseListingAgentId(chain, req.params.agentId)
+    if (agentId === null) {
+      return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
+    }
 
     const gate = await authorizeOwner(req, chain, agentId)
     if (!gate.ok) return fail(res, gate.status, gate.code, gate.message)
@@ -324,10 +380,12 @@ router.delete('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Reques
 
 router.get('/:chain/:agentId', async (req: Request, res: Response) => {
   try {
-    const chain = parseAgentChain(req.params.chain)
-    if (!chain) return fail(res, 400, 'INVALID_CHAIN', 'chain 必须是 bsc / ethereum / base')
-    const agentId = parseAgentId(req.params.agentId)
-    if (agentId === null) return fail(res, 400, 'INVALID_AGENT_ID', 'agentId 必须是正整数')
+    const chain = parseListingChain(req.params.chain)
+    if (!chain) return fail(res, 400, 'INVALID_CHAIN', `chain 必须是 ${CHAIN_LABEL}`)
+    const agentId = parseListingAgentId(chain, req.params.agentId)
+    if (agentId === null) {
+      return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
+    }
 
     const { rows } = await getPool().query(
       `SELECT chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, created_at, updated_at
@@ -350,10 +408,12 @@ router.get('/:chain/:agentId', async (req: Request, res: Response) => {
 
 router.post('/:chain/:agentId/probe', apiKeyAuth, authMiddleware, async (req: Request, res: Response) => {
   try {
-    const chain = parseAgentChain(req.params.chain)
-    if (!chain) return fail(res, 400, 'INVALID_CHAIN', 'chain 必须是 bsc / ethereum / base')
-    const agentId = parseAgentId(req.params.agentId)
-    if (agentId === null) return fail(res, 400, 'INVALID_AGENT_ID', 'agentId 必须是正整数')
+    const chain = parseListingChain(req.params.chain)
+    if (!chain) return fail(res, 400, 'INVALID_CHAIN', `chain 必须是 ${CHAIN_LABEL}`)
+    const agentId = parseListingAgentId(chain, req.params.agentId)
+    if (agentId === null) {
+      return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
+    }
 
     const gate = await authorizeOwner(req, chain, agentId)
     if (!gate.ok) return fail(res, gate.status, gate.code, gate.message)

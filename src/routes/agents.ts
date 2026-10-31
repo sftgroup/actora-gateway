@@ -73,6 +73,41 @@ const MARKET_VISIBILITY_SQL = `(
   )
 )`
 
+/** 上架后可见：public 上架记录 + 一个 live 的主端点（端点表是事实源）。 */
+const PUBLIC_LISTED_SQL = `EXISTS (
+  SELECT 1 FROM agent_listings l
+   WHERE l.chain = agents.chain AND l.agent_id = agents.id
+     AND l.visibility = 'public'
+     AND EXISTS (
+       SELECT 1 FROM agent_endpoints e
+        WHERE e.chain = l.chain AND e.agent_id = l.agent_id
+          AND e.is_primary AND e.status = 'live'
+     )
+)`
+
+/**
+ * 市场**列表**可见性（2026-10-31）：中心化 Agent 也必须先上架，与链上口径一致。
+ * 「发布 ≠ 上架」——发布会创建 Agent，但只有点过「上架」且探活通过才出现在市场列表。
+ * 详情读取仍用 MARKET_VISIBILITY_SQL（中心化始终可直链访问，供对话/内部服务取上下文）。
+ */
+const MARKET_LIST_VISIBILITY_SQL = `(
+  (agents.source = 'central' AND ${PUBLIC_LISTED_SQL})
+  OR (
+    agents.source <> 'central'
+    AND EXISTS (
+      SELECT 1 FROM platform_agents pa
+       WHERE pa.chain = agents.chain AND pa.agent_id = agents.id
+    )
+    AND (
+      NOT EXISTS (
+        SELECT 1 FROM platform_agents pc
+         WHERE pc.chain = agents.chain AND pc.agent_id = agents.id AND pc.source = 'claimed'
+      )
+      OR ${PUBLIC_LISTED_SQL}
+    )
+  )
+)`
+
 // ── List agents (filter + pagination) ───────────────────────────────────────
 
 router.get('/', async (req: Request, res: Response) => {
@@ -95,7 +130,7 @@ router.get('/', async (req: Request, res: Response) => {
     const page = Math.max(1, parseIntOptional(req.query.page) ?? 1)
     const pageSize = Math.min(100, Math.max(1, parseIntOptional(req.query.pageSize) ?? 50))
 
-    const where: string[] = [MARKET_VISIBILITY_SQL]
+    const where: string[] = [MARKET_LIST_VISIBILITY_SQL]
     const params: unknown[] = []
 
     if (activeOnly) {
@@ -173,7 +208,7 @@ router.get('/count', async (req: Request, res: Response) => {
   try {
     const pool = getPool()
     const chain = resolveChainParam(req.query.chain, '')
-    const visibilityWhere = MARKET_VISIBILITY_SQL
+    const visibilityWhere = MARKET_LIST_VISIBILITY_SQL
     const whereParts: string[] = [visibilityWhere]
     const chainParams: unknown[] = []
     if (chain) {
