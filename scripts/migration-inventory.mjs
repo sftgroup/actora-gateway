@@ -12,7 +12,7 @@
 //   node scripts/migration-inventory.mjs --out /tmp/inventory.json
 // 环境变量：RPC_URL_{BSC,ETHEREUM,BASE}、IDENTITY_REGISTRY_{BSC,ETHEREUM,BASE}、DATABASE_URL
 //   - 走 Keel Chain RPC 时用 CHAIN_RPC_URL_<CHAIN> 覆盖 URL，并以 CHAIN_RPC_KEY(_<CHAIN>)
-//     作为 X-Service-Key 鉴权头（与网关 chain-config.ts 的口径一致）。
+//     作为 `Authorization: Bearer` 鉴权头（与网关 chain-config.ts 的 rpcHeadersFor() 一致）。
 // ---------------------------------------------------------------------------
 import 'dotenv/config'
 import { ethers } from 'ethers'
@@ -84,16 +84,26 @@ async function scanChain(name, cfg) {
     result.warnings.push('IDENTITY_REGISTRY_* is the zero address — skipped (no legacy deployment)')
     return result
   }
-  if (cfg.identity.toLowerCase() === CANONICAL_IDENTITY.toLowerCase()) {
+  // 地址大小写不可信（广播产物 / 手工复制），统一按小写解析，避免混合大小写触发
+  // ethers 的 checksum 校验失败（legacy Base `0x37F3919D…` 就是这种写法）。
+  let identity
+  try {
+    identity = ethers.getAddress(String(cfg.identity).toLowerCase())
+  } catch {
+    result.warnings.push(`IDENTITY_REGISTRY_* is not a valid address: ${cfg.identity}`)
+    return result
+  }
+  result.identity = identity
+  if (identity.toLowerCase() === CANONICAL_IDENTITY.toLowerCase()) {
     result.warnings.push(
       'identity points at the canonical singleton, not legacy — M0 must read the LEGACY registry address',
     )
     return result
   }
   const request = new ethers.FetchRequest(cfg.url)
-  if (cfg.key) request.setHeader('X-Service-Key', cfg.key)
+  if (cfg.key) request.setHeader('Authorization', `Bearer ${cfg.key}`)
   const provider = new ethers.JsonRpcProvider(request)
-  const registry = new ethers.Contract(cfg.identity, IDENTITY_ABI, provider)
+  const registry = new ethers.Contract(identity, IDENTITY_ABI, provider)
 
   let lastId = 0n
   try {
