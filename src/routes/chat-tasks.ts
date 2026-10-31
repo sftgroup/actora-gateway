@@ -187,6 +187,10 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
       }
     }
 
+    // 中心化（自营）Agent 用负 ID，判权链固定回退 bsc（见 resolveAgentChains），
+    // 但它的行在库里是 chain='central'；下传 bsc 会让 conversation-service 按 bsc 查库 404。
+    const contextChain = hasAgentId && Number(agentId) < 0 ? 'central' : chain
+
     // P9 capability gate is enforced once at router.use(parallelTaskGate).
 
     // Platform-key mode: a partner task without BYOK uses the platform LLM key
@@ -204,7 +208,7 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
       endUserId,
       prompt: typeof prompt === 'string' ? prompt : undefined,
       skills,
-      chain,
+      chain: contextChain,
       headerApiKey: headerApiKey || (req.headers['x-llm-api-key'] as string | undefined),
       headerEndpoint: endpoint || (req.headers['x-llm-endpoint'] as string | undefined),
       headerModel: model || (req.headers['x-llm-model'] as string | undefined),

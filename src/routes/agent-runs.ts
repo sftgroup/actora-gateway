@@ -75,6 +75,10 @@ router.post('/runs', async (req: Request, res: Response) => {
     chain = (await resolveAgentAccess(accessSubject, Number(agentId))).chain
   }
 
+  // 中心化（自营）Agent 用负 ID，判权链固定回退 bsc（见 resolveAgentChains），
+  // 但它的行在库里是 chain='central'；下传 bsc 会让 conversation-service 按 bsc 查库 404。
+  const contextChain = hasAgentId && Number(agentId) < 0 ? 'central' : chain
+
   try {
     const proxy = getConversationProxy()
     const upstream = await proxy.streamRun({
@@ -90,7 +94,7 @@ router.post('/runs', async (req: Request, res: Response) => {
       headerModel: llmModel,
       prompt: typeof prompt === 'string' ? prompt : undefined,
       skills,
-      chain,
+      chain: contextChain,
     })
     if (!upstream.ok) {
       return res.status(upstream.status).json({ error: 'Conversation service error' })
