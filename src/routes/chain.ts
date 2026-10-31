@@ -19,9 +19,14 @@ const router = Router()
 /**
  * 链归一化（#12）：省略 → BSC（生产默认）；非空但未注册 → 400。
  * 此前未识别的链会被静默当成默认链查询，调用方拿到错链数据而不自知。
+ *
+ * `offchainAgentChain`：中心化 Agent（负 ID）没有链上合约，前端会按 URL 带
+ * `chain=central`。把它当作「省略」处理（落到默认链），实际判定由
+ * resolveAccess 的链下 fiat/x402 分支完成 —— 该分支不按 chain 过滤。
  */
-function resolveChain(req: Request): ChainKey {
-  const chain = normalizeChain(req.query.chain, 'bsc')
+function resolveChain(req: Request, offchainAgentChain?: string): ChainKey {
+  const raw = offchainAgentChain && req.query.chain === offchainAgentChain ? undefined : req.query.chain
+  const chain = normalizeChain(raw, 'bsc')
   if (!chain) {
     throw new BadRequestError(`Unsupported chain "${String(req.query.chain)}" (use sepolia | bsc | ethereum | base)`)
   }
@@ -161,7 +166,7 @@ router.get('/plans/:planId', async (req: Request, res: Response, next) => {
 router.get('/check-subscription', async (req: Request, res: Response, next) => {
   const t0 = Date.now()
   try {
-    const chain = resolveChain(req)
+    const chain = resolveChain(req, 'central')
     if (!assertChainConfigured(chain)) {
       res.status(503).json({ error: `chain "${chain}" not deployed yet` })
       return
