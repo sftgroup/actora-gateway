@@ -94,7 +94,8 @@ async function buildListingView(row: Record<string, any>): Promise<Record<string
     endpoint: primary?.url ?? '',
     protocol: primary?.kind ?? 'a2a',
     tags: spec?.tags ?? [],
-    status: primary?.status ?? 'pending',
+    // 平台托管的中心化 Agent 没有外部端点，可用性由平台自身保证。
+    status: primary?.status ?? (chain === 'central' ? 'platform' : 'pending'),
     probe_result: primary?.probeResult ?? null,
     probed_at: primary?.probedAt ?? null,
     retry_after: primary?.retryAfter ?? null,
@@ -176,7 +177,7 @@ async function authorizeOwner(req: Request, chain: ListingChain, agentId: number
 }
 
 /** 上架字段校验；返回归一化结果或错误信息。 */
-function normalizeListingInput(body: any): {
+function normalizeListingInput(body: any, opts: { allowEmptyEndpoint?: boolean } = {}): {
   ok: boolean
   error?: string
   endpoint?: string
@@ -188,8 +189,11 @@ function normalizeListingInput(body: any): {
   paymentLinkUrl?: string | null
 } {
   const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : ''
-  const unsafe = checkEndpointSafety(endpoint)
-  if (unsafe) return { ok: false, error: unsafe }
+  // 中心化 Agent 可以平台托管（没有外部服务 → 不填端点）；链上 Agent 必须自托管。
+  if (endpoint !== '' || !opts.allowEmptyEndpoint) {
+    const unsafe = checkEndpointSafety(endpoint)
+    if (unsafe) return { ok: false, error: unsafe }
+  }
 
   const protocol = (body.protocol ?? 'a2a') as ProbeProtocol
   if (!PROTOCOLS.includes(protocol)) {
@@ -267,7 +271,7 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
       return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
     }
 
-    const input = normalizeListingInput(req.body ?? {})
+    const input = normalizeListingInput(req.body ?? {}, { allowEmptyEndpoint: chain === 'central' })
     if (!input.ok) return fail(res, 400, 'INVALID_LISTING', input.error!)
 
     const gate = await authorizeOwner(req, chain, agentId)
@@ -283,22 +287,29 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
 
     const pool = getPool()
 
-    // 24h 重试冷却：以 agent_endpoints 的主端点为唯一依据（068 后无 listing 回落）。
-    const primaryBefore = primaryEndpointOf(await listAgentEndpoints(chain, agentId))
-    if (
-      primaryBefore?.status === 'failed' &&
-      primaryBefore.retryAfter &&
-      new Date(primaryBefore.retryAfter).getTime() > Date.now()
-    ) {
-      return fail(res, 429, 'RETRY_TOO_SOON', '探活失败后 24h 内不能重试', {
-        retryAfter: new Date(primaryBefore.retryAfter).toISOString(),
-      })
+    // 中心化 + 不填端点 = 平台托管：平台自己就是运行时，没有外部服务可探活。
+    const platformHosted = gate.central && input.endpoint === ''
+    let status: 'live' | 'failed' = 'live'
+    let probe: ProbeResult | null = null
+    let retryAfterDate: Date | null = null
+
+    if (!platformHosted) {
+      // 24h 重试冷却：以 agent_endpoints 的主端点为唯一依据（068 后无 listing 回落）。
+      const primaryBefore = primaryEndpointOf(await listAgentEndpoints(chain, agentId))
+      if (
+        primaryBefore?.status === 'failed' &&
+        primaryBefore.retryAfter &&
+        new Date(primaryBefore.retryAfter).getTime() > Date.now()
+      ) {
+        return fail(res, 429, 'RETRY_TOO_SOON', '探活失败后 24h 内不能重试', {
+          retryAfter: new Date(primaryBefore.retryAfter).toISOString(),
+        })
+      }
+
+      probe = await probeListing(input.endpoint!, input.protocol!)
+      retryAfterDate = probe.ok ? null : new Date(Date.now() + RETRY_AFTER_MS)
+      status = probe.ok ? 'live' : 'failed'
     }
-
-    const probe: ProbeResult = await probeListing(input.endpoint!, input.protocol!)
-    const retryAfterDate = probe.ok ? null : new Date(Date.now() + RETRY_AFTER_MS)
-    const status = probe.ok ? 'live' : 'failed'
-
     // agent_listings 只记上架意图（可见性 + 定价）；端点与探活写 agent_endpoints。
     const { rows } = await pool.query(
       `INSERT INTO agent_listings
@@ -314,26 +325,31 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
       [chain, agentId, input.visibility, input.pricingType, input.priceWei, input.paymentLinkUrl ?? null],
     )
 
-    // 端点写入唯一事实源。探活失败也写，保留失败原因与 24h 冷却。
-    await upsertAgentEndpoint({
-      chain,
-      agentId,
-      kind: input.protocol!,
-      url: input.endpoint!,
-      isPrimary: true,
-      status,
-      probeResult: probe,
-      probedAt: new Date(),
-      retryAfter: retryAfterDate,
-    })
-    // 换协议 / 换地址后，其它端点不应再对外可见。
-    await delistOtherAgentEndpoints(chain, agentId, input.protocol!, input.endpoint!)
-
-    if (!probe.ok) {
-      return fail(res, 422, 'PROBE_FAILED', '探活失败，暂不可上架', {
-        probe,
-        retryAfter: retryAfterDate?.toISOString() ?? null,
+    if (platformHosted) {
+      // 平台托管：没有任何外部端点，把历史外部端点置为下架，避免市场继续调用旧地址。
+      await setAgentEndpointStatus(chain, agentId, 'delisted')
+    } else {
+      // 端点写入唯一事实源。探活失败也写，保留失败原因与 24h 冷却。
+      await upsertAgentEndpoint({
+        chain,
+        agentId,
+        kind: input.protocol!,
+        url: input.endpoint!,
+        isPrimary: true,
+        status,
+        probeResult: probe,
+        probedAt: new Date(),
+        retryAfter: retryAfterDate,
       })
+      // 换协议 / 换地址后，其它端点不应再对外可见。
+      await delistOtherAgentEndpoints(chain, agentId, input.protocol!, input.endpoint!)
+
+      if (!probe!.ok) {
+        return fail(res, 422, 'PROBE_FAILED', '探活失败，暂不可上架', {
+          probe,
+          retryAfter: retryAfterDate?.toISOString() ?? null,
+        })
+      }
     }
 
     // 上架标签即开发者声明，落进 agent_specs（此后派生刷新不再覆盖）。

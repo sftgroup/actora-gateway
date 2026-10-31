@@ -86,12 +86,36 @@ const PUBLIC_LISTED_SQL = `EXISTS (
 )`
 
 /**
- * 市场**列表**可见性（2026-10-31）：中心化 Agent 也必须先上架，与链上口径一致。
- * 「发布 ≠ 上架」——发布会创建 Agent，但只有点过「上架」且探活通过才出现在市场列表。
- * 详情读取仍用 MARKET_VISIBILITY_SQL（中心化始终可直链访问，供对话/内部服务取上下文）。
+ * 中心化 Agent 的市场列表可见性：public 上架 + 启用。
+ * 「中心化」只表示护照在平台库，与托管方式无关：
+ *   - 自托管（开发者声明了外部端点）→ 主端点必须 live（探活通过才可见）；
+ *   - 平台托管（没有外部端点，平台自己就是运行时）→ 无需端点。
+ */
+const CENTRAL_LISTED_SQL = `EXISTS (
+  SELECT 1 FROM agent_listings l
+   WHERE l.chain = agents.chain AND l.agent_id = agents.id
+     AND l.visibility = 'public'
+     AND agents.is_active
+     AND (
+       NOT EXISTS (
+         SELECT 1 FROM agent_endpoints e
+          WHERE e.chain = l.chain AND e.agent_id = l.agent_id AND e.is_primary
+       )
+       OR EXISTS (
+         SELECT 1 FROM agent_endpoints e
+          WHERE e.chain = l.chain AND e.agent_id = l.agent_id
+            AND e.is_primary AND e.status = 'live'
+       )
+     )
+)`
+
+/**
+ * 市场**列表**可见性（2026-10-31）：中心化 Agent 也必须先上架。
+ * 「发布 ≠ 上架」——发布会创建 Agent，但只有点过「上架」（自托管还需探活通过）
+ * 才出现在市场列表。详情读取仍用 MARKET_VISIBILITY_SQL（中心化始终可直链访问）。
  */
 const MARKET_LIST_VISIBILITY_SQL = `(
-  (agents.source = 'central' AND ${PUBLIC_LISTED_SQL})
+  (agents.source = 'central' AND ${CENTRAL_LISTED_SQL})
   OR (
     agents.source <> 'central'
     AND EXISTS (

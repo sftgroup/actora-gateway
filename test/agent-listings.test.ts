@@ -76,6 +76,8 @@ const probeFail = {
 interface QueryOptions {
   source?: string | null
   listing?: Record<string, unknown> | null
+  /** 中心化 Agent 归属行；传 null 表示不存在。缺省 = 存在且属于 OWNER、已启用。 */
+  central?: { owner?: string; is_active?: boolean } | null
 }
 
 /** 按 SQL 分发 PUT / DELETE / GET 路径所需的查询（068 后 listing 只剩可见性与定价）。 */
@@ -86,6 +88,13 @@ function setupQuery(opts: QueryOptions = {}) {
     const s = String(sql)
     if (s.includes('SELECT source FROM platform_agents')) {
       return { rows: source ? [{ source }] : [], rowCount: source ? 1 : 0 }
+    }
+    if (s.includes('FROM agents') && s.includes("source = 'central'")) {
+      const central = opts.central === undefined ? { owner: OWNER, is_active: true } : opts.central
+      return {
+        rows: central ? [{ owner: central.owner ?? OWNER, is_active: central.is_active ?? true }] : [],
+        rowCount: central ? 1 : 0,
+      }
     }
     if (s.includes('INSERT INTO agent_listings')) {
       return {
@@ -342,6 +351,76 @@ describe('DELETE /api/v1/agent-listings/:chain/:agentId', () => {
 
     expect(res.status).toBe(403)
     expect(res.body.error).toBe('NOT_OWNER')
+  })
+})
+
+describe('中心化 Agent（chain=central，负 ID）', () => {
+  it('平台托管（不填 endpoint）→ 不探活、状态 platform、旧端点下架', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/-2')
+      .send({ visibility: 'public', pricingType: 'subscription', priceWei: '1000000000000000000' })
+
+    expect(res.status).toBe(200)
+    expect(res.body.listing.status).toBe('platform')
+    expect(probeMock).not.toHaveBeenCalled()
+    expect(safetyMock).not.toHaveBeenCalled()
+    expect(upsertEndpointMock).not.toHaveBeenCalled()
+    // 没有外部端点 → 历史端点必须下架，市场不能继续调用旧地址。
+    expect(setEndpointStatusMock).toHaveBeenCalledWith('central', -2, 'delisted')
+    expect(readAgentOwnerMock).not.toHaveBeenCalled()
+    expect(readAgentWalletMock).not.toHaveBeenCalled()
+
+    const insert = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO agent_listings'),
+    )
+    expect(insert![1]).toEqual(['central', -2, 'public', 'subscription', '1000000000000000000', null])
+  })
+
+  it('自托管（填 endpoint）→ 仍强制探活', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/-2')
+      .send({ endpoint: ENDPOINT, protocol: 'a2a' })
+
+    expect(res.status).toBe(200)
+    expect(probeMock).toHaveBeenCalledWith(ENDPOINT, 'a2a')
+    expect(upsertEndpointMock).toHaveBeenCalledWith(
+      expect.objectContaining({ chain: 'central', agentId: -2, status: 'live' }),
+    )
+  })
+
+  it('归属与登录钱包不一致 → 403 NOT_OWNER', async () => {
+    setupQuery({ central: { owner: OTHER } })
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/-2')
+      .send({ visibility: 'public' })
+
+    expect(res.status).toBe(403)
+    expect(res.body.error).toBe('NOT_OWNER')
+  })
+
+  it('Agent 已停用 → 409 AGENT_INACTIVE', async () => {
+    setupQuery({ central: { is_active: false } })
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/-2')
+      .send({ visibility: 'public' })
+
+    expect(res.status).toBe(409)
+    expect(res.body.error).toBe('AGENT_INACTIVE')
+  })
+
+  it('正数 ID 走中心化 → 400 INVALID_AGENT_ID', async () => {
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/2')
+      .send({ visibility: 'public' })
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('INVALID_AGENT_ID')
   })
 })
 
