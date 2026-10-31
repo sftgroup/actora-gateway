@@ -43,6 +43,9 @@ function parseAgentWhitelist(raw: string): Record<string, number[]> {
 
 export const config = {
   port: parseInt(process.env.PORT || '3090', 10),
+  // 监听地址：生产设为 127.0.0.1，只允许本机 nginx / conversation-service 访问，
+  // 公网入口统一走 nginx 443。
+  host: process.env.HOST || '0.0.0.0',
   nodeEnv: process.env.NODE_ENV || 'development',
 
   databaseUrl: process.env.DATABASE_URL || 'postgresql://localhost:5432/actora_gateway',

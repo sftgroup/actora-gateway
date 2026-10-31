@@ -128,6 +128,24 @@ describe('POST /api/v1/agent-claims/challenge', () => {
     expect(res.body.error).toBe('NOT_CANDIDATE')
     expect(readAgentOwnerMock).not.toHaveBeenCalled()
   })
+
+  it('已被平台引入（platform_agents 有行）也可认领', async () => {
+    queryMock.mockImplementation(async (sql: string) =>
+      String(sql).includes('FROM platform_agents')
+        ? { rows: [{ '?column?': 1 }], rowCount: 1 }
+        : { rows: [], rowCount: 0 },
+    )
+
+    const res = await request(app)
+      .post('/api/v1/agent-claims/challenge')
+      .send({ chain: 'bsc', agentId: 7, ownerAddress: OWNER })
+
+    expect(res.status).toBe(200)
+    const eligible = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('FROM agent_candidates'),
+    )
+    expect(String(eligible![0])).toContain('FROM platform_agents')
+  })
 })
 
 describe('POST /api/v1/agent-claims/claim', () => {

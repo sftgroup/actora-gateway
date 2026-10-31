@@ -5,7 +5,8 @@
 // POST /claim               验签 + 链上复核 owner，写入 agent_claims / platform_agents
 // GET  /:chain/:agentId     查询认领状态
 //
-// 前置：agent 必须已进入候选池（agent_candidates，由发现器写入）。
+// 前置：agent 必须已进入候选池（agent_candidates，由发现器写入），
+// 或已被平台引入（platform_agents 有对应行）。
 // 链上 owner 以 ownerOf 为准，owner 变更后旧挑战失效（claim 时二次复核）。
 // ---------------------------------------------------------------------------
 
@@ -74,11 +75,17 @@ router.post('/challenge', async (req: Request, res: Response) => {
     if (!isAddress(ownerAddress)) return fail(res, 400, 'INVALID_ADDRESS', 'ownerAddress 不是合法地址')
 
     const pool = getPool()
-    const candidate = await pool.query(
-      `SELECT 1 FROM agent_candidates WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
+    // 候选池只是发现器的产物。平台自己引入（source='platform'）的 agent 不会经过
+    // 发现器，若只认 candidate 会让这批 agent 永远无法被 owner 认领上架，
+    // 因此 platform_agents 里已有的行同样视为可认领。
+    const eligible = await pool.query(
+      `SELECT 1 FROM agent_candidates WHERE chain = $1 AND agent_id = $2
+       UNION ALL
+       SELECT 1 FROM platform_agents WHERE chain = $1 AND agent_id = $2
+       LIMIT 1`,
       [chain, agentId],
     )
-    if (candidate.rows.length === 0) {
+    if (eligible.rows.length === 0) {
       return fail(res, 404, 'NOT_CANDIDATE', '该 agent 不在候选池，无法认领')
     }
 

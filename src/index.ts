@@ -304,8 +304,8 @@ process.on('SIGINT', () => shutdown('SIGINT'))
 
 // ── Start ─────────────────────────────────────────────────────────────────
 
-app.listen(config.port, () => {
-  console.log(`[Actora Gateway] Running on port ${config.port}`)
+app.listen(config.port, config.host, () => {
+  console.log(`[Actora Gateway] Running on ${config.host}:${config.port}`)
   console.log(`[Actora Gateway] Mode: ${config.nodeEnv}`)
 
   // 托管 payload 密钥：未配置主密钥时能力整体禁用（申领/导出返回 503）。

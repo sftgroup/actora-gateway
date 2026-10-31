@@ -117,10 +117,69 @@ async function attemptA2A(endpoint: string): Promise<{ ok: boolean; error?: stri
   return { ok: true, details: { name: body.name, url: body.url } }
 }
 
+/**
+ * 从一段文本里取 JSON-RPC 响应：优先整体 JSON.parse，失败再按 SSE 事件解析
+ * （SSE 允许把一条 JSON 拆到多行 `data:`，按空行分事件后拼接）。
+ */
+function parseJsonRpcBody(text: string): any | undefined {
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    /* 不是整体 JSON，继续按 SSE 解析 */
+  }
+  for (const event of trimmed.split(/\r?\n\r?\n/)) {
+    const payload = event
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith('data:'))
+      .map((l) => l.slice(5).trimStart())
+      .join('\n')
+    if (payload === '') continue
+    try {
+      return JSON.parse(payload)
+    } catch {
+      /* 忽略非 JSON 的 data 行 */
+    }
+  }
+  return undefined
+}
+
+/**
+ * 读取第一条 JSON-RPC 响应。MCP Streamable HTTP 的官方传输是 SSE，
+ * 且服务器可能在返回 initialize 结果后保持连接不断开 —— 所以必须边读边解析，
+ * 拿到第一条消息就取消读取，不能等整个响应体结束。
+ */
+async function readFirstJsonRpc(res: Response): Promise<any | undefined> {
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!res.body || !contentType.includes('text/event-stream')) {
+    return parseJsonRpcBody(await res.text())
+  }
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buffer += decoder.decode(value, { stream: true })
+      const events = buffer.split(/\r?\n\r?\n/)
+      buffer = events.pop() ?? ''
+      for (const event of events) {
+        const parsed = parseJsonRpcBody(event)
+        if (parsed && typeof parsed === 'object') return parsed
+      }
+    }
+    return parseJsonRpcBody(buffer)
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+}
+
 async function attemptMCP(endpoint: string): Promise<{ ok: boolean; error?: string; details?: unknown }> {
   const res = await fetch(endpoint, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
     body: JSON.stringify({
       jsonrpc: '2.0',
       id: 1,
@@ -140,12 +199,16 @@ async function attemptMCP(endpoint: string): Promise<{ ok: boolean; error?: stri
 
   let body: any
   try {
-    body = await res.json()
-  } catch {
+    body = await readFirstJsonRpc(res)
+  } catch (err) {
+    return { ok: false, error: errorMessage(err) }
+  }
+
+  if (!body) {
     return { ok: false, error: 'INVALID_JSON' }
   }
 
-  if (!body || typeof body !== 'object' || body.result === undefined || body.result === null) {
+  if (typeof body !== 'object' || body.result === undefined || body.result === null) {
     return { ok: false, error: 'MISSING_RESULT', details: body ?? null }
   }
   return { ok: true, details: { result: body.result } }
