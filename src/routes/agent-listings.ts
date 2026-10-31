@@ -64,6 +64,8 @@ async function buildListingView(row: Record<string, any>): Promise<Record<string
     visibility: row.visibility ?? 'public',
     pricing_type: row.pricing_type ?? null,
     price_wei: row.price_wei === undefined ? null : row.price_wei,
+    // 开发者自备法币收款链接（BYO）：平台只展示跳转，不代收、不校验到账。
+    payment_link_url: row.payment_link_url ?? null,
     created_at: row.created_at ?? null,
     updated_at: row.updated_at ?? null,
     endpoint: primary?.url ?? '',
@@ -133,6 +135,7 @@ function normalizeListingInput(body: any): {
   visibility?: string
   pricingType?: string | null
   priceWei?: string | null
+  paymentLinkUrl?: string | null
 } {
   const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : ''
   const unsafe = checkEndpointSafety(endpoint)
@@ -177,7 +180,30 @@ function normalizeListingInput(body: any): {
     }
   }
 
-  return { ok: true, endpoint, protocol, tags, visibility, pricingType, priceWei }
+  // 开发者自备法币收款链接：https only，长度 ≤ 2048；空值表示清除。
+  let paymentLinkUrl: string | null = null
+  const rawLink = body.paymentLinkUrl
+  if (rawLink !== undefined && rawLink !== null && rawLink !== '') {
+    if (typeof rawLink !== 'string') {
+      return { ok: false, error: 'paymentLinkUrl 必须是字符串' }
+    }
+    const link = rawLink.trim()
+    if (link.length > 2048) {
+      return { ok: false, error: 'paymentLinkUrl 不能超过 2048 字符' }
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(link)
+    } catch {
+      return { ok: false, error: 'paymentLinkUrl 不是合法 URL' }
+    }
+    if (parsed.protocol !== 'https:') {
+      return { ok: false, error: 'paymentLinkUrl 必须使用 https://' }
+    }
+    paymentLinkUrl = link
+  }
+
+  return { ok: true, endpoint, protocol, tags, visibility, pricingType, priceWei, paymentLinkUrl }
 }
 
 // ── PUT /:chain/:agentId ────────────────────────────────────────────────────
@@ -222,15 +248,16 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
     // agent_listings 只记上架意图（可见性 + 定价）；端点与探活写 agent_endpoints。
     const { rows } = await pool.query(
       `INSERT INTO agent_listings
-         (chain, agent_id, visibility, pricing_type, price_wei, updated_at)
-       VALUES ($1, $2, $3, $4, $5, NOW())
+         (chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW())
        ON CONFLICT (chain, agent_id) DO UPDATE
          SET visibility = EXCLUDED.visibility,
              pricing_type = EXCLUDED.pricing_type,
              price_wei = EXCLUDED.price_wei,
+             payment_link_url = EXCLUDED.payment_link_url,
              updated_at = NOW()
        RETURNING *`,
-      [chain, agentId, input.visibility, input.pricingType, input.priceWei],
+      [chain, agentId, input.visibility, input.pricingType, input.priceWei, input.paymentLinkUrl ?? null],
     )
 
     // 端点写入唯一事实源。探活失败也写，保留失败原因与 24h 冷却。
@@ -303,7 +330,7 @@ router.get('/:chain/:agentId', async (req: Request, res: Response) => {
     if (agentId === null) return fail(res, 400, 'INVALID_AGENT_ID', 'agentId 必须是正整数')
 
     const { rows } = await getPool().query(
-      `SELECT chain, agent_id, visibility, pricing_type, price_wei, created_at, updated_at
+      `SELECT chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, created_at, updated_at
          FROM agent_listings
         WHERE chain = $1 AND agent_id = $2
         LIMIT 1`,
@@ -335,7 +362,7 @@ router.post('/:chain/:agentId/probe', apiKeyAuth, authMiddleware, async (req: Re
     // 068：重探对象只来自 agent_endpoints 的主端点；listing 行仅用于「是否上架过」。
     const primary = primaryEndpointOf(await listAgentEndpoints(chain, agentId))
     const { rows: listingRows } = await pool.query(
-      `SELECT chain, agent_id, visibility, pricing_type, price_wei, created_at, updated_at
+      `SELECT chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, created_at, updated_at
          FROM agent_listings WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
       [chain, agentId],
     )

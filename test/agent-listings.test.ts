@@ -211,7 +211,8 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
       String(sql).includes('INSERT INTO agent_listings'),
     )
     expect(String(insert![0])).not.toContain('status')
-    expect(insert![1]).toHaveLength(5)
+    // 079：新增 payment_link_url（BYO 收款链接），未填时为 null。
+    expect(insert![1]).toEqual(['bsc', 7, 'public', 'free', null, null])
   })
 
   it('探活成功 → 端点 live、tags 落为 declared', async () => {
@@ -250,7 +251,14 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
     const insert = queryMock.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO agent_listings'),
     )
-    expect(insert![1]).toEqual(['bsc', 7, 'public', 'subscription', '1000000000000000'])
+    expect(insert![1]).toEqual([
+      'bsc',
+      7,
+      'public',
+      'subscription',
+      '1000000000000000',
+      null,
+    ])
 
     // 068：端点写入唯一事实源，状态与探活结果一并落库。
     expect(upsertEndpointMock).toHaveBeenCalledWith(
