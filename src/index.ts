@@ -240,11 +240,13 @@ app.use('/bundler', bundlerRouter)
 app.use('/rpc', rpcRouter)
 
 // Agent sync (public, for cron)
+// 除全量/白名单同步外，附带一次按行 owner 对账（修复停机窗口、白名单外 id 的归属滞后）。
 app.post('/api/v1/agents-sync', async (_req, res, next) => {
   try {
-    const { syncAgents } = await import('./services/agent-indexer')
+    const { syncAgents, reconcileAllAgentOwners } = await import('./services/agent-indexer')
     const result = await syncAgents()
-    res.json({ success: true, ...result })
+    const ownerReconcile = await reconcileAllAgentOwners()
+    res.json({ success: true, ...result, ownerReconcile })
   } catch (err: any) {
     next(err)
   }

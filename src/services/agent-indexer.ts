@@ -263,27 +263,43 @@ export function parseSkillsAttribute(raw: string | null | undefined): ParsedSkil
 
 // ── Upsert ──────────────────────────────────────────────────────────────────
 
+/**
+ * 读某个 agent 当前的 owner。
+ *
+ * **一律优先 ERC-721 `ownerOf`**：legacy 注册表的 `getAgentOwner` 是注册时的快照
+ * （`contracts/legacy/src/IdentityRegistry.sol` 的 `_agentOwner[agentId]` 只在 `register`
+ * 写一次，NFT 转手后不更新），拿它做增量同步会让 `agents.owner` 永远停在铸造时的首任
+ * owner —— 也就是「agent 转手不回写」的根因。仅在目标合约没有 `ownerOf` 时才回退该视图。
+ */
+export async function readAgentOwnerOnChain(
+  contract: ethers.Contract,
+  agentId: number,
+  flavor: RegistryFlavor,
+): Promise<string | null> {
+  const erc721 = (await contract.ownerOf(agentId).catch(() => null)) as string | null
+  if (erc721 && erc721 !== ZERO_ADDRESS) return erc721
+  if (flavor !== 'legacy') return null
+  const legacy = (await contract.getAgentOwner(agentId).catch(() => null)) as string | null
+  return legacy && legacy !== ZERO_ADDRESS ? legacy : null
+}
+
 /** Fetch one agent from chain and upsert it into the agents table. */
 async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, chain: ChainKey = DEFAULT_CHAIN): Promise<boolean> {
   const pool = getPool()
   const flavor = await detectFlavor(chain, contract)
 
-  // owner：legacy 用 `getAgentOwner`（与历史行为完全一致）；canonical 无该视图，用 ERC-721
-  // `ownerOf`（不存在时 revert）。二者仅在 NFT 转移后语义不同。
+  // owner：见 readAgentOwnerOnChain（legacy 的 getAgentOwner 是铸造快照，不能用于增量同步）。
   // On-chain attributes（metadataPairs written at registration）：legacy 读全量视图
   // `getAgentMetadata`；canonical 无该视图，按已知键逐个 `getMetadata`。
   // The Studio publish flow stores name/description/category here because its tokenURI
   // points to an encrypted IPFS payload (no readable JSON). Raw non-UTF-8 bytes
   // (e.g. a binary AES key) must not break indexing — decoded leniently.
   const [owner, tokenURI, attrs] = await Promise.all([
-    (flavor === 'legacy'
-      ? contract.getAgentOwner(agentId)
-      : contract.ownerOf(agentId)
-    ).catch(() => null),
+    readAgentOwnerOnChain(contract, agentId, flavor),
     contract.tokenURI(agentId).catch(() => null),
     readAgentAttributes(contract, agentId, flavor),
   ])
-  if (!owner || owner === ZERO_ADDRESS || !tokenURI) return false
+  if (!owner || !tokenURI) return false
 
   const parsed = parseTokenURIJSON(tokenURI)
   const parsedCategory = typeof parsed?.category === 'string' && parsed.category ? String(parsed.category) : ''
@@ -333,8 +349,13 @@ async function fetchAndUpsertAgent(agentId: number, contract: ethers.Contract, c
        agent_created_at = EXCLUDED.agent_created_at,
        token_uri = EXCLUDED.token_uri,
        metadata_json = EXCLUDED.metadata_json,
-       -- 收款地址只在「尚未配置」时初始化为 owner；开发者自定义的多签/公司地址不被覆盖。
-       payout_address = COALESCE(agents.payout_address, EXCLUDED.payout_address),
+       -- 收款地址：未配置时初始化为 owner；仅当它仍是旧 owner（即默认值、无人自定义）时
+       -- 跟随所有权转移，开发者自己配置的多签 / 公司地址不被覆盖。
+       payout_address = CASE
+         WHEN agents.payout_address IS NULL THEN EXCLUDED.payout_address
+         WHEN LOWER(agents.payout_address) = LOWER(agents.owner) THEN EXCLUDED.payout_address
+         ELSE agents.payout_address
+       END,
        synced_at = NOW(),
        updated_at = NOW()`,
     [
@@ -448,10 +469,70 @@ export async function syncAgentId(agentId: number, chain: ChainKey = DEFAULT_CHA
   return fetchAndUpsertAgent(agentId, contract, chain)
 }
 
-/** Remove a destroyed agent (Transfer → 0x0 burn event). */
+/** 移除被销毁的 agent（Transfer → 0x0 burn 事件）。 */
 export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHAIN): Promise<void> {
   const pool = getPool()
   await pool.query('DELETE FROM agents WHERE chain = $1 AND id = $2', [chain, agentId])
+}
+
+// ── Owner 对账（修复存量滞后）───────────────────────────────────────────────
+
+/**
+ * 用链上 `ownerOf` 校正 `agents` 表里已有行的 owner。
+ *
+ * 事件监听只覆盖「进程在线 + 白名单内 + DB 能读到」的 Transfer，以下场景仍会滞后：
+ *   · 停机 / 滚动重启窗口内发生的转移（游标续扫能补，但历史缺口无法保证）；
+ *   · canonical 链上不在 `CANONICAL_AGENT_WHITELIST` 的 id（事件与全量同步都会跳过）；
+ *   · DB 行的 id 在链上已不存在（`ownerOf` revert 被吞成「同步 0 条」）。
+ * 因此每次启动（以及 `POST /api/v1/agents-sync`）额外做一次按行对账，成本 = 行数 × 1 次 `ownerOf`。
+ *
+ * 只改 `owner`：`payout_address` 仍等于旧 owner（默认值）时跟随，自定义收款地址不动。
+ */
+export async function reconcileAgentOwners(chain: ChainKey = DEFAULT_CHAIN): Promise<{ checked: number; fixed: number }> {
+  if (!chainConfigured(chain)) return { checked: 0, fixed: 0 }
+  const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, chainProvider(chain))
+  const flavor = await detectFlavor(chain, contract)
+
+  const { rows } = await getPool().query<{ id: number; owner: string | null }>(
+    `SELECT id, owner FROM agents WHERE chain = $1`,
+    [chain]
+  )
+
+  let fixed = 0
+  for (const row of rows) {
+    const agentId = Number(row.id)
+    const onChain = await readAgentOwnerOnChain(contract, agentId, flavor)
+    if (!onChain || onChain.toLowerCase() === String(row.owner ?? '').toLowerCase()) continue
+
+    const res = await getPool().query(
+      `UPDATE agents SET owner = $3,
+         payout_address = CASE
+           WHEN payout_address IS NULL OR LOWER(payout_address) = LOWER($2) THEN $3
+           ELSE payout_address
+         END,
+         synced_at = NOW(), updated_at = NOW()
+       WHERE chain = $1 AND id = $4`,
+      [chain, row.owner, onChain, agentId]
+    )
+    fixed += res.rowCount ?? 0
+    console.log(`[agent-indexer] owner reconciled #${agentId} on ${chain}: ${row.owner} → ${onChain}`)
+  }
+  return { checked: rows.length, fixed }
+}
+
+/** 对全部市场链做 owner 对账。 */
+export async function reconcileAllAgentOwners(): Promise<{ checked: number; fixed: number }> {
+  let checked = 0
+  let fixed = 0
+  for (const chain of MARKET_CHAINS) {
+    const r = await reconcileAgentOwners(chain).catch((err) => {
+      console.error(`[agent-indexer] owner reconcile failed [${chain}]:`, (err as Error).message)
+      return { checked: 0, fixed: 0 }
+    })
+    checked += r.checked
+    fixed += r.fixed
+  }
+  return { checked, fixed }
 }
 
 // ── Event-driven incremental sync watcher ──────────────────────────────────
@@ -464,7 +545,9 @@ export async function removeAgent(agentId: number, chain: ChainKey = DEFAULT_CHA
  * `eth_getLogs`（queryFilter）按固定间隔拉取最近区块：不依赖 filter id，
  * 也不请求历史状态，公共节点可用。
  *
- * 基线取「启动时最新块」，更早的事件由各 `sync*History()` 的启动回填补齐。
+ * 基线：传了 `cursor` 的 poller 有持久化游标（`indexer_cursors`），重启后从上次扫到的块
+ * 续扫，停机窗口内的事件不丢；未传时沿用「启动时最新块」，更早的事件由各
+ * `sync*History()` 的启动回填补齐。
  *
  * 限流（Keel 上游 publicnode 仅 60 rpm）防控：
  *  - 每链只开一个 poller，多个事件用 OR topics 合并成一次 `eth_getLogs`；
@@ -485,19 +568,50 @@ const HISTORY_BACKFILL_DELAY_MS = 1_500
 // "block range extends beyond current head block"。留 2 块安全边距。
 const POLL_HEAD_LAG = 2
 
+/** `indexer_cursors.name`：IdentityRegistry Transfer 游标（每链一行）。 */
+const AGENT_TRANSFER_CURSOR = 'agent-transfer'
+
 const pollTimers: NodeJS.Timeout[] = []
 
 /** 集群下只让 0 号实例跑 indexer（见 lib/instance.ts）。 */
 const indexerOwner = isPrimaryInstance
+
+/** 读持久化游标（`indexer_cursors`）；无记录返回 null。 */
+async function readIndexerCursor(name: string, chain: ChainKey): Promise<number | null> {
+  const { rows } = await getPool().query(
+    `SELECT last_block FROM indexer_cursors WHERE name = $1 AND chain = $2`,
+    [name, chain]
+  )
+  if (rows.length === 0) return null
+  return Number(rows[0].last_block)
+}
+
+/** 写持久化游标，单调前进（并发 / 重放不会回退）。 */
+async function writeIndexerCursor(name: string, chain: ChainKey, block: number): Promise<void> {
+  await getPool().query(
+    `INSERT INTO indexer_cursors (name, chain, last_block, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (name, chain) DO UPDATE SET
+       last_block = GREATEST(indexer_cursors.last_block, EXCLUDED.last_block),
+       updated_at = NOW()`,
+    [name, chain, block]
+  )
+}
 
 function startLogPoller(opts: {
   label: string
   provider: ethers.JsonRpcProvider
   contract: ethers.Contract
   filter: ethers.DeferredTopicFilter | ethers.DeferredTopicFilter[]
-  onLog: (log: ethers.EventLog) => void
+  /** 逐条处理事件；返回 Promise 时 poller 会等它落库后再推进游标。 */
+  onLog: (log: ethers.EventLog) => void | Promise<void>
+  /**
+   * 持久化游标（`indexer_cursors`）。给了它，进程重启后从上次扫到的块续扫，
+   * 停机窗口内的事件不会丢；首次运行从 `fromBlock` 起（0 = 从当前链头开始，避免扫全链）。
+   */
+  cursor?: { name: string; chain: ChainKey; fromBlock: number }
 }): void {
-  const { label, provider, contract, filter, onLog } = opts
+  const { label, provider, contract, filter, onLog, cursor } = opts
   const address = opts.contract.target as string
   const filters = Array.isArray(filter) ? filter : [filter]
   // topic0 = 事件签名哈希；本文件所有 filter 都不带索引参数过滤，直接取 fragment 即可
@@ -516,12 +630,24 @@ function startLogPoller(opts: {
     running = true
     try {
       const latest = await provider.getBlockNumber()
+      const safeLatest = Math.max(0, latest - POLL_HEAD_LAG)
       if (lastBlock === null) {
-        lastBlock = Math.max(0, latest - POLL_HEAD_LAG)
+        // 有持久化游标 → 从上次扫到的块续扫（停机窗口的事件不丢）；否则首次运行，
+        // 配了起始块就从起始块扫，未配则从当前链头开始（不扫全链）。
+        const saved = cursor ? await readIndexerCursor(cursor.name, cursor.chain) : null
+        if (saved !== null) {
+          lastBlock = saved
+          console.log(`[agent-indexer] ${label} resume from block ${saved}`)
+        } else if (cursor && cursor.fromBlock > 0) {
+          lastBlock = Math.min(cursor.fromBlock - 1, safeLatest)
+          console.log(`[agent-indexer] ${label} history scan from block ${cursor.fromBlock}`)
+        } else {
+          lastBlock = safeLatest
+          failures = 0
+          return
+        }
         failures = 0
-        return
       }
-      const safeLatest = latest - POLL_HEAD_LAG
       while (lastBlock < safeLatest) {
         const from = lastBlock + 1
         const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, safeLatest)
@@ -534,9 +660,17 @@ function startLogPoller(opts: {
             continue
           }
           if (!parsed) continue
-          onLog({ ...log, args: parsed.args } as unknown as ethers.EventLog)
+          // 等落库完成再推进游标：否则崩在 upsert 与写游标之间会永久漏掉该事件。
+          await onLog({ ...log, args: parsed.args } as unknown as ethers.EventLog)
         }
         lastBlock = to
+        if (cursor) {
+          await writeIndexerCursor(cursor.name, cursor.chain, to)
+          // 追历史时逐块退避：与 sync*History 同口径，别把公共 RPC 的 60 rpm 打满。
+          if (safeLatest - to > POLL_CHUNK_BLOCKS) {
+            await new Promise((r) => setTimeout(r, HISTORY_BACKFILL_DELAY_MS))
+          }
+        }
       }
       failures = 0
     } catch (err) {
@@ -585,26 +719,33 @@ export function startAgentSyncWatchers(): void {
       provider,
       contract,
       filter: contract.filters.Transfer(),
-      onLog: (log) => {
+      onLog: async (log) => {
         const to = String(log.args.to)
         const agentId = Number(log.args.tokenId)
         if (!isIndexableAgent(chain, agentId)) return
         if (to.toLowerCase() === ZERO_ADDRESS) {
-          removeAgent(agentId, chain).catch(err =>
-            console.error(`[agent-indexer] remove failed for #${agentId} on ${chain}:`, err.message)
-          )
-        } else {
-          syncAgentId(agentId, chain).then(ok => {
-            if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId} on ${chain}`)
-          }).catch(err =>
-            console.error(`[agent-indexer] incremental sync failed for #${agentId} on ${chain}:`, err.message)
-          )
+          await removeAgent(agentId, chain)
+          return
         }
+        // 抛错则整块重试（游标不前进），避免「事件丢了但游标已过」的静默滞后。
+        const ok = await syncAgentId(agentId, chain)
+        if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId} on ${chain}`)
       },
+      // 游标持久化：重启后从上次扫到的块续扫，不再丢弃停机窗口内的 Transfer。
+      cursor: { name: AGENT_TRANSFER_CURSOR, chain, fromBlock: CHAINS[chain].identitySyncFromBlock },
     })
 
     console.log(`[agent-indexer] Event-driven sync watcher started for ${chain}`)
   }
+
+  // 启动对账：事件只覆盖进程在线期间，先用链上 owner 校正已有行（修复历史滞后）。
+  // 集群下仅 0 号实例执行，避免 N 份重复的 ownerOf 请求。
+  if (!indexerOwner()) return
+  void reconcileAllAgentOwners()
+    .then(({ checked, fixed }) => {
+      if (checked > 0) console.log(`[agent-indexer] Owner reconcile: ${fixed}/${checked} rows updated`)
+    })
+    .catch(err => console.error('[agent-indexer] Owner reconcile failed:', (err as Error).message))
 }
 
 // ── Plans sync (SubscriptionManager) ────────────────────────────────────────
