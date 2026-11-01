@@ -112,6 +112,24 @@ function setupQuery(opts: QueryOptions = {}) {
         rowCount: 1,
       }
     }
+    if (s.includes('UPDATE agent_listings')) {
+      if (!listingExists) return { rows: [], rowCount: 0 }
+      return {
+        rows: [
+          {
+            chain: params[0],
+            agent_id: params[1],
+            visibility: 'public',
+            pricing_type: params[2],
+            price_wei: params[3],
+            payment_link_url: null,
+            created_at: 't1',
+            updated_at: 't2',
+          },
+        ],
+        rowCount: 1,
+      }
+    }
     if (s.includes('FROM agent_listings')) {
       const row = opts.listing ?? {
         chain: params[0],
@@ -421,6 +439,99 @@ describe('中心化 Agent（chain=central，负 ID）', () => {
 
     expect(res.status).toBe(400)
     expect(res.body.error).toBe('INVALID_AGENT_ID')
+  })
+})
+
+describe('PUT /api/v1/agent-listings/:chain/:agentId/pricing（只改价）', () => {
+  it('按次定价写入成功 → 不探活、不写端点、不改标签', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call', priceWei: '5000000000000000' })
+
+    expect(res.status).toBe(200)
+    expect(res.body.ok).toBe(true)
+    expect(res.body.listing.pricing_type).toBe('per_call')
+    expect(res.body.listing.price_wei).toBe('5000000000000000')
+
+    const update = queryMock.mock.calls.find(([sql]) => String(sql).includes('UPDATE agent_listings'))
+    expect(update![1]).toEqual(['bsc', 7, 'per_call', '5000000000000000'])
+    expect(probeMock).not.toHaveBeenCalled()
+    expect(upsertEndpointMock).not.toHaveBeenCalled()
+    expect(declareTagsMock).not.toHaveBeenCalled()
+  })
+
+  it('按次但价格缺失 / 为 0 → 400 INVALID_PRICING', async () => {
+    setupQuery()
+
+    const missing = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call' })
+    expect(missing.status).toBe(400)
+    expect(missing.body.error).toBe('INVALID_PRICING')
+
+    const zero = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call', priceWei: '0' })
+    expect(zero.status).toBe(400)
+    expect(zero.body.error).toBe('INVALID_PRICING')
+  })
+
+  it('priceWei 非十进制整数串 → 400 INVALID_PRICING', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call', priceWei: '0.005' })
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('INVALID_PRICING')
+  })
+
+  it('pricingType 非法 → 400 INVALID_PRICING', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_use', priceWei: '1000' })
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('INVALID_PRICING')
+  })
+
+  it('中心化 Agent → 409 PRICING_UNSUPPORTED（单价单位不同）', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/-2/pricing')
+      .send({ pricingType: 'per_call', priceWei: '1000' })
+
+    expect(res.status).toBe(409)
+    expect(res.body.error).toBe('PRICING_UNSUPPORTED')
+  })
+
+  it('无上架记录 → 404 LISTING_NOT_FOUND', async () => {
+    setupQuery({ listing: null })
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call', priceWei: '1000' })
+
+    expect(res.status).toBe(404)
+    expect(res.body.error).toBe('LISTING_NOT_FOUND')
+  })
+
+  it('非 owner → 403 NOT_OWNER', async () => {
+    setupQuery()
+    readAgentOwnerMock.mockResolvedValue(OTHER)
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call', priceWei: '1000' })
+
+    expect(res.status).toBe(403)
+    expect(res.body.error).toBe('NOT_OWNER')
   })
 })
 

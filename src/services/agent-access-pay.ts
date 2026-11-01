@@ -27,6 +27,7 @@ import { authorizeSpend, isSpendPolicyEnabled, recordSpendEvent } from './spend-
 import { parseAgentChain } from './agent-chain'
 import { loadSpendSession, payWithSessionKey } from './session-pay'
 import { resolveAgentPayee } from './agent-payout'
+import { resolvePerCallPriceWei } from './per-call-price'
 
 export interface A2AAccessResult {
   allowed: boolean
@@ -104,7 +105,9 @@ export async function canAccessAgentOrPay(
   const chain = parseAgentChain(rawChain)
   if (!chain) return denied(`不支持的结算链：${rawChain}`)
 
-  const price = priceWei()
+  // 单价：开发者在上架记录里声明的按次价优先（链上 Agent），否则用平台全局单价。
+  const declaredPrice = await resolvePerCallPriceWei(agentId, chain)
+  const price = declaredPrice ?? priceWei()
   if (price <= 0n) return denied('按次单价未配置')
 
   const payout = await resolveAgentPayee(agentId, chain)

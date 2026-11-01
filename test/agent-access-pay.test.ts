@@ -217,3 +217,81 @@ describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
     expect(payWithSessionKeyMock).not.toHaveBeenCalled()
   })
 })
+
+describe('按次单价来源（上架记录优先）', () => {
+  /** 让上架表返回指定按次价；其余查询沿用默认实现。 */
+  function mockListingPrice(priceWei: string | null) {
+    queryMock.mockImplementation(async (sql: string) => {
+      if (String(sql).includes('FROM agent_listings')) {
+        return { rows: priceWei === null ? [] : [{ price_wei: priceWei }], rowCount: priceWei === null ? 0 : 1 }
+      }
+      if (String(sql).includes('SELECT 1 FROM a2a_pay_log')) return { rows: [], rowCount: 0 }
+      return { rows: [], rowCount: 1 }
+    })
+  }
+
+  it('开发者声明了按次价 → 402 报价用该价', async () => {
+    mockListingPrice('2500000')
+    loadSpendSessionMock.mockResolvedValue(null)
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:price-1' })
+
+    expect(res.spendCode).toBe('NO_SESSION_AUTH')
+    expect(res.payment).toEqual({ payTo: PAYEE, priceWei: '2500000' })
+  })
+
+  it('声明了按次价 → 签付金额与审计流水同样用该价', async () => {
+    mockListingPrice('2500000')
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:price-2' })
+
+    expect(res.allowed).toBe(true)
+    expect(res.amountWei).toBe('2500000')
+    expect(authorizeSpendMock).toHaveBeenCalledWith(
+      SUB,
+      expect.objectContaining({ amountWei: '2500000', targetAgentId: AGENT }),
+    )
+    expect(payWithSessionKeyMock).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 2500000n }),
+    )
+    expect(queryMock).toHaveBeenCalledWith(
+      expect.stringContaining('INSERT INTO a2a_pay_log'),
+      [SUB, AGENT, '2500000', 'task:price-2', 'sessionKey'],
+    )
+  })
+
+  it('未声明按次价 → 回退平台全局单价', async () => {
+    mockListingPrice(null)
+    loadSpendSessionMock.mockResolvedValue(null)
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:price-3' })
+
+    expect(res.payment).toEqual({ payTo: PAYEE, priceWei: '1000' })
+  })
+
+  it('上架表读失败 → 回退平台全局单价（不阻塞调用）', async () => {
+    queryMock.mockImplementation(async (sql: string) => {
+      if (String(sql).includes('FROM agent_listings')) throw new Error('db down')
+      if (String(sql).includes('SELECT 1 FROM a2a_pay_log')) return { rows: [], rowCount: 0 }
+      return { rows: [], rowCount: 1 }
+    })
+
+    const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:price-4' })
+
+    expect(res.allowed).toBe(true)
+    expect(res.amountWei).toBe('1000')
+  })
+
+  it('中心化 Agent（负 ID）不读上架价，走全局单价', async () => {
+    mockListingPrice('999999999')
+    loadSpendSessionMock.mockResolvedValue(null)
+
+    const res = await canAccessAgentOrPay(SUB, -2, { refId: 'task:price-5' })
+
+    expect(res.payment).toEqual({ payTo: PAYEE, priceWei: '1000' })
+    expect(queryMock).not.toHaveBeenCalledWith(
+      expect.stringContaining('FROM agent_listings'),
+      expect.anything(),
+    )
+  })
+})

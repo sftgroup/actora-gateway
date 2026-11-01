@@ -362,6 +362,71 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
   }
 })
 
+// ── PUT /:chain/:agentId/pricing ────────────────────────────────────────────
+// 只改定价意图：不动端点、不重新探活（与 PUT /:chain/:agentId 的区别）。
+// `pricing_type='per_call'` 的 `price_wei` 就是 402 的实际报价（见
+// services/per-call-price.ts），因此按次必须给 > 0 的单价。
+
+router.put('/:chain/:agentId/pricing', apiKeyAuth, authMiddleware, async (req: Request, res: Response) => {
+  try {
+    const chain = parseListingChain(req.params.chain)
+    if (!chain) return fail(res, 400, 'INVALID_CHAIN', `chain 必须是 ${CHAIN_LABEL}`)
+    const agentId = parseListingAgentId(chain, req.params.agentId)
+    if (agentId === null) {
+      return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
+    }
+    // 中心化 Agent 的 price_wei 是平台内部计价单位，不是结算链原生币；按次报价
+    // 仍走平台统一单价，避免把「内部单位」当原生币收。
+    if (chain === 'central') {
+      return fail(res, 409, 'PRICING_UNSUPPORTED', '中心化 Agent 的按次价由平台统一计价，暂不支持单独设置')
+    }
+
+    const body = req.body ?? {}
+    let pricingType: string | null = null
+    if (body.pricingType !== undefined && body.pricingType !== null && body.pricingType !== '') {
+      pricingType = String(body.pricingType)
+      if (!PRICING_TYPES.includes(pricingType)) {
+        return fail(res, 400, 'INVALID_PRICING', 'pricingType 必须是 subscription / per_call / free')
+      }
+    }
+
+    let priceWei: string | null = null
+    const rawPrice = body.priceWei
+    if (rawPrice !== undefined && rawPrice !== null && rawPrice !== '') {
+      if (typeof rawPrice === 'number' && Number.isSafeInteger(rawPrice) && rawPrice >= 0) {
+        priceWei = String(rawPrice)
+      } else if (typeof rawPrice === 'string' && /^\d+$/.test(rawPrice.trim())) {
+        priceWei = rawPrice.trim()
+      } else {
+        return fail(res, 400, 'INVALID_PRICING', 'priceWei 必须是纯十进制整数串')
+      }
+    }
+    if (pricingType === 'per_call' && (priceWei === null || BigInt(priceWei) <= 0n)) {
+      return fail(res, 400, 'INVALID_PRICING', '按次定价必须提供大于 0 的 priceWei')
+    }
+
+    const gate = await authorizeOwner(req, chain, agentId)
+    if (!gate.ok) return fail(res, gate.status, gate.code, gate.message)
+
+    // 只更新已有上架记录：没有上架意图就不该有价格（否则市场看不到、也无法调用）。
+    const { rows } = await getPool().query(
+      `UPDATE agent_listings
+          SET pricing_type = $3, price_wei = $4, updated_at = NOW()
+        WHERE chain = $1 AND agent_id = $2
+        RETURNING *`,
+      [chain, agentId, pricingType, priceWei],
+    )
+    if (rows.length === 0) {
+      return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在，请先完成上架再设置价格')
+    }
+
+    res.json({ ok: true, listing: await buildListingView(rows[0]) })
+  } catch (err: any) {
+    console.error('[agent-listings] pricing error:', err?.message)
+    fail(res, 500, 'INTERNAL', '定价更新失败')
+  }
+})
+
 // ── DELETE /:chain/:agentId ─────────────────────────────────────────────────
 
 router.delete('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, res: Response) => {
