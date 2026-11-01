@@ -72,6 +72,40 @@ export async function loadSpendSession(
   }
 }
 
+/**
+ * 该 session 是否已授权 `token` 的 ERC-20 transfer：permission 的 targets 必须含
+ * token 合约，且 tokenLimits 里有该 token 的正数上限。
+ *
+ * @returns 可用的单笔上限（多份权限取最小值）；未授权 → null。
+ */
+export function sessionTokenCap(policy: unknown, token: string): bigint | null {
+  const want = token.toLowerCase()
+  const permissions = (policy as { permissions?: unknown })?.permissions
+  if (!Array.isArray(permissions)) return null
+
+  let cap: bigint | null = null
+  for (const perm of permissions) {
+    const p = perm as { targets?: unknown; tokenLimits?: unknown }
+    const targets = Array.isArray(p.targets) ? p.targets.map((t) => String(t).toLowerCase()) : []
+    if (!targets.includes(want)) continue
+
+    const limits = Array.isArray(p.tokenLimits) ? p.tokenLimits : []
+    for (const limit of limits) {
+      const l = limit as { token?: unknown; maxPerTx?: unknown }
+      if (String(l.token ?? '').toLowerCase() !== want) continue
+      let value: bigint
+      try {
+        value = BigInt(String(l.maxPerTx ?? '0'))
+      } catch {
+        continue
+      }
+      if (value <= 0n) continue
+      cap = cap === null || value < cap ? value : cap
+    }
+  }
+  return cap
+}
+
 export interface SessionPaymentResult {
   /** 链上转账凭证（x402 `X-PAYMENT` 等价物） */
   txHash: string | null

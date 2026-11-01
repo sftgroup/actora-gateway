@@ -32,9 +32,9 @@ export function a2aTaskRef(taskId: number): string {
 /** 按任务 ref 从审计表加载实际扣费明细（AItrader REQ-4）。 */
 export async function loadTaskPayments(taskId: number): Promise<A2APaymentLogInfo[]> {
   const { rows } = await getPool().query<{
-    payer: string; agent_id: number; amount_wei: string; ref_id: string; rail: string | null; created_at: Date
+    payer: string; agent_id: number; amount_wei: string; token: string | null; ref_id: string; rail: string | null; created_at: Date
   }>(
-    `SELECT payer, agent_id, amount_wei, ref_id, rail, created_at
+    `SELECT payer, agent_id, amount_wei, token, ref_id, rail, created_at
      FROM a2a_pay_log WHERE ref_id = $1 ORDER BY created_at ASC`,
     [a2aTaskRef(taskId)]
   ).catch(() => ({ rows: [] }))
@@ -42,6 +42,7 @@ export async function loadTaskPayments(taskId: number): Promise<A2APaymentLogInf
     payer: r.payer,
     agentId: r.agent_id,
     amountWei: r.amount_wei,
+    token: r.token,
     refId: r.ref_id,
     rail: r.rail === PENDING_RAIL ? null : (r.rail as PaymentRail | null),
     createdAt: r.created_at.toISOString(),

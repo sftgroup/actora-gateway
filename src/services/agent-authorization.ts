@@ -14,7 +14,7 @@
 
 import type { ChainKey } from './chain-config'
 import { resolveAgentAccess } from './agent-access'
-import { canAccessAgentOrPay } from './agent-access-pay'
+import { canAccessAgentOrPay, type PerCallPayment } from './agent-access-pay'
 import { hasActiveEntitlement } from './entitlements'
 import { tryAutoGrantFreeQuota } from './free-quota'
 
@@ -28,8 +28,8 @@ export interface AgentCallAuthorization {
   status?: AgentCallStatus
   code?: string
   reason?: string
-  /** 402：付款要求（收款方 = agent 的 payout_address）。 */
-  payment?: { payTo: string; priceWei: string; network?: string }
+  /** 402：付款要求（USDC 收款方 / 金额 / 代币信息，见 PerCallPayment）。 */
+  payment?: PerCallPayment
   /** 402：待人工审批时的队列 id。 */
   approvalId?: number
 }

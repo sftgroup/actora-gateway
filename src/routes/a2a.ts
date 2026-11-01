@@ -86,11 +86,12 @@ router.post('/tasks/:id/resume', async (req: Request, res: Response) => {
     )
     emitA2ATaskEvent({ type: 'status', taskId, status: 1, ts: Date.now() })
 
-    console.log(`[a2a] resume task #${taskId}: paid ${access.amountWei} wei from ${payer} (ref=${refId})`)
+    console.log(`[a2a] resume task #${taskId}: paid ${access.amountWei} ${access.payment?.tokenSymbol ?? 'wei'} from ${payer} (ref=${refId})`)
     res.json({
       resumed: true,
       taskId,
       paidWei: access.amountWei,
+      ...(access.payment ? { token: access.payment.token, tokenSymbol: access.payment.tokenSymbol, priceUsdCents: access.payment.priceUsdCents } : {}),
       ...(access.credential ? { credential: access.credential } : {}),
     })
   } catch (err: any) {
@@ -190,7 +191,8 @@ router.get('/tasks/:id/events', async (req: Request, res: Response) => {
       const { rows } = await pool.query(
         `SELECT task_id, status, output_data, error_message,
                 payment_payer, payment_amount_wei, payment_pay_to,
-                payment_target_agent_id, payment_ref, payment_pay_options
+                payment_target_agent_id, payment_ref, payment_pay_options,
+                payment_token, payment_price_usd_cents
          FROM a2a_task_results WHERE task_id = $1`,
         [taskId]
       )
@@ -213,6 +215,10 @@ router.get('/tasks/:id/events', async (req: Request, res: Response) => {
             payer: String(r.payment_payer ?? ''), payTo: String(r.payment_pay_to ?? ''),
             priceWei: String(r.payment_amount_wei ?? ''), targetAgentId: Number(r.payment_target_agent_id ?? 0),
             ref: String(r.payment_ref ?? ''),
+            ...(r.payment_token ? { token: String(r.payment_token), tokenSymbol: 'USDC' } : {}),
+            ...(r.payment_price_usd_cents !== null && r.payment_price_usd_cents !== undefined
+              ? { priceUsdCents: Number(r.payment_price_usd_cents) }
+              : {}),
             ...(payOptions ? { payOptions } : {}),
           } : undefined,
           // AItrader REQ-4：completed 时附带实际扣费明细（按 ref 查审计表）。

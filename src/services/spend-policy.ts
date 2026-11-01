@@ -308,6 +308,11 @@ export interface SpendRequest {
   chain: string
   target: string
   amountWei: string
+  /**
+   * ERC-20 合约地址（082：按次固定为 USDC）。传入即按 `tokenCaps` 口径校验，
+   * 金额是代币最小单位；不传为原生币（旧口径）。
+   */
+  token?: string
   /** 幂等键：同一笔委派重试复用（审批队列按它去重）。 */
   refId?: string
   targetAgentId?: number
@@ -332,6 +337,8 @@ export type SpendDecisionCode =
   | 'TARGET_NOT_ALLOWED'
   | 'PER_TX_LIMIT'
   | 'PERIOD_LIMIT'
+  | 'TOKEN_NOT_ALLOWED'
+  | 'TOKEN_PERIOD_LIMIT'
   | 'CALL_LIMIT'
   | 'APPROVAL_REQUIRED'
   | 'APPROVAL_PENDING'
@@ -399,6 +406,31 @@ export function evaluateSpend(
     if (!targets.includes(target)) {
       return deny('TARGET_NOT_ALLOWED', `收款地址不在 ${chain} 白名单内`, remainingText, remainingCalls)
     }
+  }
+
+  // ERC-20 口径（082：按次固定 USDC）：金额是代币最小单位，与原生币额度不可比，
+  // 只按 `tokenCaps` 校验；`usage` 已由调用方按 (token, 该 token 的周期) 过滤。
+  const token = request.token ? String(request.token).trim().toLowerCase() : ''
+  if (token) {
+    const cap = policy.tokenCaps.find((c) => c.chain === chain && c.token.toLowerCase() === token)
+    if (!cap) {
+      return deny('TOKEN_NOT_ALLOWED', `代币 ${token} 未在 ${chain} 的花费策略中授权`, '0', remainingCalls)
+    }
+    const capAmount = BigInt(cap.periodAmountWei)
+    const tokenUsed = BigInt(usage.periodTotalWei)
+    const tokenRemaining = capAmount > tokenUsed ? capAmount - tokenUsed : 0n
+    const tokenRemainingText = tokenRemaining.toString()
+
+    if (amount > capAmount) {
+      return deny('PER_TX_LIMIT', `单笔 ${amount} 超过 ${token} 周期上限 ${cap.periodAmountWei}`, tokenRemainingText, remainingCalls)
+    }
+    if (tokenUsed + amount > capAmount) {
+      return deny('TOKEN_PERIOD_LIMIT', `代币 ${token} 周期内累计将超过 ${cap.periodAmountWei}`, tokenRemainingText, remainingCalls)
+    }
+    if (policy.maxCalls > 0 && usage.callCount + 1 > policy.maxCalls) {
+      return deny('CALL_LIMIT', `周期内调用次数已达上限 ${policy.maxCalls}`, tokenRemainingText, remainingCalls)
+    }
+    return allow('ALLOW', '策略放行', (tokenRemaining - amount).toString(), remainingCalls)
   }
 
   if (amount > BigInt(policy.maxPerTxWei)) {
@@ -491,16 +523,27 @@ export async function saveSpendPolicy(
   )
 }
 
-/** 周期内已花费（跨链合计）。 */
-export async function loadSpendUsage(subscriber: string, policy: SpendPolicy, nowSec = Math.floor(Date.now() / 1000)): Promise<SpendUsage> {
-  const since = nowSec - policy.periodSeconds
+/**
+ * 周期内已花费（**全部链合计**，不做按链拆分）。
+ * `opts.token` 用于 ERC-20 口径：只统计该代币，避免 6 位 / 18 位精度混加；
+ * 不传则只统计原生币（`token IS NULL`）。
+ */
+export async function loadSpendUsage(
+  subscriber: string,
+  policy: SpendPolicy,
+  nowSec = Math.floor(Date.now() / 1000),
+  opts: { token?: string; periodSeconds?: number } = {},
+): Promise<SpendUsage> {
+  const since = nowSec - (opts.periodSeconds ?? policy.periodSeconds)
+  const token = opts.token ? opts.token.trim().toLowerCase() : null
   const { rows } = await getPool().query(
     `SELECT COALESCE(SUM(amount_wei), 0)::text AS total, COUNT(*)::int AS calls
        FROM spend_events
       WHERE subscriber = $1
         AND decision IN ('allow', 'approved')
-        AND created_at >= to_timestamp($2)`,
-    [subscriber.toLowerCase(), since],
+        AND created_at >= to_timestamp($2)
+        AND (($3::text IS NULL AND token IS NULL) OR token = $3)`,
+    [subscriber.toLowerCase(), since, token],
   )
   return {
     periodTotalWei: String(rows[0]?.total ?? '0'),
@@ -519,20 +562,23 @@ export async function recordSpendEvent(p: {
   chain: string
   target: string
   amountWei: string
+  /** ERC-20 合约地址（082：按次为 USDC）；不传为原生币。 */
+  token?: string
   rail?: SpendRail
   refId?: string
   txHash?: string | null
   decision?: 'allow' | 'approved'
 }): Promise<void> {
   await getPool().query(
-    `INSERT INTO spend_events (subscriber, chain, target, amount_wei, rail, ref_id, tx_hash, decision)
-     VALUES ($1, $2, $3, $4::numeric, $5, $6, $7, $8)
+    `INSERT INTO spend_events (subscriber, chain, target, amount_wei, token, rail, ref_id, tx_hash, decision)
+     VALUES ($1, $2, $3, $4::numeric, $5, $6, $7, $8, $9)
      ON CONFLICT (subscriber, target, ref_id) WHERE ref_id IS NOT NULL DO NOTHING`,
     [
       p.subscriber.toLowerCase(),
       p.chain,
       p.target.toLowerCase(),
       p.amountWei,
+      p.token ? p.token.toLowerCase() : null,
       p.rail ?? 'sessionKey',
       p.refId ?? null,
       p.txHash ? p.txHash.toLowerCase() : null,
@@ -634,7 +680,11 @@ export async function authorizeSpend(
     }
 
     const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000)
-    const usage = await loadSpendUsage(subscriber, row.policy, nowSec)
+    const token = request.token ? request.token.trim().toLowerCase() : null
+    const tokenCap = token
+      ? row.policy.tokenCaps.find((c) => c.chain === request.chain && c.token.toLowerCase() === token)
+      : undefined
+    const usage = await loadSpendUsage(subscriber, row.policy, nowSec, token ? { token, periodSeconds: tokenCap?.periodSeconds } : {})
     const result = evaluateSpend(row.policy, request, usage, nowSec)
     if (result.decision === 'deny') {
       log.warn(`[spend-policy] deny ${result.code} sub=${subscriber} chain=${request.chain} amount=${request.amountWei}: ${result.reason}`)

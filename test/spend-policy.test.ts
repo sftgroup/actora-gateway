@@ -285,6 +285,69 @@ describe('authorizeSpend — 平台闸门（DB + 审批）', () => {
   })
 })
 
+describe('evaluateSpend — ERC-20（USDC）口径', () => {
+  const now = 10_000
+  const usdcPolicy = () =>
+    policy({
+      maxPerTxWei: '0',
+      periodLimitWei: '0',
+      allowedTargets: {},
+      tokenCaps: [{ chain: 'base', token: TOKEN, periodAmountWei: '1000000', periodSeconds: 600 }],
+    })
+
+  it('额度内放行，剩余额度按代币最小单位计算', () => {
+    const d = evaluateSpend(
+      usdcPolicy(),
+      { chain: 'base', target: PAY_TO, amountWei: '250000', token: TOKEN },
+      { periodTotalWei: '250000', callCount: 1 },
+      now,
+    )
+    expect(d).toMatchObject({ decision: 'allow', code: 'ALLOW', remainingWei: '500000' })
+  })
+
+  it('该链未授权代币 → TOKEN_NOT_ALLOWED（不是 TARGET_NOT_ALLOWED）', () => {
+    const d = evaluateSpend(
+      usdcPolicy(),
+      { chain: 'bsc', target: PAY_TO, amountWei: '250000', token: TOKEN },
+      { periodTotalWei: '0', callCount: 0 },
+      now,
+    )
+    expect(d.code).toBe('TOKEN_NOT_ALLOWED')
+  })
+
+  it('单笔超代币上限 → PER_TX_LIMIT；周期累计超限 → TOKEN_PERIOD_LIMIT', () => {
+    const single = evaluateSpend(
+      usdcPolicy(),
+      { chain: 'base', target: PAY_TO, amountWei: '1000001', token: TOKEN },
+      { periodTotalWei: '0', callCount: 0 },
+      now,
+    )
+    expect(single.code).toBe('PER_TX_LIMIT')
+
+    const period = evaluateSpend(
+      usdcPolicy(),
+      { chain: 'base', target: PAY_TO, amountWei: '500000', token: TOKEN },
+      { periodTotalWei: '600000', callCount: 1 },
+      now,
+    )
+    expect(period.code).toBe('TOKEN_PERIOD_LIMIT')
+  })
+
+  it('代币金额不占用原生币额度（两种精度不可混加）', () => {
+    const d = evaluateSpend(
+      normalizeSpendPolicy({
+        maxPerTxWei: '1',
+        periodLimitWei: '1',
+        tokenCaps: [{ chain: 'base', token: TOKEN, periodAmountWei: '1000000', periodSeconds: 600 }],
+      }),
+      { chain: 'base', target: PAY_TO, amountWei: '250000', token: TOKEN },
+      { periodTotalWei: '0', callCount: 0 },
+      now,
+    )
+    expect(d.decision).toBe('allow')
+  })
+})
+
 describe('recordSpendEvent', () => {
   it('按链写入流水（跨链聚合的输入）', async () => {
     mockDb({})
@@ -294,9 +357,34 @@ describe('recordSpendEvent', () => {
       'base',
       PAY_TO,
       '10',
+      null, // token：原生币流水
       'sessionKey',
       'task:1',
       null, // tx_hash：本次未传（链上凭证确认后再补）
+      'allow',
+    ])
+  })
+
+  it('ERC-20（USDC）流水带 token 列（按币种对账）', async () => {
+    mockDb({})
+    await recordSpendEvent({
+      subscriber: USER,
+      chain: 'base',
+      target: PAY_TO,
+      amountWei: '250000',
+      // 大小写混合（EIP-55）→ 落库前归一化为小写。
+      token: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+      refId: 'task:2',
+    })
+    expect(queryMock).toHaveBeenCalledWith(expect.stringContaining('INSERT INTO spend_events'), [
+      USER,
+      'base',
+      PAY_TO,
+      '250000',
+      '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913',
+      'sessionKey',
+      'task:2',
+      null,
       'allow',
     ])
   })

@@ -32,6 +32,7 @@ import {
   upsertAgentEndpoint,
   type AgentEndpoint,
 } from '../services/agent-spec'
+import { isValidPerCallUsdCents } from '../services/per-call-price'
 
 const router = Router()
 
@@ -86,6 +87,9 @@ async function buildListingView(row: Record<string, any>): Promise<Record<string
     agent_id: agentId,
     visibility: row.visibility ?? 'public',
     pricing_type: row.pricing_type ?? null,
+    /** 按次单价（美元美分，权威值）；NULL = 不开放按次调用。 */
+    price_usd_cents: row.price_usd_cents === undefined || row.price_usd_cents === null ? null : Number(row.price_usd_cents),
+    /** 历史列（082 起不参与计费），保留供旧客户端兼容。 */
     price_wei: row.price_wei === undefined ? null : row.price_wei,
     // 开发者自备法币收款链接（BYO）：平台只展示跳转，不代收、不校验到账。
     payment_link_url: row.payment_link_url ?? null,
@@ -185,6 +189,7 @@ function normalizeListingInput(body: any, opts: { allowEmptyEndpoint?: boolean }
   tags?: string[]
   visibility?: string
   pricingType?: string | null
+  priceUsdCents?: number | null
   priceWei?: string | null
   paymentLinkUrl?: string | null
 } {
@@ -222,6 +227,22 @@ function normalizeListingInput(body: any, opts: { allowEmptyEndpoint?: boolean }
     }
   }
 
+  let priceUsdCents: number | null = null
+  const rawUsd = body.priceUsdCents
+  if (rawUsd !== undefined && rawUsd !== null && rawUsd !== '') {
+    const n = typeof rawUsd === 'number'
+      ? rawUsd
+      : /^\d+$/.test(String(rawUsd).trim()) ? Number(String(rawUsd).trim()) : Number.NaN
+    if (!isValidPerCallUsdCents(n)) {
+      return { ok: false, error: 'priceUsdCents 必须是 1..10000000 的整数（美元美分）' }
+    }
+    priceUsdCents = n
+  }
+  // 按次必须有开发者定价（无全局兜底价）。
+  if (pricingType === 'per_call' && priceUsdCents === null) {
+    return { ok: false, error: '按次定价必须提供大于 0 的 priceUsdCents（美元美分）' }
+  }
+
   let priceWei: string | null = null
   const rawPrice = body.priceWei
   if (rawPrice !== undefined && rawPrice !== null && rawPrice !== '') {
@@ -257,7 +278,7 @@ function normalizeListingInput(body: any, opts: { allowEmptyEndpoint?: boolean }
     paymentLinkUrl = link
   }
 
-  return { ok: true, endpoint, protocol, tags, visibility, pricingType, priceWei, paymentLinkUrl }
+  return { ok: true, endpoint, protocol, tags, visibility, pricingType, priceUsdCents, priceWei, paymentLinkUrl }
 }
 
 // ── PUT /:chain/:agentId ────────────────────────────────────────────────────
@@ -313,16 +334,17 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
     // agent_listings 只记上架意图（可见性 + 定价）；端点与探活写 agent_endpoints。
     const { rows } = await pool.query(
       `INSERT INTO agent_listings
-         (chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, NOW())
+         (chain, agent_id, visibility, pricing_type, price_usd_cents, price_wei, payment_link_url, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
        ON CONFLICT (chain, agent_id) DO UPDATE
          SET visibility = EXCLUDED.visibility,
              pricing_type = EXCLUDED.pricing_type,
+             price_usd_cents = EXCLUDED.price_usd_cents,
              price_wei = EXCLUDED.price_wei,
              payment_link_url = EXCLUDED.payment_link_url,
              updated_at = NOW()
        RETURNING *`,
-      [chain, agentId, input.visibility, input.pricingType, input.priceWei, input.paymentLinkUrl ?? null],
+      [chain, agentId, input.visibility, input.pricingType, input.priceUsdCents ?? null, input.priceWei, input.paymentLinkUrl ?? null],
     )
 
     if (platformHosted) {
@@ -364,8 +386,8 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
 
 // ── PUT /:chain/:agentId/pricing ────────────────────────────────────────────
 // 只改定价意图：不动端点、不重新探活（与 PUT /:chain/:agentId 的区别）。
-// `pricing_type='per_call'` 的 `price_wei` 就是 402 的实际报价（见
-// services/per-call-price.ts），因此按次必须给 > 0 的单价。
+// 按次价的权威值是 `price_usd_cents`（美元美分），402 实际报价按该链 USDC 精度
+// 折算（见 services/per-call-price.ts）；中心化 Agent 同样适用（chain='central'）。
 
 router.put('/:chain/:agentId/pricing', apiKeyAuth, authMiddleware, async (req: Request, res: Response) => {
   try {
@@ -374,11 +396,6 @@ router.put('/:chain/:agentId/pricing', apiKeyAuth, authMiddleware, async (req: R
     const agentId = parseListingAgentId(chain, req.params.agentId)
     if (agentId === null) {
       return fail(res, 400, 'INVALID_AGENT_ID', chain === 'central' ? '中心化 agentId 必须是负整数' : 'agentId 必须是正整数')
-    }
-    // 中心化 Agent 的 price_wei 是平台内部计价单位，不是结算链原生币；按次报价
-    // 仍走平台统一单价，避免把「内部单位」当原生币收。
-    if (chain === 'central') {
-      return fail(res, 409, 'PRICING_UNSUPPORTED', '中心化 Agent 的按次价由平台统一计价，暂不支持单独设置')
     }
 
     const body = req.body ?? {}
@@ -390,19 +407,19 @@ router.put('/:chain/:agentId/pricing', apiKeyAuth, authMiddleware, async (req: R
       }
     }
 
-    let priceWei: string | null = null
-    const rawPrice = body.priceWei
-    if (rawPrice !== undefined && rawPrice !== null && rawPrice !== '') {
-      if (typeof rawPrice === 'number' && Number.isSafeInteger(rawPrice) && rawPrice >= 0) {
-        priceWei = String(rawPrice)
-      } else if (typeof rawPrice === 'string' && /^\d+$/.test(rawPrice.trim())) {
-        priceWei = rawPrice.trim()
-      } else {
-        return fail(res, 400, 'INVALID_PRICING', 'priceWei 必须是纯十进制整数串')
+    let priceUsdCents: number | null = null
+    const rawUsd = body.priceUsdCents
+    if (rawUsd !== undefined && rawUsd !== null && rawUsd !== '') {
+      const n = typeof rawUsd === 'number'
+        ? rawUsd
+        : /^\d+$/.test(String(rawUsd).trim()) ? Number(String(rawUsd).trim()) : Number.NaN
+      if (!isValidPerCallUsdCents(n)) {
+        return fail(res, 400, 'INVALID_PRICING', 'priceUsdCents 必须是 1..10000000 的整数（美元美分）')
       }
+      priceUsdCents = n
     }
-    if (pricingType === 'per_call' && (priceWei === null || BigInt(priceWei) <= 0n)) {
-      return fail(res, 400, 'INVALID_PRICING', '按次定价必须提供大于 0 的 priceWei')
+    if (pricingType === 'per_call' && priceUsdCents === null) {
+      return fail(res, 400, 'INVALID_PRICING', '按次定价必须提供大于 0 的 priceUsdCents')
     }
 
     const gate = await authorizeOwner(req, chain, agentId)
@@ -411,10 +428,10 @@ router.put('/:chain/:agentId/pricing', apiKeyAuth, authMiddleware, async (req: R
     // 只更新已有上架记录：没有上架意图就不该有价格（否则市场看不到、也无法调用）。
     const { rows } = await getPool().query(
       `UPDATE agent_listings
-          SET pricing_type = $3, price_wei = $4, updated_at = NOW()
+          SET pricing_type = $3, price_usd_cents = $4, updated_at = NOW()
         WHERE chain = $1 AND agent_id = $2
         RETURNING *`,
-      [chain, agentId, pricingType, priceWei],
+      [chain, agentId, pricingType, priceUsdCents],
     )
     if (rows.length === 0) {
       return fail(res, 404, 'LISTING_NOT_FOUND', '上架记录不存在，请先完成上架再设置价格')
@@ -469,7 +486,7 @@ router.get('/:chain/:agentId', async (req: Request, res: Response) => {
     }
 
     const { rows } = await getPool().query(
-      `SELECT chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, created_at, updated_at
+      `SELECT chain, agent_id, visibility, pricing_type, price_usd_cents, price_wei, payment_link_url, created_at, updated_at
          FROM agent_listings
         WHERE chain = $1 AND agent_id = $2
         LIMIT 1`,
@@ -503,7 +520,7 @@ router.post('/:chain/:agentId/probe', apiKeyAuth, authMiddleware, async (req: Re
     // 068：重探对象只来自 agent_endpoints 的主端点；listing 行仅用于「是否上架过」。
     const primary = primaryEndpointOf(await listAgentEndpoints(chain, agentId))
     const { rows: listingRows } = await pool.query(
-      `SELECT chain, agent_id, visibility, pricing_type, price_wei, payment_link_url, created_at, updated_at
+      `SELECT chain, agent_id, visibility, pricing_type, price_usd_cents, price_wei, payment_link_url, created_at, updated_at
          FROM agent_listings WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
       [chain, agentId],
     )

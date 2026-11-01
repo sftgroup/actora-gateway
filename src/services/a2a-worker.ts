@@ -410,6 +410,10 @@ async function processTask(
                   targetAgentId: targetId,
                   payTo: access.payment.payTo,
                   priceWei: access.payment.priceWei,
+                  token: access.payment.token,
+                  tokenSymbol: access.payment.tokenSymbol,
+                  tokenDecimals: access.payment.tokenDecimals,
+                  priceUsdCents: access.payment.priceUsdCents,
                   refId,
                   ...(spend
                     ? {
@@ -538,13 +542,26 @@ async function processTask(
     // 委派需付款且余额不足 → 顶层任务挂起 awaiting_payment（不失败）。
     // 每层递归都会命中（幂等 UPDATE 顶层记录），子任务负记录标记失败清理。
     if (err instanceof AwaitingPaymentError) {
+      const unit = err.tokenSymbol ?? 'wei'
       await pool.query(
         `UPDATE a2a_task_results SET status = 4, error_message = $2,
            payment_payer = $3, payment_amount_wei = $4, payment_pay_to = $5,
            payment_target_agent_id = $6, payment_ref = $7, payment_pending_since = NOW(),
-           payment_pay_options = $8, processed_at = NULL
+           payment_pay_options = $8, payment_token = $9, payment_price_usd_cents = $10,
+           processed_at = NULL
          WHERE task_id = $1`,
-        [err.rootTaskId, `Awaiting payment: ${err.priceWei} wei to ${err.payTo} for Agent #${err.targetAgentId}`, err.payer, err.priceWei, err.payTo, err.targetAgentId, err.refId, JSON.stringify(err.payOptions)]
+        [
+          err.rootTaskId,
+          `Awaiting payment: ${err.priceWei} ${unit} to ${err.payTo} for Agent #${err.targetAgentId}`,
+          err.payer,
+          err.priceWei,
+          err.payTo,
+          err.targetAgentId,
+          err.refId,
+          JSON.stringify(err.payOptions),
+          err.token ?? null,
+          err.priceUsdCents ?? null,
+        ]
       )
       if (taskId < 0) {
         await pool.query(
@@ -554,11 +571,16 @@ async function processTask(
       }
       emitA2ATaskEvent({
         type: 'status', taskId: err.rootTaskId, status: 4,
-        errorMessage: `Awaiting payment: ${err.priceWei} wei to ${err.payTo} for Agent #${err.targetAgentId}`,
-        payment: { payer: err.payer, payTo: err.payTo, priceWei: err.priceWei, targetAgentId: err.targetAgentId, ref: err.refId, payOptions: err.payOptions },
+        errorMessage: `Awaiting payment: ${err.priceWei} ${unit} to ${err.payTo} for Agent #${err.targetAgentId}`,
+        payment: {
+          payer: err.payer, payTo: err.payTo, priceWei: err.priceWei,
+          targetAgentId: err.targetAgentId, ref: err.refId, payOptions: err.payOptions,
+          ...(err.token ? { token: err.token, tokenSymbol: unit } : {}),
+          ...(err.priceUsdCents !== undefined ? { priceUsdCents: err.priceUsdCents } : {}),
+        },
         ts: Date.now(),
       })
-      console.log(`${'  '.repeat(depth)}[A2A] Task #${err.rootTaskId} awaiting payment (${err.priceWei} wei to ${err.payTo})`)
+      console.log(`${'  '.repeat(depth)}[A2A] Task #${err.rootTaskId} awaiting payment (${err.priceWei} ${unit} to ${err.payTo})`)
       throw err
     }
     await pool.query(

@@ -200,6 +200,8 @@ router.get('/', async (req: Request, res: Response) => {
                 -- 没有上架记录时为 NULL —— 前端据此不渲染「按次 / Free」这类无依据标签。
                 (SELECT l.pricing_type FROM agent_listings l
                   WHERE l.chain = agents.chain AND l.agent_id = agents.id) AS pricing_type,
+                (SELECT l.price_usd_cents FROM agent_listings l
+                  WHERE l.chain = agents.chain AND l.agent_id = agents.id) AS price_usd_cents,
                 (SELECT l.price_wei FROM agent_listings l
                   WHERE l.chain = agents.chain AND l.agent_id = agents.id) AS price_wei
          FROM agents
@@ -414,13 +416,29 @@ router.get('/:id', async (req: Request, res: Response) => {
 
     // 064：AgentSpec 快照 + 可调用端点（护照页 / 前端一次性取全）。
     // 066：声誉三态（unobserved 时前端显示「暂无数据」，不显示 0 分）。
-    const [spec, endpoints, reputation] = await Promise.all([
+    // 082：上架定价（按次单价 = 美元美分），详情页 Hero / 定价区据此展示。
+    const [spec, endpoints, reputation, listing] = await Promise.all([
       getAgentSpec(agentChain, id),
       listAgentEndpoints(agentChain, id),
       getAgentReputation(agentChain, id),
+      pool.query(
+        `SELECT pricing_type, price_usd_cents FROM agent_listings
+          WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
+        [agentChain, id],
+      ).then((r) => r.rows[0] ?? null),
     ])
 
-    res.json({ ...rows[0], subscriptionPlans, spec, endpoints, reputation })
+    res.json({
+      ...rows[0],
+      subscriptionPlans,
+      spec,
+      endpoints,
+      reputation,
+      pricing_type: listing?.pricing_type ?? null,
+      price_usd_cents: listing?.price_usd_cents === null || listing?.price_usd_cents === undefined
+        ? null
+        : Number(listing.price_usd_cents),
+    })
   } catch (err: any) {
     console.error('[agents] detail error:', err.message)
     res.status(500).json({ error: 'Failed to fetch agent' })

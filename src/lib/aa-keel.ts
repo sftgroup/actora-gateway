@@ -311,6 +311,18 @@ export function keelStablecoinDecimals(chain: AaChain): number {
   return Number(loadKeelSdk().KEEL_USDC_DECIMALS[chain])
 }
 
+/** 该链的 USDC（SDK 内置地址表）：按次定价的唯一结算资产。 */
+export function keelUsdcFor(chain: AaChain): { address: string; decimals: number; symbol: 'USDC' } {
+  const sdk = loadKeelSdk()
+  const address = sdk.KEEL_USDC?.[chain]
+  if (!address) throw new Error(`USDC address is not configured for chain "${chain}"`)
+  return {
+    address: String(address).toLowerCase(),
+    decimals: keelStablecoinDecimals(chain),
+    symbol: 'USDC',
+  }
+}
+
 const NONCE_ABI = parseAbi(['function getNonce(address sender, uint256 key) view returns (uint256)'])
 
 /**

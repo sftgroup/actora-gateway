@@ -104,7 +104,8 @@ function setupQuery(opts: QueryOptions = {}) {
             agent_id: params[1],
             visibility: params[2],
             pricing_type: params[3],
-            price_wei: params[4],
+            price_usd_cents: params[4],
+            price_wei: params[5],
             created_at: 't1',
             updated_at: 't2',
           },
@@ -121,7 +122,8 @@ function setupQuery(opts: QueryOptions = {}) {
             agent_id: params[1],
             visibility: 'public',
             pricing_type: params[2],
-            price_wei: params[3],
+            price_usd_cents: params[3],
+            price_wei: null,
             payment_link_url: null,
             created_at: 't1',
             updated_at: 't2',
@@ -136,6 +138,7 @@ function setupQuery(opts: QueryOptions = {}) {
         agent_id: params[1],
         visibility: 'public',
         pricing_type: null,
+        price_usd_cents: null,
         price_wei: null,
         created_at: 't1',
         updated_at: 't2',
@@ -238,8 +241,8 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
       String(sql).includes('INSERT INTO agent_listings'),
     )
     expect(String(insert![0])).not.toContain('status')
-    // 079：新增 payment_link_url（BYO 收款链接），未填时为 null。
-    expect(insert![1]).toEqual(['bsc', 7, 'public', 'free', null, null])
+    // 082：新增 price_usd_cents（按次权威单价）；079：payment_link_url（BYO 收款链接）。
+    expect(insert![1]).toEqual(['bsc', 7, 'public', 'free', null, null, null])
   })
 
   it('探活成功 → 端点 live、tags 落为 declared', async () => {
@@ -283,8 +286,9 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
       7,
       'public',
       'subscription',
+      null, // price_usd_cents：订阅价不走上架行
       '1000000000000000',
-      null,
+      null, // payment_link_url
     ])
 
     // 068：端点写入唯一事实源，状态与探活结果一并落库。
@@ -393,7 +397,7 @@ describe('中心化 Agent（chain=central，负 ID）', () => {
     const insert = queryMock.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO agent_listings'),
     )
-    expect(insert![1]).toEqual(['central', -2, 'public', 'subscription', '1000000000000000000', null])
+    expect(insert![1]).toEqual(['central', -2, 'public', 'subscription', null, '1000000000000000000', null])
   })
 
   it('自托管（填 endpoint）→ 仍强制探活', async () => {
@@ -443,23 +447,39 @@ describe('中心化 Agent（chain=central，负 ID）', () => {
 })
 
 describe('PUT /api/v1/agent-listings/:chain/:agentId/pricing（只改价）', () => {
-  it('按次定价写入成功 → 不探活、不写端点、不改标签', async () => {
+  it('按次定价写入成功（美元美分）→ 不探活、不写端点、不改标签', async () => {
     setupQuery()
 
     const res = await request(app)
       .put('/api/v1/agent-listings/bsc/7/pricing')
-      .send({ pricingType: 'per_call', priceWei: '5000000000000000' })
+      .send({ pricingType: 'per_call', priceUsdCents: 5000 })
 
     expect(res.status).toBe(200)
     expect(res.body.ok).toBe(true)
     expect(res.body.listing.pricing_type).toBe('per_call')
-    expect(res.body.listing.price_wei).toBe('5000000000000000')
+    expect(res.body.listing.price_usd_cents).toBe(5000)
+    // 历史列不再参与计费。
+    expect(res.body.listing.price_wei).toBeNull()
 
     const update = queryMock.mock.calls.find(([sql]) => String(sql).includes('UPDATE agent_listings'))
-    expect(update![1]).toEqual(['bsc', 7, 'per_call', '5000000000000000'])
+    expect(update![1]).toEqual(['bsc', 7, 'per_call', 5000])
     expect(probeMock).not.toHaveBeenCalled()
     expect(upsertEndpointMock).not.toHaveBeenCalled()
     expect(declareTagsMock).not.toHaveBeenCalled()
+  })
+
+  it('中心化 Agent 也可以单独按次定价（chain=central）', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/central/-2/pricing')
+      .send({ pricingType: 'per_call', priceUsdCents: 300 })
+
+    expect(res.status).toBe(200)
+    expect(res.body.listing.price_usd_cents).toBe(300)
+
+    const update = queryMock.mock.calls.find(([sql]) => String(sql).includes('UPDATE agent_listings'))
+    expect(update![1]).toEqual(['central', -2, 'per_call', 300])
   })
 
   it('按次但价格缺失 / 为 0 → 400 INVALID_PRICING', async () => {
@@ -473,20 +493,25 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId/pricing（只改价）', ()
 
     const zero = await request(app)
       .put('/api/v1/agent-listings/bsc/7/pricing')
-      .send({ pricingType: 'per_call', priceWei: '0' })
+      .send({ pricingType: 'per_call', priceUsdCents: 0 })
     expect(zero.status).toBe(400)
     expect(zero.body.error).toBe('INVALID_PRICING')
   })
 
-  it('priceWei 非十进制整数串 → 400 INVALID_PRICING', async () => {
+  it('价格不是整数美分 / 越界 → 400 INVALID_PRICING', async () => {
     setupQuery()
 
-    const res = await request(app)
+    const decimal = await request(app)
       .put('/api/v1/agent-listings/bsc/7/pricing')
-      .send({ pricingType: 'per_call', priceWei: '0.005' })
+      .send({ pricingType: 'per_call', priceUsdCents: 0.5 })
+    expect(decimal.status).toBe(400)
+    expect(decimal.body.error).toBe('INVALID_PRICING')
 
-    expect(res.status).toBe(400)
-    expect(res.body.error).toBe('INVALID_PRICING')
+    const tooHigh = await request(app)
+      .put('/api/v1/agent-listings/bsc/7/pricing')
+      .send({ pricingType: 'per_call', priceUsdCents: 10_000_001 })
+    expect(tooHigh.status).toBe(400)
+    expect(tooHigh.body.error).toBe('INVALID_PRICING')
   })
 
   it('pricingType 非法 → 400 INVALID_PRICING', async () => {
@@ -494,21 +519,10 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId/pricing（只改价）', ()
 
     const res = await request(app)
       .put('/api/v1/agent-listings/bsc/7/pricing')
-      .send({ pricingType: 'per_use', priceWei: '1000' })
+      .send({ pricingType: 'per_use', priceUsdCents: 1000 })
 
     expect(res.status).toBe(400)
     expect(res.body.error).toBe('INVALID_PRICING')
-  })
-
-  it('中心化 Agent → 409 PRICING_UNSUPPORTED（单价单位不同）', async () => {
-    setupQuery()
-
-    const res = await request(app)
-      .put('/api/v1/agent-listings/central/-2/pricing')
-      .send({ pricingType: 'per_call', priceWei: '1000' })
-
-    expect(res.status).toBe(409)
-    expect(res.body.error).toBe('PRICING_UNSUPPORTED')
   })
 
   it('无上架记录 → 404 LISTING_NOT_FOUND', async () => {
@@ -516,7 +530,7 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId/pricing（只改价）', ()
 
     const res = await request(app)
       .put('/api/v1/agent-listings/bsc/7/pricing')
-      .send({ pricingType: 'per_call', priceWei: '1000' })
+      .send({ pricingType: 'per_call', priceUsdCents: 1000 })
 
     expect(res.status).toBe(404)
     expect(res.body.error).toBe('LISTING_NOT_FOUND')
@@ -528,7 +542,7 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId/pricing（只改价）', ()
 
     const res = await request(app)
       .put('/api/v1/agent-listings/bsc/7/pricing')
-      .send({ pricingType: 'per_call', priceWei: '1000' })
+      .send({ pricingType: 'per_call', priceUsdCents: 1000 })
 
     expect(res.status).toBe(403)
     expect(res.body.error).toBe('NOT_OWNER')

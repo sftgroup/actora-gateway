@@ -35,19 +35,41 @@ export class AwaitingPaymentError extends Error {
   payer: string
   targetAgentId: number
   payTo: string
+  /** USDC 最小单位（082 起按次结算资产固定为 USDC）。 */
   priceWei: string
+  token?: string
+  tokenSymbol?: string
+  tokenDecimals?: number
+  priceUsdCents?: number
   refId: string
   /** 可用处理方式：授权 session key（含审批队列）。预付费已下线。 */
   payOptions: { prepay: boolean; sessionKey: boolean; spendPolicy?: SpendPolicyNotice }
 
-  constructor(opts: { rootTaskId: number; payer: string; targetAgentId: number; payTo: string; priceWei: string; refId: string; payOptions?: { prepay: boolean; sessionKey: boolean; spendPolicy?: SpendPolicyNotice } }) {
-    super(`A2A delegation to Agent #${opts.targetAgentId} requires authorization (${opts.priceWei} wei to ${opts.payTo})`)
+  constructor(opts: {
+    rootTaskId: number
+    payer: string
+    targetAgentId: number
+    payTo: string
+    priceWei: string
+    token?: string
+    tokenSymbol?: string
+    tokenDecimals?: number
+    priceUsdCents?: number
+    refId: string
+    payOptions?: { prepay: boolean; sessionKey: boolean; spendPolicy?: SpendPolicyNotice }
+  }) {
+    const unit = opts.tokenSymbol ?? 'wei'
+    super(`A2A delegation to Agent #${opts.targetAgentId} requires authorization (${opts.priceWei} ${unit} to ${opts.payTo})`)
     this.name = 'AwaitingPaymentError'
     this.rootTaskId = opts.rootTaskId
     this.payer = opts.payer
     this.targetAgentId = opts.targetAgentId
     this.payTo = opts.payTo
     this.priceWei = opts.priceWei
+    this.token = opts.token
+    this.tokenSymbol = opts.tokenSymbol
+    this.tokenDecimals = opts.tokenDecimals
+    this.priceUsdCents = opts.priceUsdCents
     this.refId = opts.refId
     this.payOptions = opts.payOptions ?? { prepay: false, sessionKey: true }
   }
@@ -103,6 +125,10 @@ export async function assertTopLevelTaskAccess(
       targetAgentId: agentId,
       payTo: access.payment.payTo,
       priceWei: access.payment.priceWei,
+      token: access.payment.token,
+      tokenSymbol: access.payment.tokenSymbol,
+      tokenDecimals: access.payment.tokenDecimals,
+      priceUsdCents: access.payment.priceUsdCents,
       refId,
       payOptions: {
         prepay: false,

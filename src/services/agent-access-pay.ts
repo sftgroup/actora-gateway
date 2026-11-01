@@ -20,14 +20,28 @@ import { accountLockKey, withAccountLock } from '../lib/account-lock'
 import { canAccessAgent } from './agent-access'
 import { config } from '../config'
 import { paymentsService } from './payments'
-import { priceWei } from './x402'
 import { log } from './chain-data-reader'
 import { type PaymentRail } from './a2a-pay-log'
 import { authorizeSpend, isSpendPolicyEnabled, recordSpendEvent } from './spend-policy'
 import { parseAgentChain } from './agent-chain'
-import { loadSpendSession, payWithSessionKey } from './session-pay'
+import { loadSpendSession, payWithSessionKey, sessionTokenCap } from './session-pay'
 import { resolveAgentPayee } from './agent-payout'
-import { resolvePerCallPriceWei } from './per-call-price'
+import { resolvePerCallUsdCents, usdCentsToTokenUnits } from './per-call-price'
+import { keelUsdcFor } from '../lib/aa-keel'
+
+/** 按次 402 载荷：结算资产固定为 USDC（082 口径）。 */
+export interface PerCallPayment {
+  payTo: string
+  /** USDC 最小单位（沿用旧字段名，兼容既有 402 消费方）。 */
+  priceWei: string
+  /** USDC 合约地址（小写）。 */
+  token: string
+  tokenSymbol: 'USDC'
+  tokenDecimals: number
+  /** 权威单价（美元美分），与计划定价同一单位。 */
+  priceUsdCents: number
+  network?: string
+}
 
 export interface A2AAccessResult {
   allowed: boolean
@@ -37,8 +51,8 @@ export interface A2AAccessResult {
   amountWei: string
   /** 需要付款 / 超限 / 待审批时为 true（前端据此渲染 402 授权或审批引导）。 */
   insufficient?: boolean
-  /** 按次调用的收款方（agent owner）与单价 —— x402 402 challenge 的核心字段。 */
-  payment?: { payTo: string; priceWei: string; network?: string }
+  /** 按次调用的收款方与单价（USDC，见 PerCallPayment）。 */
+  payment?: PerCallPayment
   reason?: string
   /** 花费策略判定码（SpendDecisionCode，或 NO_SESSION_AUTH）。 */
   spendCode?: string
@@ -97,7 +111,7 @@ export async function canAccessAgentOrPay(
   }
   if (entitled) return { allowed: true, mode: 'subscription', amountWei: '0' }
 
-  // 2. 解析 402 challenge 的价格与收款方。
+  // 2. 解析 402 challenge 的价格与收款方（082：单价 = 美元美分，结算 = USDC）。
   //    收款方 = agents.payout_address（**直达开发者**，平台不代收）。未配置则
   //    不生成 402 —— 宁可拒绝，也不把钱收进平台账户再二次出金。自营（负 ID）
   //    agent 例外：收款进平台自己的钱包（卖自家产品的收入）。
@@ -105,10 +119,26 @@ export async function canAccessAgentOrPay(
   const chain = parseAgentChain(rawChain)
   if (!chain) return denied(`不支持的结算链：${rawChain}`)
 
-  // 单价：开发者在上架记录里声明的按次价优先（链上 Agent），否则用平台全局单价。
-  const declaredPrice = await resolvePerCallPriceWei(agentId, chain)
-  const price = declaredPrice ?? priceWei()
-  if (price <= 0n) return denied('按次单价未配置')
+  // 单价只认开发者定价：没有美元按次价 = 不开放按次调用（无全局兜底）。
+  const priceUsdCents = await resolvePerCallUsdCents(agentId, chain)
+  if (priceUsdCents === null) {
+    return {
+      allowed: false,
+      mode: 'denied',
+      amountWei: '0',
+      reason: `Agent #${agentId} 未设置按次价（需开发者按 USDC 定价）`,
+      spendCode: 'PER_CALL_PRICE_NOT_CONFIGURED',
+    }
+  }
+
+  let usdc: { address: string; decimals: number; symbol: 'USDC' }
+  try {
+    usdc = keelUsdcFor(chain)
+  } catch (err) {
+    log.warn(`canAccessAgentOrPay: USDC not configured on ${chain}: ${(err as Error).message}`)
+    return denied(`链 ${chain} 未配置 USDC 结算资产`)
+  }
+  const amount = usdCentsToTokenUnits(priceUsdCents, usdc.decimals)
 
   const payout = await resolveAgentPayee(agentId, chain)
   if (!payout) {
@@ -122,7 +152,14 @@ export async function canAccessAgentOrPay(
   }
   const payee = payout.payTo
 
-  const payment = { payTo: payee, priceWei: price.toString() }
+  const payment: PerCallPayment = {
+    payTo: payee,
+    priceWei: amount.toString(),
+    token: usdc.address,
+    tokenSymbol: usdc.symbol,
+    tokenDecimals: usdc.decimals,
+    priceUsdCents,
+  }
 
   // 3. 幂等：同一 ref 已付过 → 放行（不再签第二笔）。
   const refId = String(opts?.refId ?? `a2a:${randomUUID()}`)
@@ -160,13 +197,32 @@ export async function canAccessAgentOrPay(
       }
     }
 
+    // 4.2 session 的链上权限必须覆盖 USDC transfer（tokenCap），否则链上校验必拒。
+    //     先自查可给出可操作的错误码，避免走到链上才以「凭证未确认」失败。
+    const tokenCap = sessionTokenCap(session.policy, usdc.address)
+    if (tokenCap === null) {
+      return {
+        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
+        reason: '当前 session 未授权 USDC 按次支付，请重新授权（tokenCaps 需包含 USDC）',
+        spendCode: 'PER_CALL_TOKEN_NOT_AUTHORIZED',
+      }
+    }
+    if (amount > tokenCap) {
+      return {
+        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
+        reason: `本次 ${usdc.symbol} 金额超过会话授权上限（${tokenCap.toString()}）`,
+        spendCode: 'PER_CALL_TOKEN_CAP_EXCEEDED',
+      }
+    }
+
     // 5. 策略前置校验（网关侧；链上 session 权限仍是最终硬约束）。
     let gate
     try {
       gate = await authorizeSpend(sub, {
         chain,
         target: payee,
-        amountWei: price.toString(),
+        amountWei: amount.toString(),
+        token: usdc.address,
         refId,
         targetAgentId: agentId,
         rail: 'sessionKey',
@@ -184,10 +240,17 @@ export async function canAccessAgentOrPay(
       }
     }
 
-    // 6. 凭证：session key 签一笔转账 → 上链 verify（收据成功才算数）。
+    // 6. 凭证：session key 签一笔 USDC transfer → 上链 verify（收据成功才算数）。
     let paid
     try {
-      paid = await payWithSessionKey({ subscriber: sub, chain, payee, amount: price, session })
+      paid = await payWithSessionKey({
+        subscriber: sub,
+        chain,
+        payee,
+        amount,
+        token: usdc.address,
+        session,
+      })
     } catch (err) {
       log.warn(`A2A pay-per-call payment failed: sub=${sub} agent=${agentId}: ${(err as Error).message}`)
       return {
@@ -198,17 +261,18 @@ export async function canAccessAgentOrPay(
 
     // 7. 审计流水（按 ref / tx 幂等）。
     await getPool().query(
-      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id, rail)
-       VALUES ($1, $2, $3, $4, $5)
+      `INSERT INTO a2a_pay_log (payer, agent_id, amount_wei, ref_id, rail, token)
+       VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (payer, agent_id, ref_id) DO NOTHING`,
-      [sub, agentId, price.toString(), refId, rail],
+      [sub, agentId, amount.toString(), refId, rail, usdc.address],
     ).catch((err) => log.warn(`canAccessAgentOrPay: a2a_pay_log insert failed: ${(err as Error).message}`))
 
     await recordSpendEvent({
       subscriber: sub,
       chain,
       target: payee,
-      amountWei: price.toString(),
+      amountWei: amount.toString(),
+      token: usdc.address,
       rail: 'sessionKey',
       refId,
       txHash: paid.txHash,
@@ -216,13 +280,14 @@ export async function canAccessAgentOrPay(
     }).catch((err) => log.warn(`canAccessAgentOrPay: spend event failed: ${(err as Error).message}`))
 
     log.info(
-      `A2A pay-per-call paid: sub=${sub} agent=${agentId} payee=${payee} amount=${price.toString()} wei ` +
-        `(ref=${refId}, tx=${paid.txHash ?? paid.userOpHash}, code=${gate.code})`,
+      `A2A pay-per-call paid: sub=${sub} agent=${agentId} payee=${payee} amount=${amount.toString()} ` +
+        `${usdc.symbol} ($${(priceUsdCents / 100).toFixed(2)}, ref=${refId}, ` +
+        `tx=${paid.txHash ?? paid.userOpHash}, code=${gate.code})`,
     )
     return {
       allowed: true,
       mode: 'pay-per-call',
-      amountWei: price.toString(),
+      amountWei: amount.toString(),
       payment,
       credential: { txHash: paid.txHash, userOpHash: paid.userOpHash },
     }

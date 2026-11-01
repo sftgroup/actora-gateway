@@ -14,7 +14,13 @@ import type { PaymentRail } from './a2a-pay-log'
 export interface A2ATaskPaymentInfo {
   payer: string
   payTo: string
+  /** USDC 最小单位（082 起按次结算资产固定为 USDC）。 */
   priceWei: string
+  /** USDC 合约地址（小写）。 */
+  token?: string
+  tokenSymbol?: string
+  /** 权威单价（美元美分），前端可直接展示美元金额。 */
+  priceUsdCents?: number
   targetAgentId: number
   ref: string
   /** AItrader REQ-2：任务挂起时可用的付款选项，供前端渲染支付引导。 */
@@ -31,6 +37,8 @@ export interface A2APaymentLogInfo {
   payer: string
   agentId: number
   amountWei: string
+  /** 结算代币合约地址；null = 原生币（历史记录）。 */
+  token?: string | null
   refId: string
   /** 实际支付方式：'x402'（预存 ledger）| 'sessionKey'；历史记录为 null。 */
   rail?: PaymentRail | null
