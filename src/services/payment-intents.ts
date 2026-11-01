@@ -21,6 +21,7 @@ import { chainDataReader } from './chain-data-reader'
 import { resolveAgentPayee } from './agent-payout'
 import { verifyNativePaymentTo } from './x402-direct'
 import { createCheckoutSession, stripeConfigured, weiToCents } from './stripe'
+import { getPlanUsdCents } from './plan-usd-prices'
 import { nativeUsdPrice } from './payout'
 import { config } from '../config'
 import { getPool } from '../lib/db'
@@ -92,18 +93,24 @@ export type CreatePaymentIntentResult =
 const STRIPE_MIN_CENTS = 50
 
 /**
- * 法币定价（服务端唯一口径）：计划价（wei）→ 美分。**不使用客户端传来的金额**。
- * - 中心化 Agent（负 ID）：`central_plans.price_wei`，按 `FIAT_TOKEN_USD_PRICE` 折算
- * - 链上 Agent：`subscription_plans.price`，按该链原生币美元价折算
- * @returns null = 计划不存在；0 = 免费计划；定价汇率未配置 → 503（宁可不收，不猜汇率）
+ * 法币定价（服务端唯一口径）。**不使用客户端传来的金额**。
+ *
+ * 定价基准自 2026-11-01 起是**美元**：
+ *   1. 计划有 `plan_usd_prices` 记录 → 直接收该美元价（价格稳定，不随行情漂移）；
+ *   2. 没有 → 回退旧口径（wei × 汇率）：中心化用 `FIAT_TOKEN_USD_PRICE`，
+ *      链上用该链原生币美元价 `PAYOUT_USD_PRICE_<CHAIN>`。
+ * @returns null = 计划不存在；0 = 免费计划；缺汇率且无美元价 → 503（宁可不收，不猜汇率）
  */
 export async function resolveFiatAmountCents(agentId: number, planId: number, chain: ChainKey): Promise<number | null> {
+  const usdCents = await getPlanUsdCents(String(chain), agentId, planId)
+
   if (agentId < 0) {
     const { rows } = await getPool().query(
       `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
       [planId, agentId]
     )
     if (!rows.length) return null
+    if (usdCents !== null) return usdCents
     const cents = weiToCents(BigInt(String(rows[0].price_wei)), config.fiatTokenUsdPrice)
     // 计划存在但汇率没配：是「服务不可用」，不能退化成 404（会误导成计划不存在）。
     if (cents === null) {
@@ -111,6 +118,7 @@ export async function resolveFiatAmountCents(agentId: number, planId: number, ch
     }
     return cents
   }
+
   let priceWei: bigint
   try {
     const plan = await chainDataReader.getPlan(chain as GatewayChainKey, planId)
@@ -118,6 +126,7 @@ export async function resolveFiatAmountCents(agentId: number, planId: number, ch
   } catch {
     return null
   }
+  if (usdCents !== null) return usdCents
   const cents = weiToCents(priceWei, nativeUsdPrice(String(chain)))
   if (cents === null) {
     throw new PaymentIntentError(

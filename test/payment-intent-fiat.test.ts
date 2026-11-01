@@ -57,7 +57,8 @@ async function expectStatus(fn: () => Promise<unknown>, status: number, pattern?
 }
 
 beforeEach(() => {
-  queryMock.mockReset()
+  // 默认：没有美元定价（plan_usd_prices 空）→ 走汇率折算，覆盖旧行为。
+  queryMock.mockReset().mockResolvedValue({ rows: [] })
   stripeConfiguredMock.mockReset().mockReturnValue(true)
   createSessionMock.mockReset().mockResolvedValue({ sessionId: 'cs_1', url: 'https://checkout.stripe.com/x' })
   getPlanMock.mockReset()
@@ -139,5 +140,60 @@ describe('createPaymentIntent / method=fiat', () => {
   it('链上计划读不到 → 404', async () => {
     getPlanMock.mockRejectedValue(new Error('revert'))
     await expectStatus(() => createPaymentIntent({ ...BASE, agentId: 42 }), 404)
+  })
+})
+
+// 081：定价基准 = 美元 —— plan_usd_prices 有记录时直接按美元实收。
+describe('美元定价优先（081）', () => {
+  /** plan_usd_prices 返回美元价，其余查询返回计划行。 */
+  function withUsdPrice(usdCents: number, centralPriceWei = String(10n ** 19n)) {
+    queryMock.mockImplementation((sql: string) => {
+      if (sql.includes('plan_usd_prices')) return Promise.resolve({ rows: [{ price_usd_cents: usdCents }] })
+      return Promise.resolve({ rows: [{ price_wei: centralPriceWei }] })
+    })
+  }
+
+  it('中心化：有美元价即使汇率未配置也照常收款（不再 503）', async () => {
+    withUsdPrice(990)
+    const cfg = (await import('../src/config')).config as { fiatTokenUsdPrice: number }
+    cfg.fiatTokenUsdPrice = 0
+    try {
+      expect(await resolveFiatAmountCents(-5, 3, 'bsc')).toBe(990)
+    } finally {
+      cfg.fiatTokenUsdPrice = 1
+    }
+  })
+
+  it('中心化：下单金额取存储的美元价（忽略 wei 折算结果）', async () => {
+    withUsdPrice(990)
+    await createPaymentIntent({ ...BASE, period: 'month' })
+    expect(createSessionMock.mock.calls[0][0]).toMatchObject({ amountCents: 990 })
+  })
+
+  it('链上：有美元价时优先于汇率折算', async () => {
+    withUsdPrice(1500)
+    getPlanMock.mockResolvedValue({ price: 10n ** 18n })
+    nativeUsdPriceMock.mockReturnValue(3000) // 折算会是 300000
+    expect(await resolveFiatAmountCents(42, 7, 'bsc')).toBe(1500)
+  })
+
+  it('链上：无美元价仍按汇率折算（行为不回归）', async () => {
+    queryMock.mockResolvedValue({ rows: [] })
+    getPlanMock.mockResolvedValue({ price: 10n ** 18n })
+    nativeUsdPriceMock.mockReturnValue(3000)
+    expect(await resolveFiatAmountCents(42, 7, 'bsc')).toBe(300000)
+  })
+
+  it('美元价 0 = 免费计划（上游 409，不建卡单）', async () => {
+    withUsdPrice(0)
+    await expectStatus(() => createPaymentIntent(BASE), 409, /free/)
+  })
+
+  it('美元价存在但计划已删除 → 仍 404（不留悬空定价）', async () => {
+    queryMock.mockImplementation((sql: string) => {
+      if (sql.includes('plan_usd_prices')) return Promise.resolve({ rows: [{ price_usd_cents: 990 }] })
+      return Promise.resolve({ rows: [] })
+    })
+    await expectStatus(() => createPaymentIntent(BASE), 404)
   })
 })

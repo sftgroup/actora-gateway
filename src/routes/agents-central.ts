@@ -20,7 +20,9 @@
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { config } from '../config'
 import { syncAgentSpecFromAgent } from '../services/agent-spec'
+import { isValidUsdCents, MAX_USD_CENTS, setPlanUsdCents, usdCentsToWei } from '../services/plan-usd-prices'
 
 const router = Router()
 
@@ -199,20 +201,32 @@ router.get('/mine', async (req: Request, res: Response) => {
       [tenant.walletAddress]
     )
     if (rows.length > 0) {
+      const agentIds = rows.map((r: { id: number }) => r.id)
       // 附带订阅计划（一次查询，避免 N+1）
-      const { rows: planRows } = await getPool().query(
-        `SELECT agent_id, id, price_wei, period, active
-         FROM central_plans
-         WHERE agent_id = ANY($1::int[]) AND active = true
-         ORDER BY id ASC`,
-        [rows.map((r: { id: number }) => r.id)]
-      )
+      const [{ rows: planRows }, { rows: usdRows }] = await Promise.all([
+        getPool().query(
+          `SELECT agent_id, id, price_wei, period, active
+           FROM central_plans
+           WHERE agent_id = ANY($1::int[]) AND active = true
+           ORDER BY id ASC`,
+          [agentIds]
+        ),
+        // 081：美元定价（权威价），一次查回所有计划的美元价。
+        getPool().query(
+          `SELECT agent_id, plan_id, price_usd_cents FROM plan_usd_prices
+            WHERE chain = 'central' AND agent_id = ANY($1::int[])`,
+          [agentIds]
+        ),
+      ])
+      const usdByPlan = new Map<string, number>()
+      for (const u of usdRows) usdByPlan.set(`${u.agent_id}:${u.plan_id}`, Number(u.price_usd_cents))
       const plansByAgent = new Map<number, Array<Record<string, unknown>>>()
       for (const p of planRows) {
         if (!plansByAgent.has(p.agent_id)) plansByAgent.set(p.agent_id, [])
         plansByAgent.get(p.agent_id)!.push({
           planId: Number(p.id),
           price: String(p.price_wei),
+          priceUsdCents: usdByPlan.get(`${p.agent_id}:${p.id}`) ?? null,
           period: p.period,
           payToken: 'native',
           isActive: p.active,
@@ -286,27 +300,55 @@ router.delete('/:id', async (req: Request, res: Response) => {
 })
 
 // POST /api/v1/agents/central/:id/plans — 添加订阅计划
+// 定价基准 = 美元：优先接受 `priceUsdCents`（美分整数），并据此重算内部 wei 价；
+// 仍接受旧的 `priceWei`（历史客户端），但新代码应以美元定价。
 router.post('/:id/plans', async (req: Request, res: Response) => {
   try {
     const agentId = Number(req.params.id)
     if (!(await ensureOwnCentralAgent(req, res, agentId))) return
-    const { priceWei, period } = req.body || {}
-    if (!priceWei || Number(priceWei) <= 0) {
-      res.status(400).json({ error: 'priceWei (positive integer string) is required' })
-      return
-    }
+    const { priceWei, priceUsdCents, period } = req.body || {}
     const p = String(period || 'month').toLowerCase()
     if (!PERIODS.has(p)) {
       res.status(400).json({ error: `period must be one of: ${[...PERIODS].join(', ')}` })
       return
     }
+    const usdCents = priceUsdCents === undefined || priceUsdCents === null ? null : Number(priceUsdCents)
+    if (usdCents !== null && !isValidUsdCents(usdCents)) {
+      res.status(400).json({ error: `priceUsdCents 必须是 0 ~ ${MAX_USD_CENTS} 的整数（单位：美分）` })
+      return
+    }
+    if (usdCents === null && (!priceWei || Number(priceWei) <= 0)) {
+      res.status(400).json({ error: 'priceUsdCents (integer cents) or priceWei (positive integer string) is required' })
+      return
+    }
+
+    // 美元定价时把内部 wei 价派生出来（x402 / AA 通道按 wei 收，必须同一口径）。
+    let wei = String(priceWei)
+    if (usdCents !== null) {
+      const derived = usdCentsToWei(usdCents, config.fiatTokenUsdPrice)
+      if (derived === null) {
+        res.status(503).json({ error: 'FIAT_TOKEN_USD_PRICE 未配置，无法把美元价换算成内部计价单位' })
+        return
+      }
+      wei = String(derived)
+    }
+
     const { rows } = await getPool().query(
       `INSERT INTO central_plans (agent_id, price_wei, period, active)
        VALUES ($1, $2, $3, true)
        RETURNING id, agent_id, price_wei, period, active`,
-      [agentId, String(priceWei), p]
+      [agentId, wei, p]
     )
-    res.status(201).json({ plan: rows[0] })
+    if (usdCents !== null) {
+      await setPlanUsdCents({
+        chain: 'central',
+        agentId,
+        planId: Number(rows[0].id),
+        priceUsdCents: usdCents,
+        updatedBy: req.tenant?.walletAddress ?? null,
+      })
+    }
+    res.status(201).json({ plan: { ...rows[0], price_usd_cents: usdCents } })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }

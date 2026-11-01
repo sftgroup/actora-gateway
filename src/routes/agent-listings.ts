@@ -49,12 +49,12 @@ type ListingChain = 'bsc' | 'ethereum' | 'base' | 'central'
 const LISTING_CHAINS: readonly ListingChain[] = ['bsc', 'ethereum', 'base', 'central']
 const CHAIN_LABEL = 'bsc / ethereum / base / central'
 
-function parseListingChain(value: unknown): ListingChain | null {
+export function parseListingChain(value: unknown): ListingChain | null {
   const raw = String(value ?? '').trim().toLowerCase()
   return (LISTING_CHAINS as readonly string[]).includes(raw) ? (raw as ListingChain) : null
 }
 
-function parseListingAgentId(chain: ListingChain, value: unknown): number | null {
+export function parseListingAgentId(chain: ListingChain, value: unknown): number | null {
   if (chain !== 'central') return parseAgentId(value)
   const raw = String(value ?? '').trim()
   if (!/^-\d+$/.test(raw)) return null
@@ -117,7 +117,7 @@ function requester(req: Request): { address: string | null; tenantId: string | n
   }
 }
 
-type OwnerGate =
+export type OwnerGate =
   | { ok: true; address: string; central: boolean }
   | { ok: false; status: number; code: string; message: string }
 
@@ -131,7 +131,7 @@ type OwnerGate =
  *     - 软下架（is_active=false）的 Agent 不允许上架；
  *     - 不做任何链上读取，也不要求 agentWallet。
  */
-async function authorizeOwner(req: Request, chain: ListingChain, agentId: number): Promise<OwnerGate> {
+export async function authorizeOwner(req: Request, chain: ListingChain, agentId: number): Promise<OwnerGate> {
   const pool = getPool()
   const { address } = requester(req)
 

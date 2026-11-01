@@ -11,6 +11,7 @@ import { ZERO_ADDRESS } from '../lib/constants'
 import { getPool } from '../lib/db'
 import { getAgentSpec, listAgentEndpoints } from '../services/agent-spec'
 import { getAgentReputation, listAgentReputations } from '../services/reputation-buckets'
+import { listPlanUsdCents } from '../services/plan-usd-prices'
 
 const router = Router()
 
@@ -402,6 +403,14 @@ router.get('/:id', async (req: Request, res: Response) => {
         creator: p.creator,
       }))
     }
+
+    // 081：计划定价以美元为权威值。一次查回该 Agent 全部计划的美元价并回填，
+    // 前端优先展示美元；null 表示尚未按美元定价（法币下单时按汇率折算）。
+    const usdPrices = await listPlanUsdCents(agentChain, id)
+    subscriptionPlans = subscriptionPlans.map((p) => ({
+      ...p,
+      priceUsdCents: usdPrices.get(Number(p.planId)) ?? null,
+    }))
 
     // 064：AgentSpec 快照 + 可调用端点（护照页 / 前端一次性取全）。
     // 066：声誉三态（unobserved 时前端显示「暂无数据」，不显示 0 分）。

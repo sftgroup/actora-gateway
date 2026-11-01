@@ -19,6 +19,7 @@ import mcpRouter from './routes/mcp'
 import agentsRouter from './routes/agents'
 import agentPayoutRouter from './routes/agent-payout'
 import agentPublishRouter from './routes/agent-publish'
+import planPricesRouter from './routes/plan-prices'
 import chainRouter from './routes/chain'
 import channelRouter from './routes/channel'
 import fiatRouter from './routes/fiat'
@@ -155,6 +156,10 @@ app.use('/api/v1/agents/payload-keys', apiKeyAuth, authMiddleware, agentPayloadK
 app.use('/api/v1/agents', agentPayoutRouter)
 // 075：一源多发 —— 发布计划公开可读（只含描述与端点，不含密钥）。
 app.use('/api/v1/agents', agentPublishRouter)
+
+// 081：订阅计划的美元定价（`/:chain/:agentId/plans/:planId/price`）。四段路径，
+// 同样先于公共 agentsRouter 挂载，避免被 /:id 系列规则抢先匹配。
+app.use('/api/v1/agents', planPricesRouter)
 
 app.use('/api/v1/agents', agentsRouter)
 
