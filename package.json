@@ -15,7 +15,7 @@
     "receipts:resign": "tsx scripts/resign-receipts.ts"
   },
   "dependencies": {
-    "@actora/sdk": "^0.23.1",
+    "@actora/sdk": "^0.23.2",
     "@keelcodes/payments": "^0.3.1",
     "@keelcodes/sdk": "^2.7.1",
     "cors": "^2.8.5",
