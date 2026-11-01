@@ -732,7 +732,10 @@ export function startAgentSyncWatchers(): void {
         if (!ok) console.warn(`[agent-indexer] sync returned nothing for #${agentId} on ${chain}`)
       },
       // 游标持久化：重启后从上次扫到的块续扫，不再丢弃停机窗口内的 Transfer。
-      cursor: { name: AGENT_TRANSFER_CURSOR, chain, fromBlock: CHAINS[chain].identitySyncFromBlock },
+      // 首次运行（无游标）从链头开始而不是 `identitySyncFromBlock`：那是全量同步的
+      // 起点，BSC 上意味着 160 万块、800 次 getLogs，会和 agent-discovery / 订阅
+      // 轮询抢 60 rpm 的公共 RPC。历史归属由启动时的 reconcileAllAgentOwners 兜底。
+      cursor: { name: AGENT_TRANSFER_CURSOR, chain, fromBlock: 0 },
     })
 
     console.log(`[agent-indexer] Event-driven sync watcher started for ${chain}`)
