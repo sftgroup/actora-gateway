@@ -235,9 +235,15 @@ export const config = {
   publicRpcLimitBase: parseInt(process.env.PUBLIC_RPC_LIMIT_BASE || '40', 10),
   publicRpcLimitSepolia: parseInt(process.env.PUBLIC_RPC_LIMIT_SEPOLIA || '60', 10),
 
-  // ── Fiat subscriptions (A1) ──────────────────────────────────────────────
-  // 2026-10-20：@0xinfrax/payments 0.3.0 移除 Stripe rail，故 STRIPE_* 不再读取；
-  // 仅保留 FIAT_TOKEN_USD_PRICE 供历史收益换算（usdToWei）。
+  // ── Fiat subscriptions (A1 / 法币订阅) ───────────────────────────────────
+  // 2026-11-01：Stripe rail 已在本仓重新接回（services/stripe.ts），三条 env：
+  //   STRIPE_SECRET_KEY     创建 Checkout Session（缺失 → 前端法币入口置灰）
+  //   STRIPE_WEBHOOK_SECRET 验签（缺失 → POST /payments/webhook 返回 503）
+  //   STRIPE_API_BASE       默认 https://api.stripe.com/v1（测试可指向 mock）
+  stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
+  stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
+  stripeApiBase: (process.env.STRIPE_API_BASE || 'https://api.stripe.com/v1').replace(/\/$/, ''),
+  // 历史收益换算（usdToWei）；中心化 Agent 的计划价无链上原生币，法币定价时用它兜底。
   fiatTokenUsdPrice: parseFloat(process.env.FIAT_TOKEN_USD_PRICE || '1'),
 
   // ── Fiat payout settlement（平台代收 → 链上代付）──────────────────────────

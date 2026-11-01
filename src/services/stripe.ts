@@ -1,0 +1,158 @@
+// ---------------------------------------------------------------------------
+// Actora Gateway — Stripe Checkout / webhook（法币订阅轨）
+// ---------------------------------------------------------------------------
+// 2026-10-20 的 payments 0.3.0 移除了内置 Stripe rail，法币订阅随之下线；
+// 2026-11-01 按产品要求重新接回，但**不引入第三方 SDK**：只用 Stripe REST +
+// 官方 webhook 签名方案（`t=…,v1=…` 的 HMAC-SHA256），便于测试与审计。
+//
+// 职责边界：
+//   - 本文件只做协议层（创建 Checkout Session、验签、解析事件）
+//   - 业务落账（fiat_subscriptions / fiat_payouts）在 payments-bridge
+//   - 定价在 payment-intents（服务端按计划价折算美分，绝不信任客户端金额）
+// ---------------------------------------------------------------------------
+
+import { createHmac, timingSafeEqual } from 'crypto'
+import { config } from '../config'
+import { log } from './chain-data-reader'
+
+/** 法币轨是否可用：只要求 secret key；webhook secret 缺失时能收款但无法激活，故另判。 */
+export function stripeConfigured(): boolean {
+  return Boolean(config.stripeSecretKey)
+}
+
+/** webhook 是否可验签（缺 secret 时端点返回 503，避免伪造事件落账）。 */
+export function stripeWebhookConfigured(): boolean {
+  return Boolean(config.stripeWebhookSecret)
+}
+
+export interface CheckoutSessionInput {
+  amountCents: number
+  currency: string
+  /** day | week | month | year（Stripe recurring interval 同名字段）。 */
+  period: string
+  subscriber: string
+  agentId: number
+  planId: number
+  chain: string
+  successUrl?: string
+  cancelUrl?: string
+}
+
+export interface CheckoutSessionResult {
+  sessionId: string
+  url: string
+}
+
+/** 周期归一化：Stripe 只认 day / week / month / year。 */
+export function normalizeInterval(period: string): { interval: string; intervalCount: number } {
+  const p = String(period ?? '').toLowerCase()
+  if (p === 'quarter') return { interval: 'month', intervalCount: 3 }
+  if (p === 'day' || p === 'week' || p === 'month' || p === 'year') return { interval: p, intervalCount: 1 }
+  return { interval: 'month', intervalCount: 1 }
+}
+
+/**
+ * 创建订阅型 Checkout Session（内联 price_data，免先在 Dashboard 建价格）。
+ * 所有业务标识都进 metadata：webhook 直接据此落账，不解析客户端提供的任何字段。
+ */
+export async function createCheckoutSession(input: CheckoutSessionInput): Promise<CheckoutSessionResult> {
+  const { interval, intervalCount } = normalizeInterval(input.period)
+  const body = new URLSearchParams()
+  body.set('mode', 'subscription')
+  body.set('client_reference_id', `${input.subscriber}|${input.agentId}|${input.planId}|${input.chain}`)
+  body.set('line_items[0][quantity]', '1')
+  body.set('line_items[0][price_data][currency]', input.currency.toLowerCase())
+  body.set('line_items[0][price_data][unit_amount]', String(input.amountCents))
+  body.set('line_items[0][price_data][recurring][interval]', interval)
+  body.set('line_items[0][price_data][recurring][interval_count]', String(intervalCount))
+  body.set('line_items[0][price_data][product_data][name]', `Agent #${input.agentId} subscription`)
+  const metadata: Record<string, string> = {
+    subscriber: input.subscriber,
+    agent_id: String(input.agentId),
+    plan_id: String(input.planId),
+    chain: input.chain,
+    period: input.period,
+  }
+  for (const [k, v] of Object.entries(metadata)) {
+    body.set(`metadata[${k}]`, v)
+    // 转发到 Subscription 对象：invoice.* / customer.subscription.* 事件也能读到归属。
+    body.set(`subscription_data[metadata][${k}]`, v)
+  }
+  if (input.successUrl) body.set('success_url', input.successUrl)
+  if (input.cancelUrl) body.set('cancel_url', input.cancelUrl)
+
+  const resp = await fetch(`${config.stripeApiBase}/checkout/sessions`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${config.stripeSecretKey}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body,
+  })
+  const data = (await resp.json().catch(() => ({}))) as { id?: string; url?: string; error?: { message?: string } }
+  if (!resp.ok || !data.id || !data.url) {
+    log.error(`stripe checkout failed (${resp.status}): ${JSON.stringify(data).slice(0, 300)}`)
+    throw new Error(`Stripe checkout failed (${resp.status}): ${data.error?.message ?? 'no session url'}`)
+  }
+  log.info(`stripe checkout session created: ${data.id} (agent=${input.agentId}, plan=${input.planId}, cents=${input.amountCents})`)
+  return { sessionId: data.id, url: data.url }
+}
+
+/**
+ * Stripe webhook 验签：`Stripe-Signature: t=<unix>,v1=<hex>`，签名内容为
+ * `${t}.${rawBody}` 的 HMAC-SHA256。比较用定长安全比较，避免时序侧信道。
+ */
+export function verifyWebhookSignature(
+  rawBody: string,
+  signatureHeader: string,
+  secret: string = config.stripeWebhookSecret,
+  toleranceSeconds = 300,
+): boolean {
+  if (!secret || !signatureHeader) return false
+  const parts: Record<string, string> = {}
+  for (const pair of signatureHeader.split(',')) {
+    const idx = pair.indexOf('=')
+    if (idx > 0) parts[pair.slice(0, idx).trim()] = pair.slice(idx + 1).trim()
+  }
+  const timestamp = parts.t
+  const signature = (parts.v1 ?? '').toLowerCase()
+  if (!timestamp || !signature) return false
+  // 重放保护：时间戳超出容忍窗口直接拒绝（与 Stripe 官方 SDK 默认一致）。
+  const age = Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp))
+  if (!Number.isFinite(age) || age > toleranceSeconds) return false
+  const expected = createHmac('sha256', secret).update(`${timestamp}.${rawBody}`).digest('hex')
+  const a = Buffer.from(expected, 'utf8')
+  const b = Buffer.from(signature, 'utf8')
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+export interface StripeEvent {
+  id: string
+  type: string
+  object: Record<string, any>
+}
+
+/** 解析事件体；非法 JSON 抛错（由路由映射成 400）。 */
+export function parseStripeEvent(rawBody: string): StripeEvent {
+  const parsed = JSON.parse(rawBody) as { id?: string; type?: string; data?: { object?: Record<string, any> } }
+  return {
+    id: String(parsed.id ?? ''),
+    type: String(parsed.type ?? ''),
+    object: parsed.data?.object ?? {},
+  }
+}
+
+/**
+ * 计划价（wei）→ 美分，向上取整（Stripe 的最小计价单位是分）。
+ * `usdPerToken` 为该链原生币美元价；未配置（<=0）返回 null —— 宁可不收款，
+ * 也不能按错误汇率定价。
+ */
+export function weiToCents(priceWei: bigint, usdPerToken: number): number | null {
+  if (!Number.isFinite(usdPerToken) || usdPerToken <= 0) return null
+  if (priceWei <= 0n) return 0
+  const priceMicro = BigInt(Math.round(usdPerToken * 1e6))
+  const numerator = priceWei * priceMicro * 100n
+  const denominator = 10n ** 18n * 10n ** 6n
+  const cents = (numerator + denominator - 1n) / denominator
+  return Number(cents)
+}

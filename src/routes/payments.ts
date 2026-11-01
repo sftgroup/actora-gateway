@@ -31,6 +31,8 @@ import { getPool } from '../lib/db'
 import { log } from '../services/chain-data-reader'
 import { CHAINS, PAYMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
 import { accessComposer } from '../services/payments-bridge'
+import { parseStripeEvent, stripeConfigured, stripeWebhookConfigured, verifyWebhookSignature } from '../services/stripe'
+import { handleStripeEvent } from '../services/fiat-webhook'
 import type { ChainKey } from '@keelcodes/payments'
 
 const router = Router()
@@ -175,6 +177,39 @@ router.post('/', async (req: Request, res: Response, next) => {
   }
 })
 
+// POST /api/v1/payments/webhook — Stripe 事件（法币订阅）
+// 验签用原始字节（express.json 的 verify 钩子已挂到 req.rawBody）；
+// 无 webhook secret 时直接 503，避免伪造事件落账。
+router.post('/webhook', async (req: Request, res: Response, next) => {
+  try {
+    if (!stripeWebhookConfigured()) {
+      res.status(503).json({ error: 'Fiat webhook is not configured (STRIPE_WEBHOOK_SECRET missing)' })
+      return
+    }
+    const signature = req.headers['stripe-signature']
+    const rawBody: Buffer | undefined = (req as any).rawBody
+    if (!signature || !rawBody) {
+      res.status(400).json({ error: 'Invalid signature' })
+      return
+    }
+    if (!verifyWebhookSignature(rawBody.toString('utf8'), String(signature))) {
+      res.status(400).json({ error: 'Invalid signature' })
+      return
+    }
+    const event = parseStripeEvent(rawBody.toString('utf8'))
+    await handleStripeEvent(event)
+    res.json({ received: true })
+  } catch (err) {
+    // 验签通过后的业务异常一律 500（让 Stripe 重投），JSON 解析失败按 400。
+    if (err instanceof SyntaxError) {
+      res.status(400).json({ error: 'Invalid payload' })
+      return
+    }
+    log.error(`payments webhook failed: ${(err as Error).message}`)
+    next(err)
+  }
+})
+
 // POST /api/v1/payments/verify — verify an on-chain payment tx and credit balance
 // body: { txHash, chain? }
 router.post('/verify', async (req: Request, res: Response, next) => {
@@ -276,8 +311,8 @@ router.get('/info', (_req: Request, res: Response) => {
   const stablecoinEntries = x402?.stablecoinAvailable() ? x402.stablecoinEntries() : []
   res.json({
     rails: {
-      // fiat（Stripe）与 MPP 两条 rail 已在 payments 0.3.0 移除。
-      fiat: { enabled: false },
+      // 2026-11-01 起 fiat（Stripe）由网关自建接回：只看 STRIPE_SECRET_KEY。
+      fiat: { enabled: stripeConfigured() },
       chain: { enabled: true },
       x402: { enabled: x402Available() },
       stablecoin: x402?.stablecoinAvailable() ?? false,
