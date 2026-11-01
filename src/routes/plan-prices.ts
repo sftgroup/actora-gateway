@@ -16,6 +16,8 @@ import { Router, Request, Response } from 'express'
 import { apiKeyAuth, authMiddleware } from '../middleware/auth'
 import { config } from '../config'
 import { getPool } from '../lib/db'
+import { chainDataReader } from '../services/chain-data-reader'
+import type { ChainKey } from '../services/chain-config'
 import { nativeUsdPrice } from '../services/payout'
 import { weiToCents } from '../services/stripe'
 import {
@@ -75,8 +77,18 @@ async function readPlan(ref: PlanRef): Promise<{ priceWei: bigint } | null> {
     `SELECT price FROM subscription_plans WHERE chain = $1 AND agent_id = $2 AND plan_id = $3`,
     [ref.chain, ref.agentId, ref.planId]
   )
-  if (!rows.length) return null
-  return { priceWei: BigInt(String(rows[0].price ?? '0')) }
+  if (rows.length) return { priceWei: BigInt(String(rows[0].price ?? '0')) }
+
+  // 索引可能滞后或缺失（事件未回填 / 旧库仅部分行）。此时回链上读一次：
+  // 否则作者会给「链上真实存在」的计划改价时拿到 404。agentId 必须对得上，
+  // 避免把别的 agent 的 planId 当成自己的。
+  try {
+    const plan = await chainDataReader.getPlan(ref.chain as ChainKey, ref.planId)
+    if (plan.agentId !== ref.agentId) return null
+    return { priceWei: plan.price }
+  } catch {
+    return null
+  }
 }
 
 /** 未设美元价时，用配置汇率把 wei 折成美分（与法币下单的回退口径一致）。 */

@@ -9,11 +9,14 @@ import request from 'supertest'
 const queryMock = vi.hoisted(() => vi.fn())
 const ownerMock = vi.hoisted(() => vi.fn())
 const nativeUsdPriceMock = vi.hoisted(() => vi.fn())
+const chainGetPlanMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: queryMock }) }))
 vi.mock('../src/config', () => ({ config: { fiatTokenUsdPrice: 1 } }))
 vi.mock('../src/services/payout', () => ({ nativeUsdPrice: nativeUsdPriceMock }))
 vi.mock('../src/services/stripe', () => ({ weiToCents: () => 4242 }))
+// 链上兜底读：默认「读不到」，需要时在用例里给值（避免单测触网）。
+vi.mock('../src/services/chain-data-reader', () => ({ chainDataReader: { getPlan: chainGetPlanMock } }))
 
 // 鉴权：带 Authorization 视为已登录（钱包固定 0xowner）。
 vi.mock('../src/middleware/auth', () => ({
@@ -54,6 +57,7 @@ beforeEach(() => {
   queryMock.mockReset()
   ownerMock.mockReset().mockResolvedValue({ ok: true, address: '0xowner', central: false })
   nativeUsdPriceMock.mockReset().mockReturnValue(3000)
+  chainGetPlanMock.mockReset().mockRejectedValue(new Error('plan not found'))
 })
 
 describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
@@ -65,6 +69,21 @@ describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
 
   it('计划不存在 → 404', async () => {
     queryMock.mockResolvedValue({ rows: [] })
+    const res = await request(app).get(URL)
+    expect(res.status).toBe(404)
+  })
+
+  it('索引缺行但链上计划存在 → 回链上读（否则作者无法给真实计划定价）', async () => {
+    queryMock.mockResolvedValue({ rows: [] })
+    chainGetPlanMock.mockResolvedValue({ agentId: 42, price: 10n ** 18n })
+    const res = await request(app).get(URL)
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({ priceUsdCents: null, source: 'derived' })
+  })
+
+  it('链上 planId 属于别的 agent → 仍 404（不串号）', async () => {
+    queryMock.mockResolvedValue({ rows: [] })
+    chainGetPlanMock.mockResolvedValue({ agentId: 43, price: 10n ** 18n })
     const res = await request(app).get(URL)
     expect(res.status).toBe(404)
   })
