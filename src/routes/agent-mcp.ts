@@ -9,7 +9,8 @@
 
 import { Router, Request, Response } from 'express'
 import { config } from '../config'
-import { getProvider as getChainProvider } from '../services/chain-config'
+import { CHAINS, getProvider as getChainProvider, normalizeChainIn } from '../services/chain-config'
+import type { ChainKey } from '../services/chain-config'
 import { ethers } from 'ethers'
 
 const router = Router()
@@ -61,27 +62,36 @@ interface AgentSkills {
 }
 
 // Contract 复用；provider 走 chain-config 的进程内单例（勿每次 new）。
+// 多链：`?chain=bsc|ethereum|base`（默认 bsc）；sepolia 不再支持。
 let cachedContract: ethers.Contract | null = null
+let cachedContractChain: ChainKey | null = null
 
-function getProvider(): ethers.JsonRpcProvider {
-  return getChainProvider('sepolia')
+const AGENT_MCP_CHAINS: readonly ChainKey[] = ['bsc', 'ethereum', 'base']
+
+function resolveAgentMcpChain(req: Request): ChainKey | null {
+  return normalizeChainIn(req.query.chain, AGENT_MCP_CHAINS, 'bsc')
 }
 
-function getIdentityContract(): ethers.Contract {
-  if (!cachedContract) {
+function getProvider(chain: ChainKey): ethers.JsonRpcProvider {
+  return getChainProvider(chain)
+}
+
+function getIdentityContract(chain: ChainKey): ethers.Contract {
+  if (!cachedContract || cachedContractChain !== chain) {
     cachedContract = new ethers.Contract(
-      config.identityRegistry,
+      CHAINS[chain].identityRegistry,
       ['function tokenURI(uint256) view returns (string)',
        'function ownerOf(uint256) view returns (address)'],
-      getProvider()
+      getProvider(chain)
     )
+    cachedContractChain = chain
   }
   return cachedContract
 }
 
-async function loadAgentSkills(agentId: number): Promise<AgentSkills | null> {
+async function loadAgentSkills(agentId: number, chain: ChainKey): Promise<AgentSkills | null> {
   try {
-    const identityRegistry = getIdentityContract()
+    const identityRegistry = getIdentityContract(chain)
 
     const exists = await identityRegistry.ownerOf(agentId).catch(() => null)
     if (!exists) return null
@@ -125,6 +135,16 @@ router.post('/:agentId', async (req: Request, res: Response) => {
     return
   }
 
+  // 链参数：省略 = bsc；非法（含 sepolia）显式拒绝，绝不静默换链读数据。
+  const chain = resolveAgentMcpChain(req)
+  if (!chain) {
+    res.status(400).json({
+      jsonrpc: '2.0', id: id ?? null,
+      error: { code: -32602, message: `Unsupported chain "${String(req.query.chain)}" (use ${AGENT_MCP_CHAINS.join(' | ')})` },
+    })
+    return
+  }
+
   if (jsonrpc !== '2.0') {
     res.status(400).json({ jsonrpc: '2.0', id: id ?? null, error: { code: -32600, message: 'Invalid Request: jsonrpc must be "2.0"' } })
     return
@@ -133,7 +153,7 @@ router.post('/:agentId', async (req: Request, res: Response) => {
   try {
     switch (method) {
       case 'tools/list': {
-        const agent = await loadAgentSkills(agentId)
+        const agent = await loadAgentSkills(agentId, chain)
         if (!agent) {
           res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: `Agent ${agentId} not found` } })
           return
@@ -163,7 +183,7 @@ router.post('/:agentId', async (req: Request, res: Response) => {
         }
 
         // Load agent to find the skill definition (with execution config)
-        const agent = await loadAgentSkills(agentId)
+        const agent = await loadAgentSkills(agentId, chain)
         if (!agent) {
           res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: `Agent ${agentId} not found` } })
           return

@@ -149,6 +149,12 @@ app.post('/api/v1/auth/verify', verifyChallenge)
 // 未登录请求拦成 401。本路由只匹配五段路径，其余请求原样放行。
 app.use('/api/v1/agents', planPricesRouter)
 
+// 075：一源多发 —— 发布计划公开可读（只含描述与端点，不含密钥）。
+// 必须挂在 `/api/v1/agents/central` **之前**：Express 的 use 中间件对前缀下任何
+// 子路径都会执行，否则 `central/<id>/publish-plan` 会先被 central 的 apiKeyAuth +
+// authMiddleware 拦成 401（线上实测）。本路由只匹配五段路径，其余请求原样放行。
+app.use('/api/v1/agents', agentPublishRouter)
+
 // 中心化 Agent 管理（JWT）必须先于公共 agentsRouter 挂载，避免 /:id 吞掉 /central。
 
 app.use('/api/v1/agents/central', apiKeyAuth, authMiddleware, agentsCentralRouter)
@@ -160,8 +166,6 @@ app.use('/api/v1/agents/payload-keys', apiKeyAuth, authMiddleware, agentPayloadK
 // 收款地址自助管理（`/:chain/:agentId/payout`，PUT 走 owner 校验）。同属三段路径，
 // 先于公共 agentsRouter 挂载，避免被 /:id 系列规则抢先匹配。
 app.use('/api/v1/agents', agentPayoutRouter)
-// 075：一源多发 —— 发布计划公开可读（只含描述与端点，不含密钥）。
-app.use('/api/v1/agents', agentPublishRouter)
 
 app.use('/api/v1/agents', agentsRouter)
 

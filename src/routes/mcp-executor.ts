@@ -26,8 +26,15 @@ import {
   reputationAddressFor,
 } from '../services/reputation-chain'
 
-/** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 sepolia / 可选 内部测试链）。 */
-const MCP_CHAINS: readonly ChainKey[] = ['sepolia', 'bsc']
+/** MCP 工具声明的链参数域（mcp-tools.ts commonArgs：默认 bsc / 可选 ethereum、base）。 */
+const MCP_CHAINS: readonly ChainKey[] = ['bsc', 'ethereum', 'base']
+
+/** 链参数 → 响应里的可读链名（sepolia 已不在 MCP 域名内）。 */
+const CHAIN_LABELS: Record<'bsc' | 'ethereum' | 'base', string> = {
+  bsc: 'BSC',
+  ethereum: 'Ethereum',
+  base: 'Base',
+}
 
 /** ERC8004SubscriptionManager.BillingPeriod 枚举（日/周/月/季/年）。 */
 const BILLING_PERIOD_ENUM: Record<string, number> = {
@@ -39,12 +46,12 @@ const BILLING_PERIOD_ENUM: Record<string, number> = {
 }
 
 /**
- * 归一化 MCP 链参数（#12）：省略 → sepolia（工具 schema 声明的默认值，保持不变）；
- * 传了但不在声明域内 → null，由 executeToolCall 显式返回错误——此前会静默当成
- * sepolia 去读链上数据，调用方收到「另一个链」的结果却毫不知情。
+ * 归一化 MCP 链参数（#12）：省略 → bsc（工具 schema 声明的默认值）；
+ * 传了但不在声明域内（含已下线的 sepolia）→ null，由 executeToolCall 显式返回错误——
+ * 此前会静默当成默认链去读链上数据，调用方收到「另一个链」的结果却毫不知情。
  */
 function resolveMcpChain(args: Record<string, unknown>): ChainKey | null {
-  return normalizeChainIn(args.chain, MCP_CHAINS, 'sepolia')
+  return normalizeChainIn(args.chain, MCP_CHAINS, 'bsc')
 }
 
 /**
@@ -202,7 +209,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
     return { error: `unsupported chain "${String(args.chain)}" (use ${MCP_CHAINS.join(' | ')})`, tool: name, chain: String(args.chain) }
   }
   const chain = CHAINS[ck]
-  const chainLabel = ck === 'bsc' ? 'BSC' : 'Sepolia'
+  const chainLabel = CHAIN_LABELS[ck as 'bsc' | 'ethereum' | 'base']
   const chainId = CHAINS[ck].chainId
 
   try {
@@ -598,8 +605,9 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
           status: 'ok',
           time: new Date().toISOString(),
           chains: {
-            sepolia: { chainId: config.chainId, rpcUrl: CHAINS.sepolia.rpcUrl, identityRegistry: config.identityRegistry, subscriptionManager: config.subscriptionManager, a2aProtocol: config.a2aProtocol, reputationRegistry: config.reputationRegistry, configurationRegistry: config.configurationRegistry, multiEndpoint: config.multiEndpoint },
             bsc: { chainId: config.chainIdBsc, rpcUrl: CHAINS.bsc.rpcUrl, identityRegistry: config.identityRegistryBsc, subscriptionManager: config.subscriptionManagerBsc, a2aProtocol: config.a2aProtocolBsc, reputationRegistry: config.reputationRegistryBsc, configurationRegistry: config.configurationRegistryBsc, multiEndpoint: config.multiEndpointBsc },
+            ethereum: { chainId: config.chainIdEthereum, rpcUrl: CHAINS.ethereum.rpcUrl, identityRegistry: config.identityRegistryEthereum, subscriptionManager: config.subscriptionManagerEthereum, a2aProtocol: config.a2aProtocolEthereum, reputationRegistry: config.reputationRegistryEthereum, configurationRegistry: config.configurationRegistryEthereum, multiEndpoint: config.multiEndpointEthereum },
+            base: { chainId: config.chainIdBase, rpcUrl: CHAINS.base.rpcUrl, identityRegistry: config.identityRegistryBase, subscriptionManager: config.subscriptionManagerBase, a2aProtocol: config.a2aProtocolBase, reputationRegistry: config.reputationRegistryBase, configurationRegistry: config.configurationRegistryBase, multiEndpoint: config.multiEndpointBase },
           },
         }
 

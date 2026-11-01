@@ -1,11 +1,11 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — MCP Server (Model Context Protocol)
 // ---------------------------------------------------------------------------
-// Standard MCP JSON-RPC 2.0 endpoint. Supports dual-chain (Sepolia + BSC).
+// Standard MCP JSON-RPC 2.0 endpoint. Multi-chain (BSC / Ethereum / Base).
 //   POST /mcp
 //     tools/list  → all Actora platform tools (definitions in mcp-tools.ts)
-//     tools/call  → params.name + params.arguments.{chain:"sepolia"|"bsc"}
-//                   (execution logic in mcp-executor.ts)
+//     tools/call  → params.name + params.arguments.{chain:"bsc"|"ethereum"|"base"}
+//                   (execution logic in mcp-executor.ts; default chain = bsc)
 //     initialize  → handshake
 //
 // Claude Desktop config:

@@ -13,7 +13,7 @@ interface MCPTool {
 
 function commonArgs(): Record<string, unknown> {
   return {
-    chain: { type: 'string', description: 'Chain: "sepolia" (default, testnet) or "bsc" for BSC mainnet', enum: ['sepolia', 'bsc'] },
+    chain: { type: 'string', description: 'Chain: "bsc" (default) | "ethereum" | "base". Sepolia testnet is not supported.', enum: ['bsc', 'ethereum', 'base'] },
   }
 }
 
@@ -21,7 +21,7 @@ const MCP_TOOLS: MCPTool[] = [
   // ── IdentityRegistry ────────────────────────────────────────────────────
   {
     name: 'actora_identity_list',
-    description: 'List all Agent IDs owned by a wallet address on Sepolia or BSC.',
+    description: 'List all Agent IDs owned by a wallet address on BSC, Ethereum or Base.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), ownerAddress: { type: 'string', description: 'Ethereum wallet address (0x...)' } }, required: ['ownerAddress'] },
   },
   {
@@ -330,7 +330,7 @@ const MCP_TOOLS: MCPTool[] = [
   },
   {
     name: 'actora_gateway_health',
-    description: 'Gateway health + chain contract addresses (both chains).',
+    description: 'Gateway health + chain contract addresses (BSC / Ethereum / Base).',
     inputSchema: { type: 'object', properties: {} },
   },
   // ── Gateway Conversation & Tasks (P8/P9) ────────────────────────────

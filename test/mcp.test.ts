@@ -199,3 +199,34 @@ describe('non-conversation MCP tools — no JWT required (R14 isolation scope)',
     expect(JSON.parse(textOf(body)).chain).toBe('BSC')
   })
 })
+
+// ── 链域：bsc / ethereum / base（sepolia 已下线）─────────────────────────────
+
+describe('MCP chain domain', () => {
+  it('tools/list 的 chain enum 只含 bsc / ethereum / base', async () => {
+    const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    const tool = res.body.result.tools.find((t: any) => t.name === 'actora_identity_total_count')
+    expect(tool.inputSchema.properties.chain.enum).toEqual(['bsc', 'ethereum', 'base'])
+    expect(tool.inputSchema.properties.chain.description).toContain('bsc')
+  })
+
+  it('省略 chain → 默认 bsc', async () => {
+    const body = await callTool('actora_identity_total_count', {})
+    expect(JSON.parse(textOf(body)).chain).toBe('BSC')
+  })
+
+  it('ethereum / base 各自返回对应链名', async () => {
+    const cases: [string, string][] = [['ethereum', 'Ethereum'], ['base', 'Base']]
+    for (const [chain, label] of cases) {
+      const body = await callTool('actora_identity_total_count', { chain })
+      expect(JSON.parse(textOf(body)).chain).toBe(label)
+    }
+  })
+
+  it('sepolia 已下线 → 显式拒绝，不静默换链', async () => {
+    const body = await callTool('actora_identity_total_count', { chain: 'sepolia' })
+    const out = JSON.parse(textOf(body))
+    expect(out.error).toContain('unsupported chain')
+    expect(out.error).toContain('bsc | ethereum | base')
+  })
+})
