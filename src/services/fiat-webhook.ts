@@ -22,14 +22,27 @@ export async function handleStripeEvent(event: StripeEvent): Promise<void> {
       const session = event.object
       const meta = (session.metadata ?? {}) as Record<string, string>
       const subscriber = String(meta.subscriber ?? '')
+      const providerSubId = String(session.subscription ?? session.id ?? '')
+      if (!subscriber || !providerSubId) return
+
+      // B 端套餐（tenant-plan）：只绑定套餐，不进 fiat_subscriptions
+      // （该表以 agent_id 为主键维度）。套餐本身无到期时间，续期无需重复落账。
+      if (String(meta.purpose ?? '') === 'tenant-plan') {
+        const tenantPlanId = String(meta.tenant_plan_id ?? '')
+        if (!tenantPlanId) {
+          log.warn(`stripe ${event.type}: tenant-plan missing tenant_plan_id (subscriber=${subscriber})`)
+          return
+        }
+        await paymentsBridge.bindTenantPlan({ subscriber, planId: tenantPlanId, reference: providerSubId })
+        return
+      }
+
       const agentId = Number(meta.agent_id ?? 0)
       const planId = Number(meta.plan_id ?? 0)
-      if (!subscriber || !agentId || !planId) {
+      if (!agentId || !planId) {
         log.warn(`stripe ${event.type}: missing metadata (agent=${meta.agent_id}, plan=${meta.plan_id})`)
         return
       }
-      const providerSubId = String(session.subscription ?? session.id ?? '')
-      if (!providerSubId) return
       const amountCents = Number(session.amount_total ?? 0)
       const currency = String(session.currency ?? 'usd')
       const period = String(meta.period ?? 'month')

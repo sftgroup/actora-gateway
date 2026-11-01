@@ -31,9 +31,15 @@ export interface CheckoutSessionInput {
   /** day | week | month | year（Stripe recurring interval 同名字段）。 */
   period: string
   subscriber: string
-  agentId: number
-  planId: number
-  chain: string
+  /** 订阅对象：agent 套餐（默认）或平台 B 端套餐（tenant-plan）。 */
+  purpose?: 'agent-subscription' | 'tenant-plan'
+  agentId?: number
+  planId?: number
+  /** purpose='tenant-plan' 时的平台套餐 id（`plans.id`）。 */
+  tenantPlanId?: string
+  chain?: string
+  /** 商品名（缺省按 purpose 生成）。 */
+  productName?: string
   successUrl?: string
   cancelUrl?: string
 }
@@ -57,21 +63,30 @@ export function normalizeInterval(period: string): { interval: string; intervalC
  */
 export async function createCheckoutSession(input: CheckoutSessionInput): Promise<CheckoutSessionResult> {
   const { interval, intervalCount } = normalizeInterval(input.period)
+  const purpose = input.purpose ?? 'agent-subscription'
   const body = new URLSearchParams()
   body.set('mode', 'subscription')
-  body.set('client_reference_id', `${input.subscriber}|${input.agentId}|${input.planId}|${input.chain}`)
+  body.set('client_reference_id', `${input.subscriber}|${purpose}|${input.agentId ?? ''}|${input.tenantPlanId ?? input.planId ?? ''}|${input.chain ?? ''}`)
   body.set('line_items[0][quantity]', '1')
   body.set('line_items[0][price_data][currency]', input.currency.toLowerCase())
   body.set('line_items[0][price_data][unit_amount]', String(input.amountCents))
   body.set('line_items[0][price_data][recurring][interval]', interval)
   body.set('line_items[0][price_data][recurring][interval_count]', String(intervalCount))
-  body.set('line_items[0][price_data][product_data][name]', `Agent #${input.agentId} subscription`)
+  body.set(
+    'line_items[0][price_data][product_data][name]',
+    input.productName ?? (purpose === 'tenant-plan' ? 'Actora tenant plan' : `Agent #${input.agentId} subscription`),
+  )
   const metadata: Record<string, string> = {
+    purpose,
     subscriber: input.subscriber,
-    agent_id: String(input.agentId),
-    plan_id: String(input.planId),
-    chain: input.chain,
     period: input.period,
+  }
+  if (purpose === 'tenant-plan') {
+    metadata.tenant_plan_id = String(input.tenantPlanId ?? '')
+  } else {
+    metadata.agent_id = String(input.agentId ?? '')
+    metadata.plan_id = String(input.planId ?? '')
+    metadata.chain = String(input.chain ?? '')
   }
   for (const [k, v] of Object.entries(metadata)) {
     body.set(`metadata[${k}]`, v)

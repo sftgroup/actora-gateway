@@ -18,8 +18,7 @@ import { a2aPeriodService } from './payments-a2a-period'
 import { verifyAndCredit, x402Available } from './x402'
 import type { ChainKey as GatewayChainKey } from './chain-config'
 import { chainDataReader } from './chain-data-reader'
-import { resolveAgentPayee } from './agent-payout'
-import { verifyNativePaymentTo } from './x402-direct'
+import { prepareSubscriptionPayment } from './x402-subscription'
 import { createCheckoutSession, stripeConfigured, weiToCents } from './stripe'
 import { getPlanUsdCents } from './plan-usd-prices'
 import { nativeUsdPrice } from './payout'
@@ -172,11 +171,33 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       throw new PaymentIntentError(400, 'tenant-plan: subscriber and tenantPlanId are required')
     }
     if (method === 'fiat') {
-      // payments 0.3.0 移除 Stripe rail。
-      throw new PaymentIntentError(410, 'tenant-plan: fiat (Stripe) rail was retired; use chain or x402')
+      // 2026-11-01：B 端套餐的法币轨随网关自建 Stripe 一起接回（此前 410）。
+      if (!stripeConfigured()) {
+        throw new PaymentIntentError(503, 'tenant-plan: fiat (Stripe) is not configured (STRIPE_SECRET_KEY missing)')
+      }
+      const plan = await paymentsBridge.resolveTenantPlanFiatCents(tenantPlanId)
+      if (!plan) {
+        throw new PaymentIntentError(404, `tenant-plan: plan ${tenantPlanId} not found or inactive`)
+      }
+      if (plan.cents < STRIPE_MIN_CENTS) {
+        throw new PaymentIntentError(422, `tenant-plan: plan price (${plan.cents}¢) is below Stripe minimum (${STRIPE_MIN_CENTS}¢)`)
+      }
+      const session = await createCheckoutSession({
+        amountCents: plan.cents,
+        currency: currency ?? 'usd',
+        // 平台套餐按月售卖；`plans.price_monthly` 是唯一计价口径。
+        period: 'month',
+        subscriber,
+        purpose: 'tenant-plan',
+        tenantPlanId,
+        productName: `Actora plan: ${plan.slug}`,
+        successUrl,
+        cancelUrl,
+      })
+      return { kind: 'fiat', purpose: 'tenant-plan', paymentId: session.sessionId, sessionUrl: session.url, sessionId: session.sessionId }
     }
     if (method !== 'chain' && method !== 'x402') {
-      throw new PaymentIntentError(400, 'tenant-plan: unsupported method (use chain | x402)')
+      throw new PaymentIntentError(400, 'tenant-plan: unsupported method (use chain | x402 | fiat)')
     }
     if (!txHash) {
       throw new PaymentIntentError(400, 'tenant-plan: txHash is required (chain | x402)')
@@ -263,12 +284,21 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       if (!subscriber || !agentId || planId === undefined || !txHash) {
         throw new PaymentIntentError(400, 'x402: subscriber, agentId, planId and txHash are required')
       }
-      // 收款方 = agent 的 payout_address（钱直达开发者）。链上 agent 未配置 → 409；
-      // 自营 agent 回落平台收款钱包。直付不要求该链配置平台 collector。
-      const payee = await resolveAgentPayee(agentId, String(chain))
-      if (!payee) {
-        throw new PaymentIntentError(409, `PAYOUT_NOT_CONFIGURED: agent ${agentId} 未配置收款地址（payout_address）`)
+      // 收款通道与结算资产：
+      //   rail=escrow → 付进 x402 托管金库；asset=USDC → ERC-20 直付。
+      //   默认 direct + 原生币：钱直达开发者的 payout_address。
+      const isNativeAsset = !asset || /^0x0{40}$/i.test(asset)
+      const prepared = await prepareSubscriptionPayment({
+        agentId,
+        planId,
+        chain: chain as GatewayChainKey,
+        token: isNativeAsset ? undefined : String(asset),
+        rail: metadata?.rail !== undefined ? String(metadata.rail) : undefined,
+      })
+      if (!prepared.ok) {
+        throw new PaymentIntentError(prepared.status, `${prepared.code}: ${prepared.message}`)
       }
+      const payment = prepared.payment
       const registered = await paymentsBridge.subscribeX402({
         subscriber,
         agentId,
@@ -278,11 +308,12 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
         chain,
         jobId,
         milestoneId,
-        // 直付收款方：校验 tx.to == payout_address 并落回执（幂等）；chain 已解析。
-        verify: () => verifyNativePaymentTo(String(txHash), chain as GatewayChainKey, payee.payTo),
+        expectedUnits: payment.expectedUnits,
+        // 校验绑定收款方（payout / escrow）与金额下限；chain 已解析。
+        verify: (tx, ch) => payment.verify(tx, ch as unknown as Parameters<typeof payment.verify>[1]),
       })
       if (!registered) {
-        throw new PaymentIntentError(422, 'Transaction is not a valid x402 payment to the agent payout address')
+        throw new PaymentIntentError(422, 'Transaction is not a valid x402 payment for this subscription')
       }
       return {
         kind: 'x402',

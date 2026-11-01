@@ -10,15 +10,19 @@
 //   3) `tx.value` 不低于下限（订阅价由 payments-bridge 再校验一次）；
 //   4) 落 `x402_payments`（tx_hash 幂等）作为回执，供订阅登记读取 payer。
 //
-// 不支持 ERC-20 / escrow：这两条通道的收款方是平台合约与平台金库，属于
-// 「平台代收」路径，不在本模块职责内。
+// 原生币走 `tx.to`；ERC-20 走 `Transfer` 事件（to == payTo）。escrow 通道
+// （收款方是平台托管金库）由 `x402.ts` 的 Deposited 事件校验负责。
 // ---------------------------------------------------------------------------
 
-import { createPublicClient } from 'viem'
+import { createPublicClient, parseAbi, parseEventLogs } from 'viem'
 import { NATIVE_ASSET } from '@keelcodes/payments'
 import { CHAINS, rpcTransport, type ChainKey } from './chain-config'
 import { actoraPaymentStore } from './payments-bridge'
 import { log } from './chain-data-reader'
+
+const ERC20_TRANSFER_ABI = parseAbi([
+  'event Transfer(address indexed from, address indexed to, uint256 value)',
+])
 
 /**
  * 校验「付款方 → payTo」的原生币直付并落幂等回执。
@@ -53,6 +57,59 @@ export async function verifyNativePaymentTo(
     return tx.value
   } catch (err) {
     log.warn(`verifyNativePaymentTo failed (tx=${txHash}, chain=${String(chain)}): ${(err as Error).message}`)
+    return null
+  }
+}
+
+/**
+ * 校验「付款方 → payTo」的 ERC-20 直付（目前用于 USDC 订阅）。
+ *
+ * 以回执里的 `Transfer(token, from, to, value)` 为准（`log.address` 必须是
+ * 代币合约，`to` 必须是约定的 payTo）。同一笔交易里可能有多条转账，只累加
+ * 收款方为该 payTo 的部分，付款方取第一条命中的 `from`。
+ *
+ * @returns 实付代币数量（最小单位）；不是有效付款时返回 null。
+ */
+export async function verifyErc20PaymentTo(
+  txHash: string,
+  chain: ChainKey,
+  token: string,
+  payTo: string,
+  minUnits: bigint = 0n,
+): Promise<bigint | null> {
+  const target = CHAINS[chain]
+  if (!target?.rpcUrl || !payTo || !token) return null
+  try {
+    const client = createPublicClient({ transport: rpcTransport(chain) })
+    const receipt = await client
+      .getTransactionReceipt({ hash: txHash as `0x${string}` })
+      .catch(() => null)
+    if (!receipt || receipt.status !== 'success') return null
+
+    const transfers = parseEventLogs({
+      abi: ERC20_TRANSFER_ABI,
+      eventName: 'Transfer',
+      logs: receipt.logs.filter((l) => l.address.toLowerCase() === token.toLowerCase()),
+    })
+    let total = 0n
+    let payer: string | null = null
+    for (const transfer of transfers) {
+      if (String(transfer.args.to).toLowerCase() !== payTo.toLowerCase()) continue
+      total += transfer.args.value
+      payer ??= String(transfer.args.from).toLowerCase()
+    }
+    if (!payer || total < minUnits) return null
+
+    await actoraPaymentStore.credit({
+      reference: txHash.toLowerCase(),
+      payer,
+      amountWei: total.toString(),
+      asset: token,
+      chainId: target.chainId,
+    })
+    return total
+  } catch (err) {
+    log.warn(`verifyErc20PaymentTo failed (tx=${txHash}, chain=${String(chain)}): ${(err as Error).message}`)
     return null
   }
 }

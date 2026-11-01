@@ -54,15 +54,6 @@ function resolveMcpChain(args: Record<string, unknown>): ChainKey | null {
   return normalizeChainIn(args.chain, MCP_CHAINS, 'bsc')
 }
 
-/**
- * 扩展合约是否已部署。零地址 = 未启用（ConfigurationRegistry /
- * MultiEndpointRegistry 默认不部署），此时必须直接返回错误，
- * 不能拿零地址去发 RPC（会抛 provider 错误或被节点当成空数据）。
- */
-function isDeployed(address: string | undefined): address is string {
-  return !!address && address.toLowerCase() !== ZERO_ADDRESS
-}
-
 // ── Cached Providers ───────────────────────────────────────────────────────
 // 复用 chain-config 的进程内单例（每链一个），不要在此处 new。
 
@@ -74,6 +65,8 @@ function getContract(chain: ChainKey, address: string, abi: string[]): ethers.Co
 // IdentityRegistry and SubscriptionManager reads are served by ChainDataReader
 // (SDK-backed, see services/chain-data-reader.ts). Only the contracts the SDK
 // does not wrap yet keep local ABI definitions here.
+// 配置 / 端点不再读链（ConfigurationRegistry / MultiEndpointRegistry 无写入，
+// 事实源是 DB 的 agent_specs / agent_endpoints）。
 
 const A2A_ABI = [
   'function getTask(uint256) view returns (uint256,uint256,string,string,string,uint256,address,uint256,uint256)',
@@ -83,15 +76,6 @@ const A2A_ABI = [
 // 官方 canonical ReputationRegistry 的读取走 services/reputation-chain.ts
 // （getSummary / getClients / getLastIndex / readFeedback 的精确签名见
 //  services/reputation-abi.ts，字段逐字核对自 ReputationRegistryUpgradeable.sol）。
-const CFG_ABI = [
-  'function getConfig(uint256 agentId, string configKey) view returns (tuple(uint256 configId, uint256 agentId, string configKey, string configValue, string dataType, string description, bool isActive, uint256 createdAt, uint256 updatedAt, address createdBy))',
-  'function getAgentConfigs(uint256 agentId) view returns (tuple(uint256 configId, uint256 agentId, string configKey, string configValue, string dataType, string description, bool isActive, uint256 createdAt, uint256 updatedAt, address createdBy)[])',
-  'function getConfigKeys(uint256 agentId) view returns (string[])',
-]
-const EP_ABI = [
-  'function getAgentEndpoints(uint256) view returns (tuple(uint256,uint256,string,string,string,string,string,bool,uint256,uint256,address)[])',
-  'function getActiveAgentEndpoints(uint256) view returns (tuple(uint256,uint256,string,string,string,string,string,bool,uint256,uint256,address)[])',
-]
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -202,6 +186,50 @@ async function collectChat(auth: Record<string, string>, body: Record<string, un
 }
 
 // ── Tool Executor ───────────────────────────────────────────────────────────
+
+/**
+ * 「配置」的权威事实源是平台 DB 的 AgentSpec，不是链上 ConfigurationRegistry：
+ * 平台已把上架描述收敛到 `agent_specs`（迁移 064），链上注册表自部署以来
+ * 无人写入（BSC `getConfigCounter() == 0`），继续读链只会返回空。
+ */
+const SPEC_CONFIG_FIELDS = [
+  { key: 'name', dataType: 'string', description: 'Display name' },
+  { key: 'description', dataType: 'string', description: 'Public description' },
+  { key: 'category', dataType: 'string', description: 'Marketplace category' },
+  { key: 'tags', dataType: 'json', description: 'Discovery tags' },
+  { key: 'capabilities', dataType: 'json', description: 'Declared capabilities' },
+  { key: 'skills', dataType: 'json', description: 'Declared skills' },
+  { key: 'card', dataType: 'json', description: 'Full A2A AgentCard snapshot' },
+] as const
+
+async function readAgentSpecRow(ck: ChainKey, agentId: number): Promise<Record<string, unknown> | null> {
+  const { rows } = await getPool().query(
+    `SELECT name, description, category, tags, capabilities, skills, card, spec_version, origin, updated_at
+       FROM agent_specs WHERE chain = $1 AND agent_id = $2`,
+    [ck, agentId],
+  )
+  return rows[0] ?? null
+}
+
+async function readAgentEndpointRows(ck: ChainKey, agentId: number, liveOnly: boolean) {
+  const { rows } = await getPool().query(
+    `SELECT id, kind, url, protocol_version, is_primary, status
+       FROM agent_endpoints
+      WHERE chain = $1 AND agent_id = $2 AND status <> 'delisted'
+        ${liveOnly ? `AND status = 'live'` : ''}
+      ORDER BY is_primary DESC, id`,
+    [ck, agentId],
+  )
+  return rows.map((r) => ({
+    endpointId: Number(r.id),
+    kind: r.kind,
+    url: r.url,
+    protocolVersion: r.protocol_version,
+    isPrimary: Boolean(r.is_primary),
+    isActive: r.status === 'live',
+    status: r.status,
+  }))
+}
 
 async function executeToolCall(name: string, args: Record<string, unknown>): Promise<unknown> {
   const ck = resolveMcpChain(args)
@@ -559,37 +587,78 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
       case 'actora_reputation_rate':
         return { _writeOp: true, message: `WRITE. Rate via wallet client on ${chainLabel}.`, contract: reputationAddressFor(ck), chain: chainLabel, chainId }
 
-      // ── Configuration ──────────────────────────────
+      // ── Agent spec / config (platform DB) ──────────
       case 'actora_config_get': {
-        if (!isDeployed(chain.configurationRegistry)) return { error: `ConfigurationRegistry not deployed on ${chainLabel}` }
-        const v = await getContract(ck, chain.configurationRegistry, CFG_ABI).getConfig(Number(args.agentId), args.configKey as string)
-        return { agentId: Number(args.agentId), configKey: v.configKey, configValue: v.configValue, dataType: v.dataType, description: v.description, isActive: v.isActive, chain: chainLabel, chainId }
+        const spec = await readAgentSpecRow(ck, Number(args.agentId))
+        if (!spec) return { error: `AgentSpec not found for #${Number(args.agentId)} on ${chainLabel}` }
+        const key = String(args.configKey ?? '')
+        const field = SPEC_CONFIG_FIELDS.find((f) => f.key === key)
+        if (!field) {
+          return {
+            error: `unknown config key "${key}"`,
+            availableKeys: SPEC_CONFIG_FIELDS.map((f) => f.key),
+          }
+        }
+        const value = spec[key]
+        return {
+          agentId: Number(args.agentId),
+          configKey: key,
+          configValue: value === null || value === undefined ? null : value,
+          dataType: field.dataType,
+          description: field.description,
+          isActive: value !== null && value !== undefined,
+          source: 'agent_specs',
+          chain: chainLabel,
+          chainId,
+        }
       }
       case 'actora_config_list': {
-        if (!isDeployed(chain.configurationRegistry)) return { error: `ConfigurationRegistry not deployed on ${chainLabel}` }
-        const configs = await getContract(ck, chain.configurationRegistry, CFG_ABI).getAgentConfigs(Number(args.agentId))
-        return { agentId: Number(args.agentId), configs: configs.map((c: any) => ({ configKey: c.configKey, configValue: c.configValue, dataType: c.dataType, description: c.description, isActive: c.isActive })), chain: chainLabel, chainId }
+        const spec = await readAgentSpecRow(ck, Number(args.agentId))
+        if (!spec) return { error: `AgentSpec not found for #${Number(args.agentId)} on ${chainLabel}` }
+        return {
+          agentId: Number(args.agentId),
+          configs: SPEC_CONFIG_FIELDS.map((f) => {
+            const value = spec[f.key]
+            return {
+              configKey: f.key,
+              configValue: value === null || value === undefined ? null : value,
+              dataType: f.dataType,
+              description: f.description,
+              isActive: value !== null && value !== undefined,
+            }
+          }),
+          specVersion: spec.spec_version,
+          origin: spec.origin,
+          updatedAt: spec.updated_at,
+          source: 'agent_specs',
+          chain: chainLabel,
+          chainId,
+        }
       }
       case 'actora_config_set':
-        if (!isDeployed(chain.configurationRegistry)) return { error: `ConfigurationRegistry not deployed on ${chainLabel}` }
-        return { _writeOp: true, message: `WRITE. Set config via wallet client on ${chainLabel}.`, contract: chain.configurationRegistry, chain: chainLabel, chainId }
+        return {
+          _writeOp: true,
+          message: 'Config writes are owner-signed on the platform API — not available over MCP.',
+          method: 'PATCH',
+          endpoint: `/api/v1/agents/${ck}/${Number(args.agentId)}`,
+          note: 'Send the owner JWT (Authorization: Bearer …) with { name, description, category, tags, capabilities } to update the AgentSpec.',
+          chain: chainLabel,
+          chainId,
+        }
 
-      // ── MultiEndpoint ──────────────────────────────
+      // ── Endpoints (platform DB) ────────────────────
       case 'actora_endpoint_list': {
-        if (!isDeployed(chain.multiEndpoint)) return { error: `MultiEndpointRegistry not deployed on ${chainLabel}` }
-        const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getAgentEndpoints(Number(args.agentId))
-        return { agentId: Number(args.agentId), endpoints: eps.map((e: any) => ({ endpointId: Number(e[0]), name: e[2], type: e[3], protocol: e[4], url: e[5], isActive: e[7] })), chain: chainLabel, chainId }
+        const endpoints = await readAgentEndpointRows(ck, Number(args.agentId), false)
+        return { agentId: Number(args.agentId), endpoints, source: 'agent_endpoints', chain: chainLabel, chainId }
       }
       case 'actora_endpoint_active': {
-        if (!isDeployed(chain.multiEndpoint)) return { error: `MultiEndpointRegistry not deployed on ${chainLabel}` }
-        const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getActiveAgentEndpoints(Number(args.agentId))
-        return { agentId: Number(args.agentId), endpoints: eps.map((e: any) => ({ endpointId: Number(e[0]), name: e[2], type: e[3], protocol: e[4], url: e[5] })), chain: chainLabel, chainId }
+        const endpoints = await readAgentEndpointRows(ck, Number(args.agentId), true)
+        return { agentId: Number(args.agentId), endpoints, source: 'agent_endpoints', chain: chainLabel, chainId }
       }
       case 'actora_endpoint_best_mcp': {
-        if (!isDeployed(chain.multiEndpoint)) return { error: `MultiEndpointRegistry not deployed on ${chainLabel}` }
-        const eps = await getContract(ck, chain.multiEndpoint, EP_ABI).getActiveAgentEndpoints(Number(args.agentId))
-        const mcp = eps.find((e: any) => e[3] === 'mcp' || e[4] === 'mcp')
-        return { agentId: Number(args.agentId), mcpUrl: mcp ? mcp[5] : null, chain: chainLabel, chainId }
+        const endpoints = await readAgentEndpointRows(ck, Number(args.agentId), true)
+        const mcp = endpoints.find((e) => e.kind === 'mcp')
+        return { agentId: Number(args.agentId), mcpUrl: mcp ? mcp.url : null, source: 'agent_endpoints', chain: chainLabel, chainId }
       }
 
       // ── Gateway ────────────────────────────────────

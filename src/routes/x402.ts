@@ -21,7 +21,7 @@ import type { X402PaymentRequired } from '@keelcodes/payments'
 import { log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
 import { resolveAgentPayee } from '../services/agent-payout'
-import { verifyNativePaymentTo } from '../services/x402-direct'
+import { prepareSubscriptionPayment } from '../services/x402-subscription'
 import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey, x402EscrowFor } from '../services/chain-config'
 import { PERIOD_SECONDS } from '../lib/constants'
 
@@ -67,7 +67,9 @@ router.get('/info', async (req: Request, res: Response, next) => {
       chain,
       ...(payeeSource ? { payeeSource } : {}),
       // x402 v2：本资源可选的付款方式（原生币 exact + 已配置稳定币）。
-      accepts: paymentRequiredChallenge(chain, '/api/v1/x402/info').accepts,
+      // agent 维度下 accepts[].payTo 必须与顶层 payTo 一致（直付开发者），
+      // 否则按 accepts[] 付款的客户端会把订阅款打进平台 collector。
+      accepts: paymentRequiredChallenge(chain, '/api/v1/x402/info', payeeSource ? { payTo } : undefined).accepts,
       stablecoins: stablecoinEntries(chain),
       // P6.1：三链逐链收款配置（payTo / priceWei / maxAmountWei / escrow / 来源）。
       collectors,
@@ -163,16 +165,22 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       return
     }
 
-    // 收款方 = agent 的 payout_address（直达开发者）。链上 agent 未配置 → 409；
-    // 自营 agent 回落平台收款钱包。不再要求该链配置平台 collector——直付不需要。
-    const payee = await resolveAgentPayee(Number(agentId), chain)
-    if (!payee) {
-      res.status(409).json({
-        error: 'PAYOUT_NOT_CONFIGURED',
-        message: `Agent ${Number(agentId)} 未配置收款地址（payout_address）`,
-      })
+    // 收款通道：
+    //   direct（默认）= agent 的 payout_address（钱直达开发者）；
+    //   escrow        = x402 托管金库（Deposited 事件凭据）。
+    // 结算资产：缺省原生币；token=USDC 走 ERC-20 直付（按计划美元价折算）。
+    const prepared = await prepareSubscriptionPayment({
+      agentId: Number(agentId),
+      planId: Number(planId),
+      chain,
+      token: req.body?.token !== undefined ? String(req.body.token) : undefined,
+      rail: req.body?.rail !== undefined ? String(req.body.rail) : undefined,
+    })
+    if (!prepared.ok) {
+      res.status(prepared.status).json({ error: prepared.code, message: prepared.message })
       return
     }
+    const payment = prepared.payment
 
     const registered = await paymentsBridge.subscribeX402({
       subscriber: String(subscriber),
@@ -181,12 +189,12 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       period,
       txHash: String(txHash),
       chain,
-      // 直付收款方：校验 tx.to == payout_address 并落回执（幂等）。
-      // chain 已在上面解析，忽略 verify 回调传入的链参数。
-      verify: () => verifyNativePaymentTo(String(txHash), chain, payee.payTo),
+      expectedUnits: payment.expectedUnits,
+      // 校验绑定收款方（payout / escrow）与金额下限；chain 已在上面解析。
+      verify: (tx, ch) => payment.verify(tx, ch as unknown as Parameters<typeof payment.verify>[1]),
     })
     if (!registered) {
-      res.status(422).json({ error: 'Transaction is not a valid x402 payment to the agent payout address' })
+      res.status(422).json({ error: 'Transaction is not a valid x402 payment for this subscription' })
       return
     }
     res.json({
@@ -197,6 +205,10 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       period,
       expiresAt: registered.expiresAt,
       creditedWei: registered.creditedWei,
+      asset: payment.asset,
+      rail: payment.rail,
+      payee: payment.payee,
+      ...(payment.amountDisplay ? { amount: payment.amountDisplay } : {}),
     })
   } catch (err) {
     log.error(`x402/subscribe failed: ${(err as Error).message}`)

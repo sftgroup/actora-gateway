@@ -153,7 +153,7 @@ describe('createCheckoutSession', () => {
     expect(body.get('metadata[agent_id]')).toBe('42')
     expect(body.get('metadata[plan_id]')).toBe('7')
     expect(body.get('subscription_data[metadata][subscriber]')).toBe('0xABCDEF')
-    expect(body.get('client_reference_id')).toBe('0xABCDEF|42|7|bsc')
+    expect(body.get('client_reference_id')).toBe('0xABCDEF|agent-subscription|42|7|bsc')
     expect(body.get('success_url')).toBe('https://actora.codes/ok')
   })
 

@@ -87,8 +87,22 @@ export function paymentRequired(res: { status: (code: number) => any; set: (h: R
  * `accepts[]` carries every payable option — native (exact) plus each configured
  * stablecoin (USDC / USDT). 引擎未配置时回落单条原生币 accept，保证 402 契约
  * 在前端始终可解析。
+ *
+ * `opts.payTo` 覆盖每个 accept 的收款方：agent 维度的发现面必须和顶层 `payTo`
+ * 一致（直付开发者），否则按 `accepts[]` 付款的客户端会把钱打进平台 collector。
  */
-export function paymentRequiredChallenge(chain: ChainKey, resource?: string): X402PaymentRequired {
+export function paymentRequiredChallenge(
+  chain: ChainKey,
+  resource?: string,
+  opts?: { payTo?: string },
+): X402PaymentRequired {
+  const base = buildChallenge(chain, resource)
+  if (!opts?.payTo) return base
+  const payTo = opts.payTo
+  return { ...base, accepts: base.accepts.map((accept) => ({ ...accept, payTo })) }
+}
+
+function buildChallenge(chain: ChainKey, resource?: string): X402PaymentRequired {
   if (paymentsService.x402) return paymentsService.x402.paymentRequired(resource, chain)
   const slot = chain as GatewayChainKey
   return {
@@ -133,12 +147,11 @@ const X402_CHAIN_RPC: Record<string, { rpcUrl: string; chainId: number }> = {
  * 仅处理原生币托管（`token == 0x0`）；ERC20 入金仍走上游 stablecoin 路径。
  * 回执按 tx_hash 幂等（`x402_payments` 主键），不再累加余额账本。
  *
- * ⚠️ 金额下限沿用全局单次价 `priceWei()`（与引擎各路径一致）。因此**订阅价低于
- * X402_PRICE_WEI 的套餐无法走 AA 通道**：单笔入账金额既要不低于 priceWei()（本条），
- * 又要不低于套餐价（payments-bridge.subscribeX402），故 AA 可用的前提是
- * 套餐价 ≥ X402_PRICE_WEI。
+ * ⚠️ 金额下限由调用方给定：按次走 `priceWei()`（与引擎各路径一致），订阅走 0
+ * 再由 `payments-bridge.subscribeX402` 按计划价二次校验。因此在按次通道上，
+ * 订阅价低于 `X402_PRICE_WEI` 的套餐走不通（两条下限叠加）。
  */
-async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<bigint | null> {
+async function creditAaEscrowDeposit(txHash: string, chain: ChainKey, minWei: bigint): Promise<bigint | null> {
   const escrow = (x402EscrowFor(chain as GatewayChainKey) || '').toLowerCase()
   const target = X402_CHAIN_RPC[chain]
   if (!escrow || !target?.rpcUrl) return null
@@ -156,7 +169,7 @@ async function creditAaEscrowDeposit(txHash: string, chain: ChainKey): Promise<b
     if (logs.length === 0) return null
     const { user, amount, token } = logs[0].args
     if (String(token).toLowerCase() !== NATIVE_ASSET) return null
-    if (amount < priceWei(chain)) return null
+    if (amount < minWei) return null
     await actoraPaymentStore.credit({
       reference: txHash.toLowerCase(),
       payer: String(user).toLowerCase(),
@@ -184,7 +197,19 @@ export async function verifyAndCredit(txHash: string, chain?: ChainKey): Promise
   // payments 0.3.0：PaymentsService.verifyPayment 下沉到 X402Adapter.verifyAndCredit。
   const verified = (await paymentsService.x402?.verifyAndCredit(txHash, chain)) ?? null
   if (verified) return BigInt(verified.creditedWei)
-  return creditAaEscrowDeposit(txHash, chain ?? resolveChain())
+  return creditAaEscrowDeposit(txHash, chain ?? resolveChain(), priceWei(chain ?? resolveChain()))
+}
+
+/**
+ * 校验「付进 x402 托管金库」的入金并落幂等回执（默认下限 = 全局单次价）。
+ * 订阅走 escrow 通道时由调用方传自己的金额下限（传 0 表示由计划价二次校验）。
+ */
+export async function verifyEscrowDeposit(
+  txHash: string,
+  chain: ChainKey,
+  minWei: bigint = priceWei(chain),
+): Promise<bigint | null> {
+  return creditAaEscrowDeposit(txHash, chain, minWei)
 }
 
 /**

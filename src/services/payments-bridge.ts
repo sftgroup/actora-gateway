@@ -226,6 +226,11 @@ export class PaymentsBridge {
     jobId?: string
     /** 可选：job 内的 milestone 序号，缺省 0。 */
     milestoneId?: number
+    /**
+     * ERC-20 订阅：最少到账数量（代币最小单位，由调用方按计划美元价折算）。
+     * 给了它就不再按原生币 `plan.price` 比较。
+     */
+    expectedUnits?: bigint
     verify: (txHash: string, chain: ChainKey) => Promise<bigint | null>
   }): Promise<{ subscriptionId: number; expiresAt: string; creditedWei: string } | null> {
     const credited = await input.verify(input.txHash, input.chain)
@@ -236,19 +241,23 @@ export class PaymentsBridge {
     )
     const from = (payRows[0]?.from_address ?? '').toLowerCase()
     if (!from || from !== input.subscriber.toLowerCase()) return null
-    try {
-      if (input.agentId < 0) {
-        // Centralized agent — plan price lives in central_plans (no on-chain plan).
-        const { rows } = await getPool().query(
-          `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
-          [input.planId, input.agentId]
-        )
-        if (rows.length && credited < BigInt(String(rows[0].price_wei))) return null
-      } else {
-        const plan = await chainDataReader.getPlan(input.chain as LocalChainKey, input.planId)
-        if (credited < plan.price) return null
-      }
-    } catch { /* plan lookup is best-effort */ }
+    if (input.expectedUnits !== undefined) {
+      if (credited < input.expectedUnits) return null
+    } else {
+      try {
+        if (input.agentId < 0) {
+          // Centralized agent — plan price lives in central_plans (no on-chain plan).
+          const { rows } = await getPool().query(
+            `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
+            [input.planId, input.agentId]
+          )
+          if (rows.length && credited < BigInt(String(rows[0].price_wei))) return null
+        } else {
+          const plan = await chainDataReader.getPlan(input.chain as LocalChainKey, input.planId)
+          if (credited < plan.price) return null
+        }
+      } catch { /* plan lookup is best-effort */ }
+    }
     const sub = await this.registerX402Subscription({
       subscriber: from,
       agentId: input.agentId,
@@ -305,6 +314,18 @@ export class PaymentsBridge {
     if (!Number.isFinite(usd) || usd <= 0) return null
     const priceWei = usdToWei(usd)
     return { priceWei, slug: rows[0].slug }
+  }
+
+  /** USD price of a platform plan → Stripe 最小单位（美分，向上取整）。 */
+  async resolveTenantPlanFiatCents(planId: string): Promise<{ cents: number; slug: string } | null> {
+    const { rows } = await getPool().query(
+      `SELECT price_monthly, slug FROM plans WHERE id = $1 AND is_active = true`,
+      [planId]
+    )
+    if (!rows.length) return null
+    const usd = parseFloat(String(rows[0].price_monthly))
+    if (!Number.isFinite(usd) || usd <= 0) return null
+    return { cents: Math.ceil(usd * 100), slug: rows[0].slug }
   }
 
   /**

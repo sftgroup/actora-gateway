@@ -7,6 +7,7 @@ import request from 'supertest'
 const payeeMock = vi.hoisted(() => vi.fn())
 const subscribeMock = vi.hoisted(() => vi.fn())
 const verifyDirectMock = vi.hoisted(() => vi.fn())
+const COLLECTOR = vi.hoisted(() => '0x1111111111111111111111111111111111111111')
 
 vi.mock('../src/services/agent-payout', () => ({ resolveAgentPayee: payeeMock }))
 vi.mock('../src/services/payments-bridge', () => ({ paymentsBridge: { subscribeX402: subscribeMock } }))
@@ -15,15 +16,30 @@ vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   chainDataReader: {},
 }))
+
 vi.mock('../src/services/x402', () => ({
   x402Available: () => true,
   priceWei: () => 1000n,
   paymentRequired: vi.fn(),
-  paymentRequiredChallenge: () => ({ x402Version: 2, accepts: [] }),
+  // 与真实实现一致：accepts[] 的 payTo 跟随 opts.payTo（agent 维度下必须等于顶层 payTo）
+  paymentRequiredChallenge: (_chain: string, resource?: string, opts?: { payTo?: string }) => ({
+    x402Version: 2,
+    ...(resource ? { resource: { url: resource } } : {}),
+    accepts: [
+      {
+        scheme: 'exact',
+        network: 'eip155:56',
+        amount: '1000',
+        asset: '0x0000000000000000000000000000000000000000',
+        payTo: opts?.payTo ?? COLLECTOR,
+        maxTimeoutSeconds: 300,
+      },
+    ],
+  }),
   stablecoinEntries: () => [],
   x402Guard: (_req: unknown, _res: unknown, next: () => void) => next(),
   collectorEntries: () => [
-    { chain: 'bsc', payTo: '0x1111111111111111111111111111111111111111', priceWei: '1000', maxAmountWei: '', escrow: null, source: 'default' },
+    { chain: 'bsc', payTo: COLLECTOR, priceWei: '1000', maxAmountWei: '', escrow: null, source: 'default' },
   ],
 }))
 
@@ -50,6 +66,7 @@ describe('GET /api/v1/x402/info?agentId=', () => {
 
     expect(res.status).toBe(200)
     expect(res.body.payTo).toBe(PAYEE)
+    expect(res.body.accepts[0].payTo).toBe(PAYEE)
     expect(res.body.payeeSource).toBe('configured')
     expect(payeeMock).toHaveBeenCalledWith(5, expect.any(String))
   })
@@ -67,7 +84,8 @@ describe('GET /api/v1/x402/info?agentId=', () => {
     const res = await request(app).get('/api/v1/x402/info')
 
     expect(res.status).toBe(200)
-    expect(res.body.payTo).toBe('0x1111111111111111111111111111111111111111')
+    expect(res.body.payTo).toBe(COLLECTOR)
+    expect(res.body.accepts[0].payTo).toBe(COLLECTOR)
     expect(payeeMock).not.toHaveBeenCalled()
   })
 })
@@ -93,8 +111,8 @@ describe('POST /api/v1/x402/subscribe', () => {
     expect(subscribeMock).toHaveBeenCalledTimes(1)
 
     // 网关下发的 verify 只校验「打到 payout_address」的交易
-    const arg = subscribeMock.mock.calls[0][0] as { verify: () => Promise<bigint | null> }
-    await expect(arg.verify()).resolves.toBe(1000n)
+    const arg = subscribeMock.mock.calls[0][0] as { verify: (tx: string, chain: string) => Promise<bigint | null> }
+    await expect(arg.verify(TX, 'bsc')).resolves.toBe(1000n)
     expect(verifyDirectMock).toHaveBeenCalledWith(TX, 'bsc', PAYEE)
   })
 

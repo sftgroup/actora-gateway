@@ -280,24 +280,24 @@ const MCP_TOOLS: MCPTool[] = [
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
 
-  // ── ConfigurationRegistry ───────────────────────────────────────────────
+  // ── Agent spec / config（平台 DB：agent_specs）───────────────────────────
   {
     name: 'actora_config_get',
-    description: 'Read a config value by key.',
+    description: 'Read an agent spec/config value by key from the platform DB (not the on-chain ConfigurationRegistry).',
     inputSchema: {
       type: 'object',
-      properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' }, configKey: { type: 'string', description: 'Config key' } },
+      properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' }, configKey: { type: 'string', description: 'Config key (name | description | category | tags | capabilities | skills | card)' } },
       required: ['agentId', 'configKey'],
     },
   },
   {
     name: 'actora_config_list',
-    description: 'List all configurations for an agent.',
+    description: 'List all agent spec/config values for an agent from the platform DB.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
     name: 'actora_config_set',
-    description: 'Set config value on-chain. WRITE operation.',
+    description: 'Config writes are owner-signed on the platform API (PATCH /api/v1/agents/:chain/:id); returns instructions. WRITE operation.',
     inputSchema: {
       type: 'object',
       properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' }, key: { type: 'string' }, value: { type: 'string' }, dataType: { type: 'string', enum: ['string', 'number', 'boolean', 'json'] } },
@@ -305,20 +305,20 @@ const MCP_TOOLS: MCPTool[] = [
     },
   },
 
-  // ── MultiEndpointRegistry ───────────────────────────────────────────────
+  // ── Endpoints（平台 DB：agent_endpoints）─────────────────────────────────
   {
     name: 'actora_endpoint_list',
-    description: 'All registered endpoints.',
+    description: 'All registered endpoints from the platform DB (includes pending/failed).',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
     name: 'actora_endpoint_active',
-    description: 'Only active endpoints.',
+    description: 'Only live endpoints from the platform DB.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
   {
     name: 'actora_endpoint_best_mcp',
-    description: 'Best available MCP endpoint URL.',
+    description: 'Best available MCP endpoint URL from the platform DB.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
   },
 
