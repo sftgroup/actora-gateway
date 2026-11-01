@@ -194,7 +194,13 @@ router.get('/', async (req: Request, res: Response) => {
     const [{ rows }] = await Promise.all([
       pool.query(
         `SELECT chain, id, owner, name, description, tags, capabilities, skills, category, is_active,
-                source, agent_created_at, synced_at, created_at
+                source, agent_created_at, synced_at, created_at,
+                -- 市场卡片的价格语义（088）：上架意图里的计费方式与单价。
+                -- 没有上架记录时为 NULL —— 前端据此不渲染「按次 / Free」这类无依据标签。
+                (SELECT l.pricing_type FROM agent_listings l
+                  WHERE l.chain = agents.chain AND l.agent_id = agents.id) AS pricing_type,
+                (SELECT l.price_wei FROM agent_listings l
+                  WHERE l.chain = agents.chain AND l.agent_id = agents.id) AS price_wei
          FROM agents
          ${whereSql}
          ORDER BY id DESC

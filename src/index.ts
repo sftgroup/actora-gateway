@@ -8,7 +8,7 @@ import helmet from 'helmet'
 import rateLimit from 'express-rate-limit'
 import { config } from './config'
 import { getPool, closePool } from './lib/db'
-import { CHAINS, getProvider } from './services/chain-config'
+import { CHAINS, getProvider, validateChainSlots } from './services/chain-config'
 import { getChallenge, verifyChallenge, authMiddleware, getApiKey, apiKeyAuth } from './middleware/auth'
 import { tenantRateLimiter } from './middleware/rate-limiter'
 import { globalErrorHandler } from './middleware/error-handler'
@@ -303,6 +303,15 @@ process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))
 
 // ── Start ─────────────────────────────────────────────────────────────────
+
+// P1.3：链槽缺项启动即报错。缺 SubscriptionManager / chainId / RPC 的链会在运行期
+// 表现为「订阅判无权限」或 409，与配置错误难以区分，因此拒绝启动并列出全部缺项。
+const chainSlotProblems = validateChainSlots()
+if (chainSlotProblems.length > 0) {
+  console.error('[Actora Gateway] invalid chain slots — refusing to start:')
+  for (const problem of chainSlotProblems) console.error(`  - ${problem}`)
+  process.exit(1)
+}
 
 app.listen(config.port, config.host, () => {
   console.log(`[Actora Gateway] Running on ${config.host}:${config.port}`)

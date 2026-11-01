@@ -10,6 +10,7 @@ import { http } from 'viem'
 import type { Transport } from 'viem'
 import { FetchRequest, JsonRpcProvider } from 'ethers'
 import { config } from '../config'
+import { ZERO_ADDRESS } from '../lib/constants'
 
 export type ChainKey = 'sepolia' | 'bsc' | 'ethereum' | 'base'
 
@@ -357,3 +358,36 @@ export function isCanonicalIdentity(chain: ChainKey): boolean {
 
 /** 已注册链名的运行时集合（normalizeChain 的白名单来源，即 CHAINS 的键）。 */
 const CHAIN_KEYS = Object.keys(CHAINS) as ChainKey[]
+
+/**
+ * 启动期链槽校验（P1.3 遗留项）。
+ *
+ * 为什么必须启动即报错：链槽缺项不会让该链「自动关闭」，而是到第一个请求才暴露 ——
+ * 订阅访问解析读不到 SubscriptionManager 会静默判「无权限」，或由 x402 缺 collector
+ * 返回 409，运维看到的是业务异常而不是配置错误。这里在 listen 之前把所有缺项列全。
+ *
+ * 只校验网关实际用于支付/结算的链（`PAYMENT_CHAINS`）；返回问题清单，空数组 = 通过。
+ */
+export function validateChainSlots(chains: readonly ChainKey[] = PAYMENT_CHAINS): string[] {
+  const problems: string[] = []
+  for (const chain of chains) {
+    const slot = CHAINS[chain]
+    if (!slot) {
+      problems.push(`${chain}: chain slot is not registered`)
+      continue
+    }
+    if (!/^https?:\/\//i.test(slot.rpcUrl)) {
+      problems.push(`${chain}: rpcUrl "${slot.rpcUrl}" is not an http(s) URL`)
+    }
+    if (!Number.isSafeInteger(slot.chainId) || slot.chainId <= 0) {
+      problems.push(`${chain}: chainId ${slot.chainId} is invalid`)
+    }
+    const sm = String(slot.subscriptionManager ?? '')
+    if (!/^0x[0-9a-fA-F]{40}$/.test(sm) || sm.toLowerCase() === ZERO_ADDRESS) {
+      problems.push(
+        `${chain}: subscriptionManager "${sm}" is missing (on-chain subscription access cannot be resolved)`
+      )
+    }
+  }
+  return problems
+}
