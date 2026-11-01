@@ -143,6 +143,12 @@ app.get('/api/v1/auth/challenge', getChallenge)
 app.post('/api/v1/auth/verify', verifyChallenge)
 
 // ── Agents API (public, no auth needed) ────────────────────────────────────
+// 081：订阅计划美元定价（`/:chain/:agentId/plans/:planId/price`）。必须挂在
+// `/agents/central` 之前：后者在**前缀**上挂了 apiKeyAuth + authMiddleware，
+// Express 的 use 中间件对前缀下任何路径都会执行，会把公开的 GET 计划定价当成
+// 未登录请求拦成 401。本路由只匹配五段路径，其余请求原样放行。
+app.use('/api/v1/agents', planPricesRouter)
+
 // 中心化 Agent 管理（JWT）必须先于公共 agentsRouter 挂载，避免 /:id 吞掉 /central。
 
 app.use('/api/v1/agents/central', apiKeyAuth, authMiddleware, agentsCentralRouter)
@@ -156,10 +162,6 @@ app.use('/api/v1/agents/payload-keys', apiKeyAuth, authMiddleware, agentPayloadK
 app.use('/api/v1/agents', agentPayoutRouter)
 // 075：一源多发 —— 发布计划公开可读（只含描述与端点，不含密钥）。
 app.use('/api/v1/agents', agentPublishRouter)
-
-// 081：订阅计划的美元定价（`/:chain/:agentId/plans/:planId/price`）。四段路径，
-// 同样先于公共 agentsRouter 挂载，避免被 /:id 系列规则抢先匹配。
-app.use('/api/v1/agents', planPricesRouter)
 
 app.use('/api/v1/agents', agentsRouter)
 
