@@ -90,6 +90,13 @@ type PublisherEvent =
   | { kind: 'cancel'; providerSubId: string; eventId: string }
   | { kind: 'ignore'; reason: string }
 
+/** Stripe 字段既可能是 id 字符串，也可能是 expand 后的对象。 */
+function stripeId(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value && typeof value === 'object' && typeof (value as any).id === 'string') return (value as any).id
+  return ''
+}
+
 /**
  * 兼容两种载荷：
  *   1) Stripe 事件（`type` + `data.object`）：从 metadata 取 subscriber / plan_id；
@@ -121,7 +128,10 @@ function normalizePublisherEvent(body: any): PublisherEvent {
       subscriber: String(meta.subscriber ?? '').trim().toLowerCase(),
       planId: Number(meta.plan_id ?? meta.planId),
       period: String(meta.period ?? 'month').trim().toLowerCase(),
-      providerSubId: String(obj.subscription ?? obj.id ?? ''),
+      providerSubId:
+        stripeId(obj.subscription) ||
+        stripeId(obj.subscription_details?.subscription) ||
+        stripeId(obj.id),
       eventId,
       amountCents: Number.isFinite(amount) ? amount : null,
     }

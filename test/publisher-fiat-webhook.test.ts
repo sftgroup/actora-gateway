@@ -117,6 +117,33 @@ describe('POST /api/v1/fiat/publisher-webhook/:chain/:agentId', () => {
     ])
   })
 
+  it('invoice.paid 且 subscription 被 expand 成对象 → 取对象 id', async () => {
+    queue(
+      { rows: [{ payment_webhook_secret: SECRET }] },
+      { rows: [{}] },
+      { rows: [{ price_usd_cents: 1900 }] },
+      { rows: [{ id: 10, expires_at: '2026-12-02T00:00:00.000Z' }] },
+    )
+    // Stripe 2025-03-31 起 invoice 的订阅引用在 subscription_details 下，且可能被展开。
+    const body = stripeEvent(
+      'invoice.paid',
+      {
+        id: 'in_1',
+        subscription_details: { subscription: { id: 'sub_expanded', object: 'subscription' } },
+        metadata: { subscriber: SUBSCRIBER, plan_id: String(PLAN_ID) },
+      },
+      'evt_inv_1',
+    )
+
+    const res = await post(`/api/v1/fiat/publisher-webhook/central/${AGENT_ID}`, body, sign(body))
+
+    expect(res.status).toBe(200)
+    const insert = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO fiat_subscriptions'),
+    )
+    expect(insert![1][3]).toBe('sub_expanded')
+  })
+
   it('同一事件重投 → 不重复续期（duplicate）', async () => {
     queue(
       { rows: [{ payment_webhook_secret: SECRET }] },
