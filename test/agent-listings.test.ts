@@ -106,6 +106,8 @@ function setupQuery(opts: QueryOptions = {}) {
             pricing_type: params[3],
             price_usd_cents: params[4],
             price_wei: params[5],
+            payment_link_url: params[6] ?? null,
+            payment_webhook_secret: params[7] ?? null,
             created_at: 't1',
             updated_at: 't2',
           },
@@ -242,7 +244,8 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
     )
     expect(String(insert![0])).not.toContain('status')
     // 082：新增 price_usd_cents（按次权威单价）；079：payment_link_url（BYO 收款链接）。
-    expect(insert![1]).toEqual(['bsc', 7, 'public', 'free', null, null, null])
+    // 083：payment_webhook_secret + 「是否提交密钥」标记（未提交不覆盖原值）。
+    expect(insert![1]).toEqual(['bsc', 7, 'public', 'free', null, null, null, null, false])
   })
 
   it('探活成功 → 端点 live、tags 落为 declared', async () => {
@@ -289,6 +292,8 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
       null, // price_usd_cents：订阅价不走上架行
       '1000000000000000',
       null, // payment_link_url
+      null, // payment_webhook_secret（本次未提交）
+      false, // 未提交密钥 → 保留原值
     ])
 
     // 068：端点写入唯一事实源，状态与探活结果一并落库。
@@ -296,6 +301,30 @@ describe('PUT /api/v1/agent-listings/:chain/:agentId', () => {
       expect.objectContaining({ chain: 'bsc', agentId: 7, kind: 'a2a', url: ENDPOINT, status: 'live' }),
     )
     expect(declareTagsMock).toHaveBeenCalledWith('bsc', 7, ['defi', 'swap'], OWNER.toLowerCase())
+  })
+
+  it('提交支付回调密钥 → 落库但响应只回显「已配置」', async () => {
+    setupQuery()
+
+    const res = await request(app)
+      .put('/api/v1/agent-listings/bsc/7')
+      .send({
+        endpoint: ENDPOINT,
+        protocol: 'a2a',
+        pricingType: 'subscription',
+        paymentLinkUrl: 'https://buy.stripe.com/test_123',
+        paymentWebhookSecret: 'whsec_publisher_secret_123',
+      })
+
+    expect(res.status).toBe(200)
+    expect(res.body.listing.payment_webhook_configured).toBe(true)
+    expect(res.body.listing.payment_webhook_secret).toBeUndefined()
+
+    const insert = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO agent_listings'),
+    )
+    expect(insert![1][7]).toBe('whsec_publisher_secret_123')
+    expect(insert![1][8]).toBe(true)
   })
 
   it('失败后 24h 内重试 → 429 RETRY_TOO_SOON（冷却看端点）', async () => {
@@ -397,7 +426,7 @@ describe('中心化 Agent（chain=central，负 ID）', () => {
     const insert = queryMock.mock.calls.find(([sql]) =>
       String(sql).includes('INSERT INTO agent_listings'),
     )
-    expect(insert![1]).toEqual(['central', -2, 'public', 'subscription', null, '1000000000000000000', null])
+    expect(insert![1]).toEqual(['central', -2, 'public', 'subscription', null, '1000000000000000000', null, null, false])
   })
 
   it('自托管（填 endpoint）→ 仍强制探活', async () => {

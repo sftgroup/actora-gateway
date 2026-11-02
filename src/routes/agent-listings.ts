@@ -20,8 +20,9 @@
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { CHAIN_LABEL, parseListingAgentId, parseListingChain, type ListingChain } from '../lib/listing-id'
 import { apiKeyAuth, authMiddleware } from '../middleware/auth'
-import { parseAgentId, readAgentOwner, readAgentWallet } from '../services/agent-chain'
+import { readAgentOwner, readAgentWallet } from '../services/agent-chain'
 import { checkEndpointSafety, probeListing, type ProbeProtocol, type ProbeResult } from '../services/agent-listing-probe'
 import {
   declareAgentSpecTags,
@@ -43,26 +44,11 @@ const PRICING_TYPES = ['subscription', 'per_call', 'free']
 
 /**
  * 上架支持的链：三条链上市场 + `central`（平台库里 source='central' 的 Agent）。
- * 链上 ID 是 canonical tokenId（正整数）；中心化 ID 是 `agents` 负号全局序列。
+ * 上架 / 定价 / 发布者收款回调共用同一套 ID 解析（见 lib/listing-id）。
  * 其它路由（认领 / 发现器）仍只认 bsc/ethereum/base，因此不改 parseAgentChain。
  */
-type ListingChain = 'bsc' | 'ethereum' | 'base' | 'central'
-const LISTING_CHAINS: readonly ListingChain[] = ['bsc', 'ethereum', 'base', 'central']
-const CHAIN_LABEL = 'bsc / ethereum / base / central'
-
-export function parseListingChain(value: unknown): ListingChain | null {
-  const raw = String(value ?? '').trim().toLowerCase()
-  return (LISTING_CHAINS as readonly string[]).includes(raw) ? (raw as ListingChain) : null
-}
-
-export function parseListingAgentId(chain: ListingChain, value: unknown): number | null {
-  if (chain !== 'central') return parseAgentId(value)
-  const raw = String(value ?? '').trim()
-  if (!/^-\d+$/.test(raw)) return null
-  const id = Number(raw)
-  if (!Number.isSafeInteger(id) || id >= 0 || id < -2_147_483_648) return null
-  return id
-}
+export { CHAIN_LABEL, parseListingAgentId, parseListingChain }
+export type { ListingChain }
 
 /** 067：端点/探活的主来源（068 起不再有 listing 回落）。 */
 function primaryEndpointOf(endpoints: AgentEndpoint[]): AgentEndpoint | null {
@@ -91,8 +77,10 @@ async function buildListingView(row: Record<string, any>): Promise<Record<string
     price_usd_cents: row.price_usd_cents === undefined || row.price_usd_cents === null ? null : Number(row.price_usd_cents),
     /** 历史列（082 起不参与计费），保留供旧客户端兼容。 */
     price_wei: row.price_wei === undefined ? null : row.price_wei,
-    // 开发者自备法币收款链接（BYO）：平台只展示跳转，不代收、不校验到账。
+    // 开发者自备法币收款链接（BYO）：平台只展示跳转，不代收。
     payment_link_url: row.payment_link_url ?? null,
+    // 回调密钥属于机密：公开视图只回显是否已配置，永不返回明文。
+    payment_webhook_configured: Boolean(row.payment_webhook_secret),
     created_at: row.created_at ?? null,
     updated_at: row.updated_at ?? null,
     endpoint: primary?.url ?? '',
@@ -192,6 +180,8 @@ function normalizeListingInput(body: any, opts: { allowEmptyEndpoint?: boolean }
   priceUsdCents?: number | null
   priceWei?: string | null
   paymentLinkUrl?: string | null
+  /** undefined = 不修改；null = 清除；字符串 = 设置。 */
+  paymentWebhookSecret?: string | null
 } {
   const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : ''
   // 中心化 Agent 可以平台托管（没有外部服务 → 不填端点）；链上 Agent 必须自托管。
@@ -278,7 +268,26 @@ function normalizeListingInput(body: any, opts: { allowEmptyEndpoint?: boolean }
     paymentLinkUrl = link
   }
 
-  return { ok: true, endpoint, protocol, tags, visibility, pricingType, priceUsdCents, priceWei, paymentLinkUrl }
+  // 发布者支付回调密钥：只写不读；空字符串表示清除，未传表示保持原值。
+  let paymentWebhookSecret: string | null | undefined
+  if (body.paymentWebhookSecret !== undefined) {
+    if (body.paymentWebhookSecret === null || body.paymentWebhookSecret === '') {
+      paymentWebhookSecret = null
+    } else if (typeof body.paymentWebhookSecret !== 'string') {
+      return { ok: false, error: 'paymentWebhookSecret 必须是字符串' }
+    } else {
+      const secret = body.paymentWebhookSecret.trim()
+      if (secret.length < 16 || secret.length > 200) {
+        return { ok: false, error: 'paymentWebhookSecret 长度必须在 16..200 字符' }
+      }
+      paymentWebhookSecret = secret
+    }
+  }
+
+  return {
+    ok: true, endpoint, protocol, tags, visibility, pricingType, priceUsdCents, priceWei,
+    paymentLinkUrl, paymentWebhookSecret,
+  }
 }
 
 // ── PUT /:chain/:agentId ────────────────────────────────────────────────────
@@ -334,17 +343,23 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
     // agent_listings 只记上架意图（可见性 + 定价）；端点与探活写 agent_endpoints。
     const { rows } = await pool.query(
       `INSERT INTO agent_listings
-         (chain, agent_id, visibility, pricing_type, price_usd_cents, price_wei, payment_link_url, updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+         (chain, agent_id, visibility, pricing_type, price_usd_cents, price_wei, payment_link_url, payment_webhook_secret, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
        ON CONFLICT (chain, agent_id) DO UPDATE
          SET visibility = EXCLUDED.visibility,
              pricing_type = EXCLUDED.pricing_type,
              price_usd_cents = EXCLUDED.price_usd_cents,
              price_wei = EXCLUDED.price_wei,
              payment_link_url = EXCLUDED.payment_link_url,
+             payment_webhook_secret = CASE WHEN $9 THEN EXCLUDED.payment_webhook_secret
+                                           ELSE agent_listings.payment_webhook_secret END,
              updated_at = NOW()
        RETURNING *`,
-      [chain, agentId, input.visibility, input.pricingType, input.priceUsdCents ?? null, input.priceWei, input.paymentLinkUrl ?? null],
+      [
+        chain, agentId, input.visibility, input.pricingType, input.priceUsdCents ?? null, input.priceWei,
+        input.paymentLinkUrl ?? null, input.paymentWebhookSecret ?? null,
+        input.paymentWebhookSecret !== undefined,
+      ],
     )
 
     if (platformHosted) {
