@@ -3,9 +3,9 @@
 // ---------------------------------------------------------------------------
 // `POST /api/v1/payments` 的业务分支（purpose 分发：tenant-plan /
 // agent-subscription；method 分发：chain / x402 / a2a / fiat；mpp 已于
-// payments 0.3.0 退役，调用返回 410；fiat 自 2026-11-01 起由网关自建接回，
-// 见 services/stripe.ts）从路由层
-// 下沉到服务层，路由只负责参数解析与 HTTP 响应映射。业务编排涉及：
+// payments 0.3.0 退役，调用返回 410）。fiat 仅服务平台自营套餐（tenant-plan）；
+// Agent 订阅的法币走开发者自备收款链接，平台不代收（见 agentFiatUnsupported）。
+// 业务分支从路由层下沉到服务层，路由只负责参数解析与 HTTP 响应映射。业务编排涉及：
 //   - paymentsService   （chain 通用引擎调用）
 //   - paymentsBridge    （x402 订阅注册、平台套餐绑定）
 //   - a2aPeriodService  （a2a intent）
@@ -16,14 +16,9 @@ import { paymentsService } from './payments'
 import { paymentsBridge } from './payments-bridge'
 import { a2aPeriodService } from './payments-a2a-period'
 import { verifyAndCredit, x402Available } from './x402'
-import type { ChainKey as GatewayChainKey } from './chain-config'
-import { chainDataReader } from './chain-data-reader'
 import { prepareSubscriptionPayment } from './x402-subscription'
-import { createCheckoutSession, stripeConfigured, weiToCents } from './stripe'
-import { getPlanUsdCents } from './plan-usd-prices'
-import { nativeUsdPrice } from './payout'
-import { config } from '../config'
-import { getPool } from '../lib/db'
+import type { ChainKey as GatewayChainKey } from './chain-config'
+import { createCheckoutSession, stripeConfigured } from './stripe'
 
 /** 业务校验 / 状态码错误：路由层按 status 直接返回，不再走通用 500。 */
 export class PaymentIntentError extends Error {
@@ -92,48 +87,18 @@ export type CreatePaymentIntentResult =
 const STRIPE_MIN_CENTS = 50
 
 /**
- * 法币定价（服务端唯一口径）。**不使用客户端传来的金额**。
+ * Agent 订阅不支持平台代收法币。
  *
- * 定价基准自 2026-11-01 起是**美元**：
- *   1. 计划有 `plan_usd_prices` 记录 → 直接收该美元价（价格稳定，不随行情漂移）；
- *   2. 没有 → 回退旧口径（wei × 汇率）：中心化用 `FIAT_TOKEN_USD_PRICE`，
- *      链上用该链原生币美元价 `PAYOUT_USD_PRICE_<CHAIN>`。
- * @returns null = 计划不存在；0 = 免费计划；缺汇率且无美元价 → 503（宁可不收，不猜汇率）
+ * 法币（卡）轨的设计是「开发者自备收款链接」：上架时填 `payment_link_url`，
+ * 前端只做跳转（详见 agent-listings）。平台**不持有** Agent 订阅的资金，因此
+ * 也不存在「先收后转」的出金与汇率折算。
  */
-export async function resolveFiatAmountCents(agentId: number, planId: number, chain: ChainKey): Promise<number | null> {
-  const usdCents = await getPlanUsdCents(String(chain), agentId, planId)
-
-  if (agentId < 0) {
-    const { rows } = await getPool().query(
-      `SELECT price_wei FROM central_plans WHERE id = $1 AND agent_id = $2 AND active = true`,
-      [planId, agentId]
-    )
-    if (!rows.length) return null
-    if (usdCents !== null) return usdCents
-    const cents = weiToCents(BigInt(String(rows[0].price_wei)), config.fiatTokenUsdPrice)
-    // 计划存在但汇率没配：是「服务不可用」，不能退化成 404（会误导成计划不存在）。
-    if (cents === null) {
-      throw new PaymentIntentError(503, 'fiat: FIAT_TOKEN_USD_PRICE is not configured for central (off-chain) plans')
-    }
-    return cents
-  }
-
-  let priceWei: bigint
-  try {
-    const plan = await chainDataReader.getPlan(chain as GatewayChainKey, planId)
-    priceWei = plan.price
-  } catch {
-    return null
-  }
-  if (usdCents !== null) return usdCents
-  const cents = weiToCents(priceWei, nativeUsdPrice(String(chain)))
-  if (cents === null) {
-    throw new PaymentIntentError(
-      503,
-      `fiat: USD price for chain "${String(chain)}" is not configured (set PAYOUT_USD_PRICE_${String(chain).toUpperCase()})`
-    )
-  }
-  return cents
+function agentFiatUnsupported(): never {
+  throw new PaymentIntentError(
+    409,
+    'fiat: agent subscriptions are paid through the publisher\'s own payment link ' +
+      '(agent list → payment_link_url); the platform does not collect card payments',
+  )
 }
 
 /**
@@ -226,36 +191,9 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
 
   switch (method) {
     case 'fiat': {
-      // 2026-11-01：Stripe 法币订阅重新接回（网关自建，见 services/stripe.ts）。
-      if (!stripeConfigured()) {
-        throw new PaymentIntentError(503, 'fiat (Stripe) is not configured (STRIPE_SECRET_KEY missing)')
-      }
-      if (!subscriber || !agentId || planId === undefined) {
-        throw new PaymentIntentError(400, 'fiat: subscriber, agentId and planId are required')
-      }
-      // 定价只认服务端：客户端即使传 amountCents 也一律忽略（防篡改）。
-      const cents = await resolveFiatAmountCents(agentId, planId, chain)
-      if (cents === null) {
-        throw new PaymentIntentError(404, `fiat: plan #${planId} not found for agent ${agentId}`)
-      }
-      if (cents <= 0) {
-        throw new PaymentIntentError(409, 'fiat: plan is free — no card payment needed')
-      }
-      if (cents < STRIPE_MIN_CENTS) {
-        throw new PaymentIntentError(422, `fiat: plan price (${cents}¢) is below Stripe minimum (${STRIPE_MIN_CENTS}¢)`)
-      }
-      const session = await createCheckoutSession({
-        amountCents: cents,
-        currency: currency ?? 'usd',
-        period: period ?? 'month',
-        subscriber,
-        agentId,
-        planId,
-        chain: String(chain),
-        successUrl,
-        cancelUrl,
-      })
-      return { kind: 'fiat', purpose, paymentId: session.sessionId, sessionUrl: session.url, sessionId: session.sessionId }
+      // 法币轨只服务平台自营套餐（tenant-plan，见上）；Agent 订阅一律走开发者
+      // 自备的收款链接，平台不代收、不出金。
+      return agentFiatUnsupported()
     }
     case 'chain': {
       if (!subscriber || planId === undefined) {

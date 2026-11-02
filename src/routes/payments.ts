@@ -311,7 +311,8 @@ router.get('/info', (_req: Request, res: Response) => {
   const stablecoinEntries = x402?.stablecoinAvailable() ? x402.stablecoinEntries() : []
   res.json({
     rails: {
-      // 2026-11-01 起 fiat（Stripe）由网关自建接回：只看 STRIPE_SECRET_KEY。
+      // fiat 仅代表平台自营套餐（tenant-plan）的卡支付可用性；Agent 订阅的法币
+      // 走发布者自备收款链接（payment_link_url），不经过本端点。
       fiat: { enabled: stripeConfigured() },
       chain: { enabled: true },
       x402: { enabled: x402Available() },

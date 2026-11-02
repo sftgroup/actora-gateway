@@ -179,9 +179,10 @@ export class ActoraPaymentStore implements PaymentStore {
 export const actoraPaymentStore = new ActoraPaymentStore()
 
 // ── Payments bridge: business callbacks from the generic engine ────────────
-// payments 0.3.0 起引擎移除 fiat（Stripe）与 MPP 两条 rail；fiat 于 2026-11-01
-// 由网关自建接回（services/stripe.ts + 下方的 activateStripeSubscription /
-// recordFiatPayout），fiat_subscriptions 仍同时承载 x402 记账。
+// payments 0.3.0 起引擎移除 fiat（Stripe）与 MPP 两条 rail。`fiat_subscriptions`
+// 仍用来承载 **x402 记账**；Stripe 只剩平台自营套餐（tenant-plan）的 checkout，
+// webhook 只调用 `bindTenantPlan`。Agent 订阅的法币走开发者自备收款链接，
+// 平台不代收、不落应收台账。
 
 export class PaymentsBridge {
   /** Register/refresh an x402 (native-token period) subscription. */
@@ -387,135 +388,6 @@ export class PaymentsBridge {
     const from = (payRows[0]?.from_address ?? '').toLowerCase()
     if (!from || from !== input.subscriber.toLowerCase()) return null
     return this.bindTenantPlan({ subscriber: from, planId: input.planId, reference: input.txHash })
-  }
-
-  // ── Fiat（Stripe）订阅落账 ────────────────────────────────────────────────
-  // 2026-11-01 重新接回 Stripe rail：checkout 在 services/stripe.ts，验签后的
-  // 事件由 routes/payments.ts 转到这里落业务状态。金额 / 归属一律取自
-  // Stripe 事件（服务端定价时写进 metadata），不读客户端字段。
-
-  /**
-   * 激活一期订阅（按 provider_sub_id 幂等）。
-   * `expires_at` 取 GREATEST：invoice.paid 续期不会因乱序事件把到期时间回拨。
-   */
-  async activateStripeSubscription(input: {
-    subscriber: string
-    agentId: number
-    planId: number | null
-    providerSubId: string
-    amountCents: number
-    currency: string
-    period: string
-    chain: string | null
-  }): Promise<number> {
-    const seconds = PERIOD_SECONDS[input.period] ?? PERIOD_SECONDS.month
-    const { rows } = await getPool().query(
-      `INSERT INTO fiat_subscriptions
-         (subscriber, agent_id, plan_id, provider, provider_sub_id, status, currency, amount_cents, period, chain, starts_at, expires_at)
-       VALUES ($1, $2, $3, 'stripe', $4, 'active', $5, $6, $7, $8, NOW(), NOW() + ($9 * INTERVAL '1 second'))
-       ON CONFLICT (provider_sub_id) DO UPDATE
-         SET status = 'active',
-             amount_cents = EXCLUDED.amount_cents,
-             currency = EXCLUDED.currency,
-             period = EXCLUDED.period,
-             chain = COALESCE(EXCLUDED.chain, fiat_subscriptions.chain),
-             expires_at = GREATEST(COALESCE(fiat_subscriptions.expires_at, NOW()), EXCLUDED.expires_at),
-             updated_at = NOW()
-       RETURNING id`,
-      [
-        input.subscriber.toLowerCase(),
-        input.agentId,
-        input.planId,
-        input.providerSubId,
-        input.currency.toLowerCase(),
-        input.amountCents,
-        input.period,
-        input.chain,
-        seconds,
-      ]
-    )
-    const id = Number(rows[0].id)
-    log.info(`stripe subscription active (id=${id}, agent=${input.agentId}, sub=${input.providerSubId}, period=${input.period})`)
-    return id
-  }
-
-  /**
-   * 记一条发布者应收（零抽成：platform_cut_cents = 0）。
-   * `invoice_id` 唯一索引保证同一期账单只落一次（webhook 重投安全）。
-   * @returns true = 本期新记入；false = 已记过（重复事件 / 首期已由 checkout 落账）
-   */
-  async recordFiatPayout(input: {
-    subscriptionId: number
-    agentId: number
-    chain: string | null
-    amountCents: number
-    currency: string
-    invoiceId: string
-  }): Promise<boolean> {
-    try {
-      let creator: string | null = null
-      if (input.chain) {
-        const { rows } = await getPool().query(
-          `SELECT owner FROM agents WHERE chain = $1 AND id = $2`,
-          [input.chain, input.agentId]
-        )
-        creator = rows[0]?.owner ?? null
-      }
-      const { rows } = await getPool().query(
-        `INSERT INTO fiat_payouts
-           (subscription_id, creator, agent_id, amount_cents, currency, platform_cut_cents, status, invoice_id)
-         VALUES ($1, $2, $3, $4, $5, 0, 'pending', $6)
-         ON CONFLICT (invoice_id) DO NOTHING
-         RETURNING id`,
-        [input.subscriptionId, creator, input.agentId, input.amountCents, input.currency.toLowerCase(), input.invoiceId]
-      )
-      return rows.length > 0
-    } catch (err) {
-      // 应收台账属辅助链路：写失败不能让 Stripe 重投（订阅已激活）。
-      log.warn(`recordFiatPayout failed (sub=${input.subscriptionId}, invoice=${input.invoiceId}): ${(err as Error).message}`)
-      return false
-    }
-  }
-
-  /** 续期一期（invoice.paid）：到期时间只前进不后退。 */
-  async extendStripeSubscription(providerSubId: string, amountCents: number, currency: string): Promise<void> {
-    const sub = await this.findStripeSubscription(providerSubId)
-    if (!sub) return
-    const seconds = PERIOD_SECONDS[sub.period ?? 'month'] ?? PERIOD_SECONDS.month
-    await getPool().query(
-      `UPDATE fiat_subscriptions
-          SET status = 'active',
-              amount_cents = $2,
-              currency = $3,
-              expires_at = GREATEST(COALESCE(expires_at, NOW()), NOW()) + ($4 * INTERVAL '1 second'),
-              updated_at = NOW()
-        WHERE provider_sub_id = $1`,
-      [providerSubId, amountCents, currency.toLowerCase(), seconds]
-    )
-    log.info(`stripe subscription renewed (sub=${providerSubId}, +${seconds}s)`)
-  }
-
-  /** 订阅状态变更（payment_failed → past_due；subscription.deleted → cancelled）。 */
-  async setStripeSubscriptionStatus(providerSubId: string, status: 'past_due' | 'cancelled'): Promise<void> {
-    await getPool().query(
-      `UPDATE fiat_subscriptions SET status = $2, updated_at = NOW() WHERE provider_sub_id = $1`,
-      [providerSubId, status]
-    )
-  }
-
-  /** 按 provider_sub_id 取归属（invoice.* 事件只带 subscription 与 metadata）。 */
-  async findStripeSubscription(providerSubId: string): Promise<{
-    id: number
-    agent_id: number
-    plan_id: number | null
-    chain: string | null
-    period: string | null
-  } | null> {
-    const { rows } = await getPool().query(
-      `SELECT id, agent_id, plan_id, chain, period FROM fiat_subscriptions WHERE provider_sub_id = $1 LIMIT 1`,
-      [providerSubId]
-    )
-    return rows[0] ?? null
   }
 }
 

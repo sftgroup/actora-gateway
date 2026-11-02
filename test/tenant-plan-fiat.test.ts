@@ -1,16 +1,14 @@
 // ---------------------------------------------------------------------------
-// tenant-plan 法币轨（B 端套餐走网关自建 Stripe）
+// tenant-plan 法币轨（B 端套餐走平台自建 Stripe）
 // ---------------------------------------------------------------------------
-// 2026-11-01 前该分支返回 410；现在应真实建 Checkout Session，并在
-// checkout.session.completed 里 bindTenantPlan（不进 fiat_subscriptions，
-// 因为该表以 agent_id 为维度）。
+// 平台 Stripe 只服务「用平台账户买平台自己的套餐」：checkout.session.completed
+// 里 bindTenantPlan（不进 fiat_subscriptions，该表以 agent_id 为维度）。
+// Agent 订阅的法币走开发者自备收款链接，不进平台账户。
 // ---------------------------------------------------------------------------
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const resolveCentsMock = vi.hoisted(() => vi.fn())
 const bindTenantPlanMock = vi.hoisted(() => vi.fn())
-const activateStripeMock = vi.hoisted(() => vi.fn())
-const recordPayoutMock = vi.hoisted(() => vi.fn())
 const checkoutMock = vi.hoisted(() => vi.fn())
 const stripeConfiguredMock = vi.hoisted(() => vi.fn())
 
@@ -18,24 +16,16 @@ vi.mock('../src/services/payments-bridge', () => ({
   paymentsBridge: {
     resolveTenantPlanFiatCents: resolveCentsMock,
     bindTenantPlan: bindTenantPlanMock,
-    activateStripeSubscription: activateStripeMock,
-    recordFiatPayout: recordPayoutMock,
-    findStripeSubscription: vi.fn(),
-    extendStripeSubscription: vi.fn(),
-    setStripeSubscriptionStatus: vi.fn(),
   },
 }))
 vi.mock('../src/services/stripe', () => ({
   createCheckoutSession: checkoutMock,
   stripeConfigured: stripeConfiguredMock,
-  weiToCents: vi.fn(),
 }))
 vi.mock('../src/services/payments', () => ({ paymentsService: {} }))
 vi.mock('../src/services/payments-a2a-period', () => ({ a2aPeriodService: {} }))
 vi.mock('../src/services/x402', () => ({ verifyAndCredit: vi.fn(), x402Available: () => true }))
 vi.mock('../src/services/x402-subscription', () => ({ prepareSubscriptionPayment: vi.fn() }))
-vi.mock('../src/services/plan-usd-prices', () => ({ getPlanUsdCents: vi.fn() }))
-vi.mock('../src/services/payout', () => ({ nativeUsdPrice: vi.fn() }))
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: vi.fn() }) }))
 vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -124,8 +114,6 @@ describe('handleStripeEvent — tenant-plan', () => {
       planId: 'plan_pro',
       reference: 'sub_123',
     })
-    expect(activateStripeMock).not.toHaveBeenCalled()
-    expect(recordPayoutMock).not.toHaveBeenCalled()
   })
 
   it('缺少 tenant_plan_id → 不绑定也不落订阅（留痕后返回）', async () => {
@@ -139,6 +127,5 @@ describe('handleStripeEvent — tenant-plan', () => {
     } as any)
 
     expect(bindTenantPlanMock).not.toHaveBeenCalled()
-    expect(activateStripeMock).not.toHaveBeenCalled()
   })
 })

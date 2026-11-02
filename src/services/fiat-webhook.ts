@@ -1,14 +1,14 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — Stripe 事件 → 订阅状态（法币订阅轨的业务侧）
+// Actora Gateway — Stripe 事件 → 平台套餐绑定（tenant-plan）
 // ---------------------------------------------------------------------------
-// 路由只做验签与 HTTP 映射；这里把校验过的事件翻译成 fiat_subscriptions /
-// fiat_payouts 的写入。所有归属字段都取自 Stripe 事件（checkout 时由服务端
-// 写进 metadata），因此伪造客户端参数无法改归属或金额。
+// 路由只做验签与 HTTP 映射；这里把校验过的事件翻译成 `bindTenantPlan`。
+// 所有归属字段都取自 Stripe 事件（checkout 时由服务端写进 metadata），
+// 因此伪造客户端参数无法改归属。
 //
-// 幂等：
-//   - fiat_subscriptions.provider_sub_id 唯一 → checkout / invoice 重复事件只更新
-//   - fiat_payouts.invoice_id 唯一 → 同一期账单只记一次应收
-//   - 首期账单在 checkout 事件里落账，invoice.paid 遇到冲突即跳过续期（避免双计）
+// 边界：**Agent 订阅的法币不由平台代收**——开发者在上架时填自己的收款链接
+// （`agent_listings.payment_link_url`），前端只做跳转。因此本文件不再处理
+// agent 订阅，也不写 `fiat_subscriptions` / `fiat_payouts`；平台 Stripe 只服务
+// 「用平台账户买平台自己的套餐」这一种场景（平台即卖方，无第三方收款）。
 // ---------------------------------------------------------------------------
 
 import type { StripeEvent } from './stripe'
@@ -25,79 +25,26 @@ export async function handleStripeEvent(event: StripeEvent): Promise<void> {
       const providerSubId = String(session.subscription ?? session.id ?? '')
       if (!subscriber || !providerSubId) return
 
-      // B 端套餐（tenant-plan）：只绑定套餐，不进 fiat_subscriptions
-      // （该表以 agent_id 为主键维度）。套餐本身无到期时间，续期无需重复落账。
-      if (String(meta.purpose ?? '') === 'tenant-plan') {
-        const tenantPlanId = String(meta.tenant_plan_id ?? '')
-        if (!tenantPlanId) {
-          log.warn(`stripe ${event.type}: tenant-plan missing tenant_plan_id (subscriber=${subscriber})`)
-          return
-        }
-        await paymentsBridge.bindTenantPlan({ subscriber, planId: tenantPlanId, reference: providerSubId })
+      if (String(meta.purpose ?? '') !== 'tenant-plan') {
+        // 平台不代收 Agent 订阅：这类 session 不应再被创建，出现了只留痕。
+        log.warn(
+          `stripe ${event.type}: ignoring non-tenant-plan session (purpose=${meta.purpose ?? '-'}, agent=${meta.agent_id ?? '-'}); ` +
+            'agent subscriptions must use the publisher\'s own payment link'
+        )
         return
       }
 
-      const agentId = Number(meta.agent_id ?? 0)
-      const planId = Number(meta.plan_id ?? 0)
-      if (!agentId || !planId) {
-        log.warn(`stripe ${event.type}: missing metadata (agent=${meta.agent_id}, plan=${meta.plan_id})`)
+      const tenantPlanId = String(meta.tenant_plan_id ?? '')
+      if (!tenantPlanId) {
+        log.warn(`stripe ${event.type}: tenant-plan missing tenant_plan_id (subscriber=${subscriber})`)
         return
       }
-      const amountCents = Number(session.amount_total ?? 0)
-      const currency = String(session.currency ?? 'usd')
-      const period = String(meta.period ?? 'month')
-      const chain = meta.chain ? String(meta.chain) : null
-      const subscriptionId = await paymentsBridge.activateStripeSubscription({
-        subscriber, agentId, planId, providerSubId, amountCents, currency, period, chain,
-      })
-      // 首期应收：只有知道 invoice id 时才记，否则交给 invoice.paid（避免漏记或双计）。
-      const invoiceId = String(session.invoice ?? '')
-      if (invoiceId) {
-        await paymentsBridge.recordFiatPayout({
-          subscriptionId, agentId, chain, amountCents, currency, invoiceId,
-        })
-      }
-      return
-    }
-
-    case 'invoice.paid': {
-      const invoice = event.object
-      const providerSubId = String(invoice.subscription ?? '')
-      if (!providerSubId) return
-      const sub = await paymentsBridge.findStripeSubscription(providerSubId)
-      if (!sub) {
-        // 可能是别的系统（或本网关重启前）的订阅：忽略但要留痕，返回 200 不重试。
-        log.warn(`stripe invoice.paid: unknown subscription ${providerSubId}`)
-        return
-      }
-      const amountCents = Number(invoice.amount_paid ?? 0)
-      const currency = String(invoice.currency ?? 'usd')
-      const inserted = await paymentsBridge.recordFiatPayout({
-        subscriptionId: sub.id,
-        agentId: sub.agent_id,
-        chain: sub.chain,
-        amountCents,
-        currency,
-        invoiceId: String(invoice.id ?? ''),
-      })
-      if (!inserted) return // 首期已在 checkout 落账，或事件重复
-      await paymentsBridge.extendStripeSubscription(providerSubId, amountCents, currency)
-      return
-    }
-
-    case 'invoice.payment_failed': {
-      const providerSubId = String(event.object.subscription ?? '')
-      if (providerSubId) await paymentsBridge.setStripeSubscriptionStatus(providerSubId, 'past_due')
-      return
-    }
-
-    case 'customer.subscription.deleted': {
-      const providerSubId = String(event.object.id ?? '')
-      if (providerSubId) await paymentsBridge.setStripeSubscriptionStatus(providerSubId, 'cancelled')
+      await paymentsBridge.bindTenantPlan({ subscriber, planId: tenantPlanId, reference: providerSubId })
       return
     }
 
     default:
+      // 平台套餐不设到期时间，invoice.* / subscription.* 无需落账。
       log.info(`stripe webhook ignored: ${event.type}`)
   }
 }

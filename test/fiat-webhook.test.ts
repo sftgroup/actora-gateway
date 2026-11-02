@@ -1,23 +1,13 @@
-// Actora Gateway — Stripe 事件落账单测（法币订阅轨）
-// 覆盖：checkout 激活+首期应收、invoice.paid 续期与去重、payment_failed/deleted
-//       状态迁移、未知订阅与缺 metadata 的静默忽略。
+// Actora Gateway — Stripe 事件 → 平台套餐绑定单测
+// 口径：平台 Stripe 只服务 tenant-plan（B 端买平台自己的套餐）。
+//       Agent 订阅的法币走开发者自备收款链接，平台不代收 → 一律忽略。
 // 桥接层与日志全 mock，不碰 DB / 网络。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 
-const activateMock = vi.hoisted(() => vi.fn())
-const payoutMock = vi.hoisted(() => vi.fn())
-const extendMock = vi.hoisted(() => vi.fn())
-const statusMock = vi.hoisted(() => vi.fn())
-const findMock = vi.hoisted(() => vi.fn())
+const bindTenantPlanMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/services/payments-bridge', () => ({
-  paymentsBridge: {
-    activateStripeSubscription: activateMock,
-    recordFiatPayout: payoutMock,
-    extendStripeSubscription: extendMock,
-    setStripeSubscriptionStatus: statusMock,
-    findStripeSubscription: findMock,
-  },
+  paymentsBridge: { bindTenantPlan: bindTenantPlanMock },
 }))
 
 vi.mock('../src/services/chain-data-reader', () => ({
@@ -30,154 +20,108 @@ function event(type: string, object: Record<string, unknown>) {
   return { id: 'evt_1', type, object }
 }
 
-const SESSION_META = {
-  subscriber: '0xABC',
-  agent_id: '42',
-  plan_id: '7',
-  chain: 'bsc',
-  period: 'month',
+const TENANT_META = {
+  purpose: 'tenant-plan',
+  subscriber: 'tenant@example.com',
+  tenant_plan_id: 'plan_pro',
 }
 
 beforeEach(() => {
-  activateMock.mockReset().mockResolvedValue(11)
-  payoutMock.mockReset().mockResolvedValue(true)
-  extendMock.mockReset().mockResolvedValue(undefined)
-  statusMock.mockReset().mockResolvedValue(undefined)
-  findMock.mockReset().mockResolvedValue(null)
+  bindTenantPlanMock.mockReset().mockResolvedValue(undefined)
 })
 
-describe('checkout.session.completed', () => {
-  it('激活订阅并记首期应收（金额取自 Stripe，不读客户端）', async () => {
+describe('checkout.session.completed — tenant-plan', () => {
+  it('按 metadata 绑定套餐，reference 取 subscription id', async () => {
     await handleStripeEvent(
       event('checkout.session.completed', {
         id: 'cs_1',
         subscription: 'sub_1',
-        invoice: 'in_1',
-        amount_total: 1250,
-        currency: 'USD',
-        metadata: SESSION_META,
+        metadata: TENANT_META,
       })
     )
 
-    expect(activateMock).toHaveBeenCalledWith({
-      subscriber: '0xABC',
-      agentId: 42,
-      planId: 7,
-      providerSubId: 'sub_1',
-      amountCents: 1250,
-      currency: 'USD',
-      period: 'month',
-      chain: 'bsc',
-    })
-    expect(payoutMock).toHaveBeenCalledWith({
-      subscriptionId: 11,
-      agentId: 42,
-      chain: 'bsc',
-      amountCents: 1250,
-      currency: 'USD',
-      invoiceId: 'in_1',
+    expect(bindTenantPlanMock).toHaveBeenCalledWith({
+      subscriber: 'tenant@example.com',
+      planId: 'plan_pro',
+      reference: 'sub_1',
     })
   })
 
-  it('没有 invoice id → 只激活，应收交给 invoice.paid（避免双计）', async () => {
-    await handleStripeEvent(
-      event('checkout.session.completed', {
-        id: 'cs_1',
-        subscription: 'sub_1',
-        amount_total: 1250,
-        currency: 'usd',
-        metadata: SESSION_META,
-      })
-    )
-    expect(activateMock).toHaveBeenCalledTimes(1)
-    expect(payoutMock).not.toHaveBeenCalled()
-  })
-
-  it('缺少归属 metadata → 不落账', async () => {
-    await handleStripeEvent(
-      event('checkout.session.completed', { id: 'cs_1', subscription: 'sub_1', metadata: {} })
-    )
-    expect(activateMock).not.toHaveBeenCalled()
-    expect(payoutMock).not.toHaveBeenCalled()
-  })
-
-  it('无 subscription 也无 id → 不落账', async () => {
-    await handleStripeEvent(event('checkout.session.completed', { metadata: SESSION_META }))
-    expect(activateMock).not.toHaveBeenCalled()
+  it('无 subscription → reference 退回 session id', async () => {
+    await handleStripeEvent(event('checkout.session.completed', { id: 'cs_2', metadata: TENANT_META }))
+    expect(bindTenantPlanMock).toHaveBeenCalledWith({
+      subscriber: 'tenant@example.com',
+      planId: 'plan_pro',
+      reference: 'cs_2',
+    })
   })
 
   it('async_payment_succeeded 走同一路径', async () => {
     await handleStripeEvent(
       event('checkout.session.async_payment_succeeded', {
-        id: 'cs_2',
-        subscription: 'sub_2',
-        amount_total: 999,
-        currency: 'usd',
-        metadata: SESSION_META,
+        id: 'cs_3',
+        subscription: 'sub_3',
+        metadata: TENANT_META,
       })
     )
-    expect(activateMock).toHaveBeenCalledTimes(1)
-  })
-})
-
-describe('invoice.paid', () => {
-  it('未知订阅 → 忽略（不重投、不报错）', async () => {
-    findMock.mockResolvedValue(null)
-    await handleStripeEvent(event('invoice.paid', { id: 'in_9', subscription: 'sub_x', amount_paid: 1250 }))
-    expect(payoutMock).not.toHaveBeenCalled()
-    expect(extendMock).not.toHaveBeenCalled()
-  })
-
-  it('新一期账单 → 记应收并续期', async () => {
-    findMock.mockResolvedValue({ id: 11, agent_id: 42, plan_id: 7, chain: 'bsc', period: 'month' })
-    payoutMock.mockResolvedValue(true)
-
-    await handleStripeEvent(
-      event('invoice.paid', { id: 'in_2', subscription: 'sub_1', amount_paid: 1250, currency: 'usd' })
-    )
-
-    expect(payoutMock).toHaveBeenCalledWith({
-      subscriptionId: 11,
-      agentId: 42,
-      chain: 'bsc',
-      amountCents: 1250,
-      currency: 'usd',
-      invoiceId: 'in_2',
+    expect(bindTenantPlanMock).toHaveBeenCalledWith({
+      subscriber: 'tenant@example.com',
+      planId: 'plan_pro',
+      reference: 'sub_3',
     })
-    expect(extendMock).toHaveBeenCalledWith('sub_1', 1250, 'usd')
   })
 
-  it('重复 / 首期已落账（invoice_id 冲突）→ 不重复续期', async () => {
-    findMock.mockResolvedValue({ id: 11, agent_id: 42, plan_id: 7, chain: 'bsc', period: 'month' })
-    payoutMock.mockResolvedValue(false)
-
+  it('缺少 subscriber 或 session 标识 → 不绑定', async () => {
     await handleStripeEvent(
-      event('invoice.paid', { id: 'in_1', subscription: 'sub_1', amount_paid: 1250, currency: 'usd' })
+      event('checkout.session.completed', { id: 'cs_4', metadata: { purpose: 'tenant-plan' } })
     )
-    expect(extendMock).not.toHaveBeenCalled()
+    await handleStripeEvent(
+      event('checkout.session.completed', { metadata: { ...TENANT_META, subscriber: '' } })
+    )
+    expect(bindTenantPlanMock).not.toHaveBeenCalled()
   })
 
-  it('缺少 subscription → 直接忽略', async () => {
-    await handleStripeEvent(event('invoice.paid', { id: 'in_1' }))
-    expect(findMock).not.toHaveBeenCalled()
+  it('缺 tenant_plan_id → 不绑定', async () => {
+    await handleStripeEvent(
+      event('checkout.session.completed', {
+        id: 'cs_5',
+        subscription: 'sub_5',
+        metadata: { purpose: 'tenant-plan', subscriber: 'tenant@example.com' },
+      })
+    )
+    expect(bindTenantPlanMock).not.toHaveBeenCalled()
   })
 })
 
-describe('状态类事件', () => {
-  it('invoice.payment_failed → past_due', async () => {
+describe('Agent 订阅事件 → 平台不代收', () => {
+  it('purpose=agent-subscription → 忽略（不落账、不绑定）', async () => {
+    await handleStripeEvent(
+      event('checkout.session.completed', {
+        id: 'cs_6',
+        subscription: 'sub_6',
+        metadata: { purpose: 'agent-subscription', subscriber: '0xabc', agent_id: '42', plan_id: '7' },
+      })
+    )
+    expect(bindTenantPlanMock).not.toHaveBeenCalled()
+  })
+
+  it('缺 purpose 的历史 session → 同样忽略', async () => {
+    await handleStripeEvent(
+      event('checkout.session.completed', {
+        id: 'cs_7',
+        subscription: 'sub_7',
+        metadata: { subscriber: '0xabc', agent_id: '42' },
+      })
+    )
+    expect(bindTenantPlanMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('其余事件', () => {
+  it('invoice.* / subscription.* → 不做任何写入', async () => {
+    await handleStripeEvent(event('invoice.paid', { id: 'in_1', subscription: 'sub_1', amount_paid: 1250 }))
     await handleStripeEvent(event('invoice.payment_failed', { subscription: 'sub_1' }))
-    expect(statusMock).toHaveBeenCalledWith('sub_1', 'past_due')
-  })
-
-  it('customer.subscription.deleted → cancelled', async () => {
     await handleStripeEvent(event('customer.subscription.deleted', { id: 'sub_1' }))
-    expect(statusMock).toHaveBeenCalledWith('sub_1', 'cancelled')
-  })
-
-  it('未识别事件 → 不做任何写入', async () => {
-    await handleStripeEvent(event('customer.created', { id: 'cus_1' }))
-    expect(activateMock).not.toHaveBeenCalled()
-    expect(payoutMock).not.toHaveBeenCalled()
-    expect(statusMock).not.toHaveBeenCalled()
+    expect(bindTenantPlanMock).not.toHaveBeenCalled()
   })
 })

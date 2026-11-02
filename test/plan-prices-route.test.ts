@@ -1,6 +1,7 @@
 // Actora Gateway — 计划美元定价路由单测（/api/v1/agents/:chain/:agentId/plans/:planId/price）
-// 覆盖：参数校验 400 / 计划不存在 404 / 公开读取（usd vs derived）/
+// 覆盖：参数校验 400 / 计划不存在 404 / 公开读取（已定价 usd vs 未定价 unpriced）/
 //       未登录 401 / 非 owner 403 / 中心化写价同步 wei / 撤销无记录 404。
+// 美元价是唯一权威值：未定价不再按汇率兜底折算。
 // DB、鉴权、owner 校验全 mock，无网络。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import express from 'express'
@@ -8,13 +9,10 @@ import request from 'supertest'
 
 const queryMock = vi.hoisted(() => vi.fn())
 const ownerMock = vi.hoisted(() => vi.fn())
-const nativeUsdPriceMock = vi.hoisted(() => vi.fn())
 const chainGetPlanMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: queryMock }) }))
 vi.mock('../src/config', () => ({ config: { fiatTokenUsdPrice: 1 } }))
-vi.mock('../src/services/payout', () => ({ nativeUsdPrice: nativeUsdPriceMock }))
-vi.mock('../src/services/stripe', () => ({ weiToCents: () => 4242 }))
 // 链上兜底读：默认「读不到」，需要时在用例里给值（避免单测触网）。
 vi.mock('../src/services/chain-data-reader', () => ({ chainDataReader: { getPlan: chainGetPlanMock } }))
 
@@ -56,7 +54,6 @@ const URL = '/api/v1/agents/bsc/42/plans/7/price'
 beforeEach(() => {
   queryMock.mockReset()
   ownerMock.mockReset().mockResolvedValue({ ok: true, address: '0xowner', central: false })
-  nativeUsdPriceMock.mockReset().mockReturnValue(3000)
   chainGetPlanMock.mockReset().mockRejectedValue(new Error('plan not found'))
 })
 
@@ -78,7 +75,7 @@ describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
     chainGetPlanMock.mockResolvedValue({ agentId: 42, price: 10n ** 18n })
     const res = await request(app).get(URL)
     expect(res.status).toBe(200)
-    expect(res.body).toMatchObject({ priceUsdCents: null, source: 'derived' })
+    expect(res.body).toMatchObject({ priceUsdCents: null, source: 'unpriced' })
   })
 
   it('链上 planId 属于别的 agent → 仍 404（不串号）', async () => {
@@ -99,7 +96,7 @@ describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
     expect(res.body).toMatchObject({ priceUsdCents: 1500, effectiveUsdCents: 1500, source: 'usd' })
   })
 
-  it('未定价 → source=derived（按汇率折算，便于前端显示）', async () => {
+  it('未定价 → source=unpriced（不再按汇率兜底）', async () => {
     queryMock.mockImplementation((sql: string) =>
       sql.includes('plan_usd_prices')
         ? Promise.resolve({ rows: [] })
@@ -107,7 +104,7 @@ describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
     )
     const res = await request(app).get(URL)
     expect(res.status).toBe(200)
-    expect(res.body).toMatchObject({ priceUsdCents: null, effectiveUsdCents: 4242, source: 'derived' })
+    expect(res.body).toMatchObject({ priceUsdCents: null, effectiveUsdCents: null, source: 'unpriced' })
   })
 })
 
@@ -171,10 +168,10 @@ describe('DELETE /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
     expect(res.status).toBe(404)
   })
 
-  it('撤销成功 → 回退到汇率折算', async () => {
+  it('撤销成功 → 回到未定价（链上仍按 wei 收）', async () => {
     queryMock.mockResolvedValue({ rowCount: 1 })
     const res = await request(app).delete(URL).set('Authorization', 'Bearer t')
     expect(res.status).toBe(200)
-    expect(res.body).toMatchObject({ success: true, source: 'derived' })
+    expect(res.body).toMatchObject({ success: true, source: 'unpriced' })
   })
 })

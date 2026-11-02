@@ -235,30 +235,18 @@ export const config = {
   publicRpcLimitBase: parseInt(process.env.PUBLIC_RPC_LIMIT_BASE || '40', 10),
   publicRpcLimitSepolia: parseInt(process.env.PUBLIC_RPC_LIMIT_SEPOLIA || '60', 10),
 
-  // ── Fiat subscriptions (A1 / 法币订阅) ───────────────────────────────────
-  // 2026-11-01：Stripe rail 已在本仓重新接回（services/stripe.ts），三条 env：
+  // ── Fiat（平台自营套餐 tenant-plan）────────────────────────────────────
+  // 平台 Stripe 只负责「用平台账户买平台自己的套餐」；Agent 订阅的法币由发布者
+  // 自备收款链接（agent_listings.payment_link_url），平台不代收。
   //   STRIPE_SECRET_KEY     创建 Checkout Session（缺失 → 前端法币入口置灰）
   //   STRIPE_WEBHOOK_SECRET 验签（缺失 → POST /payments/webhook 返回 503）
   //   STRIPE_API_BASE       默认 https://api.stripe.com/v1（测试可指向 mock）
   stripeSecretKey: process.env.STRIPE_SECRET_KEY || '',
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET || '',
   stripeApiBase: (process.env.STRIPE_API_BASE || 'https://api.stripe.com/v1').replace(/\/$/, ''),
-  // 历史收益换算（usdToWei）；中心化 Agent 的计划价无链上原生币，法币定价时用它兜底。
+  // 中心化 Agent 没有链上原生币计价，计划美元价 → 内部 wei 镜像按此单位价换算
+  // （正常就是 1，不是行情汇率）。
   fiatTokenUsdPrice: parseFloat(process.env.FIAT_TOKEN_USD_PRICE || '1'),
-
-  // ── Fiat payout settlement（平台代收 → 链上代付）──────────────────────────
-  // 默认关闭：只有 PAYOUT_ENABLED=true 才会真正签名发交易（避免误触发资金转移）。
-  payoutEnabled: process.env.PAYOUT_ENABLED === 'true',
-  // 平台出金热钱包私钥（只用于向发布者转原生币；与 AA_DEPLOYER_PRIVATE_KEY 分离）。
-  payoutPrivateKey: process.env.PAYOUT_PRIVATE_KEY || '',
-  // 换算口径：美分 → 原生币 wei = (cents / 100) / usdPrice × 1e18。
-  // 必须逐链配置真实价格；未配置（0）的链**拒绝结算**（宁可不发，不可发错量）。
-  payoutNativeUsdPriceBsc: parseFloat(process.env.PAYOUT_USD_PRICE_BSC || '0'),
-  payoutNativeUsdPriceEthereum: parseFloat(process.env.PAYOUT_USD_PRICE_ETHEREUM || '0'),
-  payoutNativeUsdPriceBase: parseFloat(process.env.PAYOUT_USD_PRICE_BASE || '0'),
-  // 单次结算下限（美分，默认 $5，避免 dust 出金）与上限（美分，0 = 不限制）。
-  payoutMinCents: parseInt(process.env.PAYOUT_MIN_CENTS || '500', 10),
-  payoutMaxCents: parseInt(process.env.PAYOUT_MAX_CENTS || '0', 10),
 
   // ── x402 pay-per-request (A2) ────────────────────────────────────────────
   // Enabled when X402_ENABLED=true; pay-to wallet receives native-token

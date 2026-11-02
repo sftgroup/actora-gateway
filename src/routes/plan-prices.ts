@@ -3,13 +3,14 @@
 // ---------------------------------------------------------------------------
 //   GET    /api/v1/agents/:chain/:agentId/plans/:planId/price  → 读当前定价
 //   PUT    /api/v1/agents/:chain/:agentId/plans/:planId/price  → 写美元价（作者）
-//   DELETE /api/v1/agents/:chain/:agentId/plans/:planId/price  → 撤销美元价（回退汇率）
+//   DELETE /api/v1/agents/:chain/:agentId/plans/:planId/price  → 撤销美元价（链上仍按 wei 收）
 //
 // 语义：
-//   - 写入后法币轨**直接**按 priceUsdCents 收款（价格稳定，不随行情漂移）；
+//   - 法币（卡）轨不再由平台代收，Agent 订阅走开发者自备收款链接；因此这里
+//     只维护「美元价」本身，**不再有 wei × 汇率的兜底折算**；
 //   - 链上合约已冻结仍按 wei 收，所以链上计划只在 DB 存美元镜像；
 //   - 中心化计划的 wei 价是内部计价单位，写入美元价时同步重算 price_wei，
-//     保证 x402 / AA 通道与卡支付的「同一计划同一价」。
+//     保证 x402 / AA 通道与展示的「同一计划同一价」。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -18,8 +19,6 @@ import { config } from '../config'
 import { getPool } from '../lib/db'
 import { chainDataReader } from '../services/chain-data-reader'
 import type { ChainKey } from '../services/chain-config'
-import { nativeUsdPrice } from '../services/payout'
-import { weiToCents } from '../services/stripe'
 import {
   clearPlanUsdCents,
   getPlanUsdCents,
@@ -61,7 +60,7 @@ function parseRef(req: Request, res: Response): PlanRef | null {
 }
 
 /**
- * 计划是否存在，以及它的 wei 价（用于汇率折算的兜底展示）。
+ * 计划是否存在，以及它的 wei 价（链上 / 中心化通道的实际收款金额）。
  * 中心化 → central_plans；链上 → 事件索引出来的 subscription_plans（与详情页同源）。
  */
 async function readPlan(ref: PlanRef): Promise<{ priceWei: bigint } | null> {
@@ -91,12 +90,6 @@ async function readPlan(ref: PlanRef): Promise<{ priceWei: bigint } | null> {
   }
 }
 
-/** 未设美元价时，用配置汇率把 wei 折成美分（与法币下单的回退口径一致）。 */
-function derivedUsdCents(ref: PlanRef, priceWei: bigint): number | null {
-  const rate = ref.chain === 'central' ? config.fiatTokenUsdPrice : nativeUsdPrice(ref.chain)
-  return weiToCents(priceWei, rate)
-}
-
 // GET — 公开：计划当前的有效定价
 router.get('/:chain/:agentId/plans/:planId/price', async (req: Request, res: Response) => {
   try {
@@ -112,11 +105,11 @@ router.get('/:chain/:agentId/plans/:planId/price', async (req: Request, res: Res
       chain: ref.chain,
       agentId: ref.agentId,
       planId: ref.planId,
-      // 美元价为权威值；null = 尚未按美元定价（法币按下单时汇率折算）
+      // 美元价是唯一权威值；null = 作者尚未按美元定价（链上仍按 priceWei 收）
       priceUsdCents,
-      effectiveUsdCents: priceUsdCents ?? derivedUsdCents(ref, plan.priceWei),
+      effectiveUsdCents: priceUsdCents,
       priceWei: String(plan.priceWei),
-      source: priceUsdCents === null ? 'derived' : 'usd',
+      source: priceUsdCents === null ? 'unpriced' : 'usd',
       maxUsdCents: MAX_USD_CENTS,
     })
   } catch (err: any) {
@@ -197,7 +190,7 @@ router.delete('/:chain/:agentId/plans/:planId/price', apiKeyAuth, authMiddleware
       res.status(404).json({ error: 'No USD price set for this plan' })
       return
     }
-    res.json({ success: true, source: 'derived' })
+    res.json({ success: true, source: 'unpriced' })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }

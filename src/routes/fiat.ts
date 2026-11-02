@@ -1,17 +1,16 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — Fiat Subscriptions (A1, SaaS-style card billing)
+// Actora Gateway — Fiat Subscriptions（只读历史）
 // ---------------------------------------------------------------------------
-// 2026-10-20：@0xinfrax/payments 0.3.0 移除 fiat（Stripe）rail —— checkout /
-// webhook 两个写入口已删除；仅保留历史 fiat_subscriptions / fiat_payouts 的
-// 只读查询（subscriptions / status / earnings）。
-// 新订阅统一走链上（chain）或 x402 rail。
+// 平台已经不再代收 Agent 订阅的法币：法币走发布者自备的收款链接
+// （`agent_listings.payment_link_url`），平台不持有资金、不出金。本路由仅保留
+// `fiat_subscriptions`（历史 Stripe / x402 记账）的只读查询：subscriptions /
+// status。收益（payouts / settlements）接口随出金模块一并下线。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { isEvmAddress } from '../lib/address'
 import { log } from '../services/chain-data-reader'
-import { listCreatorEarnings } from '../services/payout'
 
 const router = Router()
 
@@ -61,25 +60,6 @@ router.get('/status', async (req: Request, res: Response, next) => {
     res.json({ subscriber, agentId, active, subscription: active ? rows[0] : null })
   } catch (err) {
     log.error(`fiat/status failed: ${(err as Error).message}`)
-    next(err)
-  }
-})
-
-// GET /api/v1/fiat/earnings?creator= — 发布者法币收益（未结按链聚合 + 已结批次）
-// 法币订阅的收益由平台代收、网关热钱包按 agent 所在链代付；此接口供发布者查看
-// 自己的待结/已结明细（creator = 链上创作者地址）。
-router.get('/earnings', async (req: Request, res: Response, next) => {
-  try {
-    const creator = String(req.query.creator ?? '')
-    if (!isEvmAddress(creator)) {
-      res.status(400).json({ error: 'creator (0x wallet address) is required' })
-      return
-    }
-    const earnings = await listCreatorEarnings(creator)
-    log.info(`fiat/earnings(creator=${creator}) → pending=${earnings.totals.pendingCount}, settled=${earnings.totals.settledCount}`)
-    res.json(earnings)
-  } catch (err) {
-    log.error(`fiat/earnings failed: ${(err as Error).message}`)
     next(err)
   }
 })
