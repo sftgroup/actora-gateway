@@ -7,8 +7,8 @@
 //
 // 职责边界：
 //   - 本文件只做协议层（创建 Checkout Session、验签、解析事件）
-//   - 业务落账（fiat_subscriptions / fiat_payouts）在 payments-bridge
-//   - 定价在 payment-intents（服务端按计划价折算美分，绝不信任客户端金额）
+//   - 业务落账（tenant-plan 绑定）在 fiat-webhook / payments-bridge
+//   - 定价在 payment-intents（读 `plans.price_monthly` 的美分，绝不信任客户端金额）
 // ---------------------------------------------------------------------------
 
 import { createHmac, timingSafeEqual } from 'crypto'
@@ -157,17 +157,3 @@ export function parseStripeEvent(rawBody: string): StripeEvent {
   }
 }
 
-/**
- * 计划价（wei）→ 美分，向上取整（Stripe 的最小计价单位是分）。
- * `usdPerToken` 为该链原生币美元价；未配置（<=0）返回 null —— 宁可不收款，
- * 也不能按错误汇率定价。
- */
-export function weiToCents(priceWei: bigint, usdPerToken: number): number | null {
-  if (!Number.isFinite(usdPerToken) || usdPerToken <= 0) return null
-  if (priceWei <= 0n) return 0
-  const priceMicro = BigInt(Math.round(usdPerToken * 1e6))
-  const numerator = priceWei * priceMicro * 100n
-  const denominator = 10n ** 18n * 10n ** 6n
-  const cents = (numerator + denominator - 1n) / denominator
-  return Number(cents)
-}

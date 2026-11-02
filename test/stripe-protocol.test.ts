@@ -1,12 +1,11 @@
-// Actora Gateway — Stripe 协议层单测（法币订阅轨）
-// 覆盖：周期归一化 / wei→美分取整与汇率缺失 / webhook 验签（正、负、超窗口）/
+// Actora Gateway — Stripe 协议层单测（tenant-plan 法币轨）
+// 覆盖：周期归一化 / webhook 验签（正、负、超窗口）/
 //       事件解析 / Checkout Session 请求体（服务端定价 + metadata 归属）。
 // 无真实网络：fetch 全 mock。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createHmac } from 'crypto'
 import {
   normalizeInterval,
-  weiToCents,
   verifyWebhookSignature,
   parseStripeEvent,
   createCheckoutSession,
@@ -33,30 +32,6 @@ describe('normalizeInterval', () => {
   it('未知 / 空周期回落 month × 1（不因脏数据 500）', () => {
     expect(normalizeInterval('biweekly')).toEqual({ interval: 'month', intervalCount: 1 })
     expect(normalizeInterval('')).toEqual({ interval: 'month', intervalCount: 1 })
-  })
-})
-
-describe('weiToCents', () => {
-  it('1 枚 @ $1 = 100 分', () => {
-    expect(weiToCents(10n ** 18n, 1)).toBe(100)
-  })
-
-  it('按链原生币美元价折算（1 枚 @ $3000 = 300000 分）', () => {
-    expect(weiToCents(10n ** 18n, 3000)).toBe(300000)
-  })
-
-  it('不足 1 分向上取整（不许把 0.5 分收成 0 分）', () => {
-    expect(weiToCents(5n * 10n ** 15n, 1)).toBe(1) // 0.005 USD
-  })
-
-  it('0 价返回 0（免费计划由上层判 409），不当作错误', () => {
-    expect(weiToCents(0n, 1)).toBe(0)
-  })
-
-  it('汇率未配置 / 非法 → null（宁可不收款，不猜汇率）', () => {
-    expect(weiToCents(10n ** 18n, 0)).toBeNull()
-    expect(weiToCents(10n ** 18n, -1)).toBeNull()
-    expect(weiToCents(10n ** 18n, Number.NaN)).toBeNull()
   })
 })
 
