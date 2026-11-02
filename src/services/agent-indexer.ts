@@ -556,6 +556,14 @@ export async function reconcileAllAgentOwners(): Promise<{ checked: number; fixe
  */
 const POLL_INTERVAL_MS = 30_000
 const POLL_CHUNK_BLOCKS = 2_000
+/** 单次 eth_getLogs 的最小跨度（上游按「结果条数」限流时，最终退到逐块请求）。 */
+const MIN_GETLOGS_SPAN = 1
+/**
+ * 同一链两次 eth_getLogs 之间的最小间隔。上游（Keel / 公共节点）会对**并发**
+ * getLogs 直接返回 `limit exceeded`，而每链同时有 agent / plan / fee / subscription
+ * 四个轮询器在同一个 30s tick 上触发，串行 + 间隔可避免它们互相踩踏。
+ */
+const GETLOGS_GAP_MS = 250
 /**
  * 历史回填时两块之间的间隔。Keel 单 key 上限 60 rpm，回填是连续串行请求，
  * 且同一个 key 还要供 watcher / 余额查询 / 用户请求共用。取 1.5s（≈40 rpm）
@@ -564,12 +572,111 @@ const POLL_CHUNK_BLOCKS = 2_000
  */
 const HISTORY_BACKFILL_DELAY_MS = 1_500
 // 公共 RPC 是负载均衡的多节点，`eth_blockNumber` 与紧随其后的 `eth_getLogs`
-// 可能落到链头相差 1–2 块的节点上，直接取 latest 会偶发
-// "block range extends beyond current head block"。留 2 块安全边距。
+// 可能落到链头相差数块的节点上（BSC 实测差过 9 块），直接取 latest 会偶发
+// "block range extends beyond current head block"。先留 2 块边距，命中该错误时
+// 再按重新读取的链头收缩重试（见 startLogPoller 的 tick）。
 const POLL_HEAD_LAG = 2
 
 /** `indexer_cursors.name`：IdentityRegistry Transfer 游标（每链一行）。 */
 const AGENT_TRANSFER_CURSOR = 'agent-transfer'
+/** `indexer_cursors.name`：PlanCreated / SubscriptionCreated 历史扫描游标。 */
+const PLAN_HISTORY_CURSOR = 'plan-history'
+const SUBSCRIPTION_HISTORY_CURSOR = 'subscription-history'
+
+/**
+ * 每链「当前可用的 getLogs 跨度」。上游对单次请求返回的结果条数 / 区块跨度有
+ * 隐藏上限，超限报 `limit exceeded`；命中后把跨度减半并记住，后续请求沿用。
+ */
+const logSpanByChain = new Map<ChainKey, number>()
+/** 每链 getLogs 串行队列的队尾（避免并发请求被上游判为限流）。 */
+const logQueueByChain = new Map<ChainKey, Promise<void>>()
+
+function getLogSpan(chain: ChainKey): number {
+  return logSpanByChain.get(chain) ?? POLL_CHUNK_BLOCKS
+}
+
+/**
+ * 上游「跨度 / 结果条数超限」类错误（可通过缩小跨度解决，不是配额耗尽）。
+ * 注意排除 429 / `too many requests` —— 那是速率限制，缩小跨度只会让它更慢。
+ */
+function isGetLogsLimitError(err: unknown): boolean {
+  const msg = (err as Error)?.message ?? ''
+  if (/rate limit|RPM_EXHAUSTED|too many requests|HTTP 429/i.test(msg)) return false
+  return /limit exceeded|response size|too many (results|logs|blocks|entries)|range .*(too large|exceed)/i.test(msg)
+}
+
+/** 负载均衡节点链头不一致导致的越界错误（换个更靠后的 toBlock 重试即可）。 */
+function isHeadLagError(err: unknown): boolean {
+  return /beyond current head/i.test((err as Error)?.message ?? '')
+}
+
+/** 临时性传输错误（退避后重试；与「跨度超限」区分，不缩小跨度）。 */
+function isTransientLogError(err: unknown): boolean {
+  const msg = (err as Error)?.message ?? ''
+  return /RPM_EXHAUSTED|rate limit|too many requests|HTTP 429|HTTP 50[234]|ETIMEDOUT|ECONNRESET|fetch failed|socket hang up/i.test(msg)
+}
+
+/** 同一链的 getLogs 串行执行，并在两次请求之间留出 GETLOGS_GAP_MS。 */
+async function withChainLogLock<T>(chain: ChainKey, fn: () => Promise<T>): Promise<T> {
+  const prev = logQueueByChain.get(chain) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  logQueueByChain.set(chain, prev.then(() => gate))
+  await prev
+  try {
+    return await fn()
+  } finally {
+    await new Promise((resolve) => setTimeout(resolve, GETLOGS_GAP_MS))
+    release()
+  }
+}
+
+/**
+ * 拉取 [from, to] 的日志，带两类自愈：
+ *   1. 上游报跨度 / 结果超限 → 该链跨度减半，重试**同一段**（不丢块）；
+ *   2. 上游 429/503/超时 → 退避重试（最多 3 次），之后才上抛。
+ * 调用方（轮询器 / 回填）在成功后才推进游标，失败即停在原地等下一轮。
+ */
+async function fetchLogsAdaptive(
+  chain: ChainKey,
+  from: number,
+  to: number,
+  fetch: (fromBlock: number, toBlock: number) => Promise<ethers.Log[]>,
+): Promise<ethers.Log[]> {
+  const logs: ethers.Log[] = []
+  let cursor = from
+  let transientAttempts = 0
+  while (cursor <= to) {
+    const span = Math.min(getLogSpan(chain), to - cursor + 1)
+    const end = cursor + span - 1
+    try {
+      const chunk = await withChainLogLock(chain, () => fetch(cursor, end))
+      logs.push(...chunk)
+      cursor = end + 1
+      transientAttempts = 0
+    } catch (err) {
+      if (isGetLogsLimitError(err) && span > MIN_GETLOGS_SPAN) {
+        const next = Math.max(MIN_GETLOGS_SPAN, Math.floor(span / 2))
+        logSpanByChain.set(chain, next)
+        console.warn(
+          `[agent-indexer] ${chain} getLogs ${cursor}-${end} rejected (${(err as Error).message.slice(0, 120)}), span ${span} → ${next}`
+        )
+        continue
+      }
+      if (isTransientLogError(err) && transientAttempts < 3) {
+        transientAttempts += 1
+        const wait = 2_000 * transientAttempts
+        console.warn(
+          `[agent-indexer] ${chain} getLogs ${cursor}-${end} transient failure (${(err as Error).message.slice(0, 120)}), retry in ${wait}ms`
+        )
+        await new Promise((resolve) => setTimeout(resolve, wait))
+        continue
+      }
+      throw err
+    }
+  }
+  return logs
+}
 
 const pollTimers: NodeJS.Timeout[] = []
 
@@ -600,9 +707,16 @@ async function writeIndexerCursor(name: string, chain: ChainKey, block: number):
 
 function startLogPoller(opts: {
   label: string
+  chain: ChainKey
   provider: ethers.JsonRpcProvider
   contract: ethers.Contract
   filter: ethers.DeferredTopicFilter | ethers.DeferredTopicFilter[]
+  /**
+   * 追加的 topics（从 topic1 起）。用于把服务端过滤下推到 RPC，
+   * 例如 canonical IdentityRegistry 只订阅白名单 tokenId 的 Transfer，
+   * 避免把共享单例上海量无关日志拉回来（BSC 上会直接触发 limit exceeded）。
+   */
+  extraTopics?: (string | string[] | null)[]
   /** 逐条处理事件；返回 Promise 时 poller 会等它落库后再推进游标。 */
   onLog: (log: ethers.EventLog) => void | Promise<void>
   /**
@@ -611,13 +725,14 @@ function startLogPoller(opts: {
    */
   cursor?: { name: string; chain: ChainKey; fromBlock: number }
 }): void {
-  const { label, provider, contract, filter, onLog, cursor } = opts
+  const { label, chain, provider, contract, filter, extraTopics, onLog, cursor } = opts
   const address = opts.contract.target as string
   const filters = Array.isArray(filter) ? filter : [filter]
   // topic0 = 事件签名哈希；本文件所有 filter 都不带索引参数过滤，直接取 fragment 即可
   // （DeferredTopicFilter.getTopicFilter() 返回 Promise，不能在这里同步用）。
   const topic0 = filters.map(f => f.fragment.topicHash)
   const topics = topic0.length === 1 ? [topic0[0]] : [topic0]
+  const allTopics = extraTopics ? [...topics, ...extraTopics] : topics
 
   let lastBlock: number | null = null
   let running = false
@@ -630,7 +745,7 @@ function startLogPoller(opts: {
     running = true
     try {
       const latest = await provider.getBlockNumber()
-      const safeLatest = Math.max(0, latest - POLL_HEAD_LAG)
+      let safeLatest = Math.max(0, latest - POLL_HEAD_LAG)
       if (lastBlock === null) {
         // 有持久化游标 → 从上次扫到的块续扫（停机窗口的事件不丢）；否则首次运行，
         // 配了起始块就从起始块扫，未配则从当前链头开始（不扫全链）。
@@ -651,7 +766,23 @@ function startLogPoller(opts: {
       while (lastBlock < safeLatest) {
         const from = lastBlock + 1
         const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, safeLatest)
-        const logs = await provider.getLogs({ address, topics, fromBlock: from, toBlock: to })
+        let logs: ethers.Log[]
+        try {
+          logs = await fetchLogsAdaptive(chain, from, to, (fromBlock, toBlock) =>
+            provider.getLogs({ address, topics: allTopics, fromBlock, toBlock })
+          )
+        } catch (err) {
+          // 负载均衡节点链头不一致：按最新链头收缩后重试，不计入失败退避。
+          if (isHeadLagError(err)) {
+            const refreshed = await provider.getBlockNumber().catch(() => null)
+            const shrunk = Math.max(lastBlock, (refreshed ?? safeLatest) - POLL_HEAD_LAG)
+            if (shrunk > lastBlock) {
+              safeLatest = shrunk
+              continue
+            }
+          }
+          throw err
+        }
         for (const log of logs) {
           let parsed
           try {
@@ -714,11 +845,30 @@ export function startAgentSyncWatchers(): void {
     const provider = chainProvider(chain)
     const contract = new ethers.Contract(CHAINS[chain].identityRegistry, IDENTITY_ABI, provider)
 
+    // canonical 是跨项目共享单例（BSC 38 万+ agent），全量 Transfer 每秒都有大量
+    // 无关日志；必须把白名单 tokenId 下推到 topic3 由 RPC 过滤，否则单次 getLogs
+    // 就会因结果条数超限被上游拒绝（`limit exceeded`）。白名单为空时直接不订阅
+    // （身份/归属由 syncAgents 白名单同步 + reconcileAllAgentOwners 兜底）。
+    const whitelist = CHAINS[chain].agentWhitelist
+    const canonical = isCanonicalIdentity(chain)
+    const extraTopics = canonical
+      ? [null, null, whitelist.map((id) => ethers.toBeHex(id, 32))]
+      : undefined
+
+    if (canonical && whitelist.length === 0) {
+      console.warn(
+        `[agent-indexer] ${chain} identity is canonical but CANONICAL_AGENT_WHITELIST is empty — agent Transfer watcher skipped`
+      )
+      continue
+    }
+
     startLogPoller({
       label: `agent Transfer [${chain}]`,
+      chain,
       provider,
       contract,
       filter: contract.filters.Transfer(),
+      extraTopics,
       onLog: async (log) => {
         const to = String(log.args.to)
         const agentId = Number(log.args.tokenId)
@@ -884,27 +1034,42 @@ export async function syncPlanHistory(): Promise<number> {
     }
     const latest = Math.max(fromBlock, head - POLL_HEAD_LAG)
 
+    const savedCursor = await readIndexerCursor(PLAN_HISTORY_CURSOR, chain)
+    const startBlock = savedCursor !== null ? Math.max(savedCursor + 1, fromBlock) : fromBlock
+    if (startBlock > latest) {
+      console.log(`[agent-indexer] Plan history sync [${chain}]: up to date at block ${savedCursor}`)
+      continue
+    }
+
     const logs: ethers.EventLog[] = []
-    let failedChunks = 0
-    for (let from = fromBlock; from <= latest; from += POLL_CHUNK_BLOCKS) {
+    let scannedTo = startBlock - 1
+    let failedAt: number | null = null
+    for (let from = startBlock; from <= latest; from += POLL_CHUNK_BLOCKS) {
       const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, latest)
-      const chunk = await contract
-        .queryFilter(contract.filters.PlanCreated(), from, to)
-        .catch((err) => {
-          failedChunks += 1
-          console.warn(`[agent-indexer] plan history chunk failed [${chain}] ${from}-${to}: ${(err as Error).message}`)
-          return [] as ethers.EventLog[]
-        })
-      logs.push(...(chunk as ethers.EventLog[]))
-      // 上游整体拒绝该范围的 getLogs 时，继续扫完剩余的块只是徒增 60 rpm 消耗。
-      if (logs.length === 0 && failedChunks >= 5) {
-        console.warn(`[agent-indexer] plan history scan aborted [${chain}] after ${failedChunks} failed chunks`)
+      let chunk: ethers.Log[]
+      try {
+        chunk = await fetchLogsAdaptive(chain, from, to, (a, b) =>
+          contract.queryFilter(contract.filters.PlanCreated(), a, b) as Promise<ethers.Log[]>
+        )
+      } catch (err) {
+        // 失败即停：游标停在最后成功的块，下次启动从该处续扫（不静默留缺口）。
+        failedAt = from
+        console.warn(
+          `[agent-indexer] plan history paused [${chain}] at ${from}: ${(err as Error).message.slice(0, 200)}`
+        )
         break
       }
+      logs.push(...(chunk as ethers.EventLog[]))
+      scannedTo = to
+      // 持久化游标：后续启动只补新区块，不再重扫「部署块 → 链头」的百万级区间。
+      await writeIndexerCursor(PLAN_HISTORY_CURSOR, chain, to)
       await new Promise((r) => setTimeout(r, HISTORY_BACKFILL_DELAY_MS))
     }
     if (logs.length === 0) {
-      console.log(`[agent-indexer] Plan history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
+      console.log(
+        `[agent-indexer] Plan history sync [${chain}]: 0 logs (scanned ${startBlock}-${scannedTo}` +
+          `${failedAt !== null ? `, paused at ${failedAt}` : ''})`
+      )
       continue
     }
 
@@ -917,7 +1082,10 @@ export async function syncPlanHistory(): Promise<number> {
       .slice(0, 3)
       .forEach((r) => console.warn(`[agent-indexer] plan upsert failed [${chain}]: ${String(r.reason).slice(0, 200)}`))
     total += ok
-    console.log(`[agent-indexer] Plan history sync [${chain}]: ${ok}/${logs.length} plans (from block ${fromBlock})`)
+    console.log(
+      `[agent-indexer] Plan history sync [${chain}]: ${ok}/${logs.length} plans (scanned ${startBlock}-${scannedTo}` +
+        `${failedAt !== null ? `, paused at ${failedAt}` : ''})`
+    )
   }
   return total
 }
@@ -935,6 +1103,7 @@ export function startPlanSyncWatchers(): void {
 
     startLogPoller({
       label: `PlanCreated [${chain}]`,
+      chain,
       provider,
       contract,
       filter: contract.filters.PlanCreated(),
@@ -953,6 +1122,7 @@ export function startPlanSyncWatchers(): void {
     // （例如费率清零后前端仍显示 2.5%）。
     startLogPoller({
       label: `PlatformFeeUpdated [${chain}]`,
+      chain,
       provider,
       contract,
       filter: contract.filters.PlatformFeeUpdated(),
@@ -1086,26 +1256,41 @@ export async function syncSubscriptionHistory(): Promise<number> {
     }
     const latest = Math.max(fromBlock, head - POLL_HEAD_LAG)
 
+    const savedCursor = await readIndexerCursor(SUBSCRIPTION_HISTORY_CURSOR, chain)
+    const startBlock = savedCursor !== null ? Math.max(savedCursor + 1, fromBlock) : fromBlock
+    if (startBlock > latest) {
+      console.log(`[agent-indexer] Subscription history sync [${chain}]: up to date at block ${savedCursor}`)
+      continue
+    }
+
     const logs: ethers.EventLog[] = []
-    let failedChunks = 0
-    for (let from = fromBlock; from <= latest; from += POLL_CHUNK_BLOCKS) {
+    let scannedTo = startBlock - 1
+    let failedAt: number | null = null
+    for (let from = startBlock; from <= latest; from += POLL_CHUNK_BLOCKS) {
       const to = Math.min(from + POLL_CHUNK_BLOCKS - 1, latest)
-      const chunk = await contract
-        .queryFilter(contract.filters.SubscriptionCreated(), from, to)
-        .catch((err) => {
-          failedChunks += 1
-          console.warn(`[agent-indexer] subscription history chunk failed [${chain}] ${from}-${to}: ${(err as Error).message}`)
-          return [] as ethers.EventLog[]
-        })
-      logs.push(...(chunk as ethers.EventLog[]))
-      if (logs.length === 0 && failedChunks >= 5) {
-        console.warn(`[agent-indexer] subscription history scan aborted [${chain}] after ${failedChunks} failed chunks`)
+      let chunk: ethers.Log[]
+      try {
+        chunk = await fetchLogsAdaptive(chain, from, to, (a, b) =>
+          contract.queryFilter(contract.filters.SubscriptionCreated(), a, b) as Promise<ethers.Log[]>
+        )
+      } catch (err) {
+        failedAt = from
+        console.warn(
+          `[agent-indexer] subscription history paused [${chain}] at ${from}: ${(err as Error).message.slice(0, 200)}`
+        )
         break
       }
+      logs.push(...(chunk as ethers.EventLog[]))
+      scannedTo = to
+      // 持久化游标：后续启动只补新区块，避免每次重启重扫部署以来的全部历史。
+      await writeIndexerCursor(SUBSCRIPTION_HISTORY_CURSOR, chain, to)
       await new Promise((r) => setTimeout(r, HISTORY_BACKFILL_DELAY_MS))
     }
     if (logs.length === 0) {
-      console.log(`[agent-indexer] Subscription history sync [${chain}]: 0 logs (from block ${fromBlock}, failed chunks ${failedChunks})`)
+      console.log(
+        `[agent-indexer] Subscription history sync [${chain}]: 0 logs (scanned ${startBlock}-${scannedTo}` +
+          `${failedAt !== null ? `, paused at ${failedAt}` : ''})`
+      )
       continue
     }
 
@@ -1118,7 +1303,10 @@ export async function syncSubscriptionHistory(): Promise<number> {
       .slice(0, 3)
       .forEach((r) => console.warn(`[agent-indexer] subscription upsert failed [${chain}]: ${String(r.reason).slice(0, 200)}`))
     total += ok
-    console.log(`[agent-indexer] Subscription history sync [${chain}]: ${ok}/${logs.length} (from block ${fromBlock})`)
+    console.log(
+      `[agent-indexer] Subscription history sync [${chain}]: ${ok}/${logs.length} (scanned ${startBlock}-${scannedTo}` +
+        `${failedAt !== null ? `, paused at ${failedAt}` : ''})`
+    )
   }
   return total
 }
@@ -1147,6 +1335,7 @@ export function startSubscriptionSyncWatchers(): void {
     // 三种生命周期事件合并为一次 eth_getLogs（OR topics），每链每轮只发一次请求。
     startLogPoller({
       label: `subscriptions [${chain}]`,
+      chain,
       provider,
       contract,
       filter: [
