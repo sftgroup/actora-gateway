@@ -43,6 +43,7 @@ import bundlerRouter from './routes/bundler'
 import rpcRouter from './routes/rpc'
 import agentClaimsRouter from './routes/agent-claims'
 import agentListingsRouter from './routes/agent-listings'
+import agentMcpTestRouter from './routes/agent-mcp-test'
 import reputationLensRouter from './routes/reputation-lens'
 import reputationSubmitRouter from './routes/reputation-submit'
 import proofsRouter, { validationRouter } from './routes/proofs'
@@ -166,6 +167,9 @@ app.use('/api/v1/agents/payload-keys', apiKeyAuth, authMiddleware, agentPayloadK
 // 收款地址自助管理（`/:chain/:agentId/payout`，PUT 走 owner 校验）。同属三段路径，
 // 先于公共 agentsRouter 挂载，避免被 /:id 系列规则抢先匹配。
 app.use('/api/v1/agents', agentPayoutRouter)
+
+// T4「测试我的 Agent」：网关代开发者对 MCP 端点发一次 JSON-RPC（owner only）。
+app.use('/api/v1/agents', agentMcpTestRouter)
 
 app.use('/api/v1/agents', agentsRouter)
 

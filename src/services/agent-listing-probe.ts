@@ -150,7 +150,7 @@ function parseJsonRpcBody(text: string): any | undefined {
  * 且服务器可能在返回 initialize 结果后保持连接不断开 —— 所以必须边读边解析，
  * 拿到第一条消息就取消读取，不能等整个响应体结束。
  */
-async function readFirstJsonRpc(res: Response): Promise<any | undefined> {
+export async function readFirstJsonRpc(res: Response): Promise<any | undefined> {
   const contentType = res.headers.get('content-type') ?? ''
   if (!res.body || !contentType.includes('text/event-stream')) {
     return parseJsonRpcBody(await res.text())
