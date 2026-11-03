@@ -18,6 +18,7 @@ import { config } from '../config'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { x402Available, priceWei } from '../services/x402'
 import { KNOWN_ERC20_SYMBOLS, ZERO_ADDRESS } from '../lib/constants'
+import { sumByCurrency, nativeBucket, normalizeCurrency } from '../lib/channel-currency'
 
 const router = Router()
 
@@ -46,12 +47,15 @@ router.get('/revenue', async (req: Request, res: Response) => {
          FROM fiat_payouts`
       ),
       pool.query(
-        `SELECT COUNT(*) AS attributions,
-                COALESCE(SUM(a.amount_paid::numeric), 0) AS amount_paid_wei,
-                COALESCE(SUM(a.amount_paid::numeric * c.share_bps / 10000), 0) AS channel_share_wei,
-                COALESCE(SUM(a.amount_paid::numeric * c.share_bps / 10000) FILTER (WHERE a.settled), 0) AS settled_share_wei
+        // 金额按 (token, decimals) 分组：原生币与 ERC-20 精度不同，不能跨币种求和。
+        `SELECT a.token, a.decimals, COUNT(*) AS attributions,
+                COALESCE(SUM(a.amount_paid::numeric), 0) AS amount_paid,
+                COALESCE(SUM(a.amount_paid::numeric * c.share_bps / 10000), 0) AS channel_share,
+                COALESCE(SUM(a.amount_paid::numeric * c.share_bps / 10000) FILTER (WHERE a.settled), 0) AS settled_share
          FROM channel_attributions a
-         JOIN channels c ON c.id = a.channel_id`
+         JOIN channels c ON c.id = a.channel_id
+         GROUP BY a.token, a.decimals
+         ORDER BY a.token NULLS FIRST`
       ),
       pool.query(
         `SELECT COUNT(*) AS payments, COALESCE(SUM(amount_wei::numeric), 0) AS total_wei FROM x402_payments`
@@ -78,6 +82,24 @@ router.get('/revenue', async (req: Request, res: Response) => {
       )
     )
 
+    // 渠道归因：按币种分组；旧字段名（*_wei）只报原生币桶，避免跨精度相加。
+    const channelTotals = channelResult.rows.map((r: any) => ({
+      token: r.token ?? null,
+      decimals: r.decimals ?? (r.token ? null : 18),
+      attributions: Number(r.attributions ?? 0),
+      amountPaid: String(r.amount_paid ?? '0'),
+      channelShare: String(r.channel_share ?? '0'),
+      settledShare: String(r.settled_share ?? '0'),
+    }))
+    const nativeChannel = channelTotals.find((t) => t.token === null)
+    const channel = {
+      attributions: channelTotals.reduce((acc, t) => acc + t.attributions, 0),
+      amount_paid_wei: nativeChannel?.amountPaid ?? '0',
+      channel_share_wei: nativeChannel?.channelShare ?? '0',
+      settled_share_wei: nativeChannel?.settledShare ?? '0',
+      by_token: channelTotals,
+    }
+
     const result = {
       onChain: {
         platformFeeBps: feeBps,
@@ -86,7 +108,7 @@ router.get('/revenue', async (req: Request, res: Response) => {
         erc20,
       },
       fiat: fiatResult.rows[0],
-      channel: channelResult.rows[0],
+      channel,
       x402: x402Payments.rows[0],
       note: 'on-chain/x402 amounts in wei; fiat amounts in cents (legacy only — platform no longer collects fiat)',
     }
@@ -270,7 +292,7 @@ router.get('/channels/:id/report', async (req: Request, res: Response) => {
     const ch = channel.rows[0]
     const [attrs, settlements] = await Promise.all([
       pool.query(
-        `SELECT id, subscriber, agent_id, plan_id, amount_paid, tx_hash, block_number,
+        `SELECT id, subscriber, agent_id, plan_id, amount_paid, token, decimals, tx_hash, block_number,
                 expires_at, settled, settled_at, settlement_id, created_at
          FROM channel_attributions
          WHERE channel_id = $1
@@ -279,7 +301,7 @@ router.get('/channels/:id/report', async (req: Request, res: Response) => {
         [req.params.id]
       ),
       pool.query(
-        `SELECT id, channel_id, amount_wei, tx_hash, note, created_at
+        `SELECT id, channel_id, amount_wei, token, decimals, tx_hash, note, created_at
          FROM channel_settlements
          WHERE channel_id = $1
          ORDER BY created_at DESC`,
@@ -294,6 +316,8 @@ router.get('/channels/:id/report', async (req: Request, res: Response) => {
       agentId: r.agent_id,
       planId: r.plan_id,
       amountPaid: r.amount_paid,
+      token: r.token ?? null,
+      decimals: r.decimals ?? (r.token ? null : 18),
       channelShare: r.amount_paid ? (BigInt(r.amount_paid) * BigInt(shareBps)) / 10000n : 0n,
       txHash: r.tx_hash,
       blockNumber: r.block_number,
@@ -303,21 +327,26 @@ router.get('/channels/:id/report', async (req: Request, res: Response) => {
       settlementId: r.settlement_id,
       createdAt: r.created_at,
     }))
-    const totalShare = items.reduce((acc, it) => acc + (typeof it.channelShare === 'bigint' ? it.channelShare : 0n), 0n)
-    const outstanding = items
-      .filter(it => !it.settled)
-      .reduce((acc, it) => acc + (typeof it.channelShare === 'bigint' ? it.channelShare : 0n), 0n)
+    // 分币种汇总：旧字段（totalShareWei / outstandingWei）只报原生币桶。
+    const totals = sumByCurrency(attrs.rows, shareBps)
+    const outstandingTotals = sumByCurrency(attrs.rows.filter((r: any) => !r.settled), shareBps)
+    const native = nativeBucket(totals)
+    const nativeOutstanding = nativeBucket(outstandingTotals)
 
     res.json({
       channel: { id: ch.id, name: ch.name, shareBps, wallet: ch.wallet, active: ch.active },
       count: items.length,
-      totalShareWei: totalShare.toString(),
-      outstandingWei: outstanding.toString(),
+      totalShareWei: native.channelShare,
+      outstandingWei: nativeOutstanding.channelShare,
+      totalShareByToken: totals,
+      outstandingByToken: outstandingTotals,
       attributions: items.map(it => ({ ...it, channelShare: it.channelShare.toString() })),
       settlements: settlements.rows.map((r: any) => ({
         id: r.id,
         channelId: r.channel_id,
         amountWei: r.amount_wei,
+        token: r.token ?? null,
+        decimals: r.decimals ?? (r.token ? null : 18),
         txHash: r.tx_hash,
         note: r.note,
         createdAt: r.created_at,
@@ -328,14 +357,24 @@ router.get('/channels/:id/report', async (req: Request, res: Response) => {
   }
 })
 
-// Record a settlement batch: mark all outstanding attributions settled and write a ledger row.
+// Record a settlement batch: mark outstanding attributions settled and write ledger rows.
+// 一批里可能含多种币种：按币种各写一条 ledger，避免不同精度的金额合并。
 // Note: this is a record-keeping settlement — the on-chain payout itself is executed manually.
 router.post('/channels/:id/settle', async (req: Request, res: Response) => {
   try {
-    const { tx_hash, note } = req.body
+    const { tx_hash, note, token } = req.body
     if (!tx_hash) {
       res.status(400).json({ error: 'tx_hash is required (the on-chain payout transaction)' })
       return
+    }
+    let currency: { token: string | null; decimals: number | null } | null = null
+    if (token !== undefined && token !== null) {
+      try {
+        currency = normalizeCurrency(token, req.body.decimals)
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message })
+        return
+      }
     }
     const pool = getPool()
     const channel = await pool.query(`SELECT * FROM channels WHERE id = $1`, [req.params.id])
@@ -346,39 +385,68 @@ router.post('/channels/:id/settle', async (req: Request, res: Response) => {
     const ch = channel.rows[0]
     const shareBps = Number(ch.share_bps)
 
+    const params: unknown[] = [req.params.id]
+    let where = 'channel_id = $1 AND settled = false'
+    if (currency) {
+      params.push(currency.token, currency.decimals)
+      where += ` AND token IS NOT DISTINCT FROM $2 AND decimals IS NOT DISTINCT FROM $3`
+    }
     const attrs = await pool.query(
-      `SELECT id, amount_paid FROM channel_attributions WHERE channel_id = $1 AND settled = false`,
-      [req.params.id]
+      `SELECT id, amount_paid, token, decimals FROM channel_attributions WHERE ${where}`,
+      params
     )
     const ids = attrs.rows
     if (ids.length === 0) {
-      res.json({ success: true, settled: 0, amountWei: '0', note: 'No outstanding attributions' })
+      res.json({ success: true, settled: 0, amountWei: '0', settlementIds: [], totals: [], note: 'No outstanding attributions' })
       return
     }
 
-    const totalWei = ids.reduce(
-      (acc: bigint, r: any) => acc + (r.amount_paid ? (BigInt(r.amount_paid) * BigInt(shareBps)) / 10000n : 0n),
-      0n
-    )
+    // 按币种分桶：每条 ledger 只含一种币，金额才可比。
+    type Bucket = { token: string | null; decimals: number | null; ids: number[]; share: bigint }
+    const buckets = new Map<string, Bucket>()
+    for (const r of ids as any[]) {
+      const tokenKey = r.token ?? null
+      const decimals = r.decimals ?? (tokenKey ? null : 18)
+      const key = `${tokenKey ?? 'native'}:${decimals ?? '?'}`
+      const bucket: Bucket = buckets.get(key) ?? { token: tokenKey, decimals, ids: [], share: 0n }
+      bucket.ids.push(r.id)
+      bucket.share += r.amount_paid ? (BigInt(r.amount_paid) * BigInt(shareBps)) / 10000n : 0n
+      buckets.set(key, bucket)
+    }
 
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
-      const settlement = await client.query(
-        `INSERT INTO channel_settlements (channel_id, amount_wei, tx_hash, note)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id`,
-        [req.params.id, totalWei.toString(), String(tx_hash), note || null]
-      )
-      const settlementId = settlement.rows[0].id
-      await client.query(
-        `UPDATE channel_attributions
-         SET settled = true, settled_at = NOW(), settlement_id = $1
-         WHERE id = ANY($2)`,
-        [settlementId, ids.map((r: any) => r.id)]
-      )
+      const settlements: Array<{ id: number; token: string | null; decimals: number | null; amountWei: string; settled: number }> = []
+      for (const bucket of buckets.values()) {
+        const settlement = await client.query(
+          `INSERT INTO channel_settlements (channel_id, amount_wei, token, decimals, tx_hash, note)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING id`,
+          [req.params.id, bucket.share.toString(), bucket.token, bucket.decimals, String(tx_hash), note || null]
+        )
+        const settlementId = settlement.rows[0].id
+        await client.query(
+          `UPDATE channel_attributions
+           SET settled = true, settled_at = NOW(), settlement_id = $1
+           WHERE id = ANY($2)`,
+          [settlementId, bucket.ids]
+        )
+        settlements.push({
+          id: settlementId, token: bucket.token, decimals: bucket.decimals,
+          amountWei: bucket.share.toString(), settled: bucket.ids.length,
+        })
+      }
       await client.query('COMMIT')
-      res.json({ success: true, settled: ids.length, amountWei: totalWei.toString(), settlementId })
+      const native = settlements.find(s => s.token === null)
+      res.json({
+        success: true,
+        settled: ids.length,
+        amountWei: native?.amountWei ?? '0',
+        settlementId: settlements[0]?.id,
+        settlementIds: settlements.map(s => s.id),
+        totals: settlements,
+      })
     } catch (err) {
       await client.query('ROLLBACK')
       throw err

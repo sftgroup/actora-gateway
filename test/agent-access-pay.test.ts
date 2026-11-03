@@ -49,7 +49,6 @@ vi.mock('../src/services/payments', () => ({
 
 vi.mock('../src/services/spend-policy', () => ({
   authorizeSpend: authorizeSpendMock,
-  isSpendPolicyEnabled: isSpendPolicyEnabledMock,
   recordSpendEvent: recordSpendEventMock,
 }))
 
@@ -105,7 +104,6 @@ beforeEach(() => {
   resolveAgentPayoutMock.mockResolvedValue({ payTo: PAYEE, source: 'configured' })
   loadSpendSessionMock.mockResolvedValue(SESSION)
   sessionTokenCapMock.mockReturnValue(100_000_000n) // 100 USDC
-  isSpendPolicyEnabledMock.mockReturnValue(true)
   authorizeSpendMock.mockResolvedValue({
     allow: true, code: 'ALLOW', reason: '', decision: 'allow', remainingWei: '0',
   })
@@ -198,14 +196,16 @@ describe('canAccessAgentOrPay (A2A pay-per-call)', () => {
     expect(payWithSessionKeyMock).not.toHaveBeenCalled()
   })
 
-  it('拒绝：策略未启用 → POLICY_DISABLED', async () => {
-    isSpendPolicyEnabledMock.mockReturnValue(false)
+  it('策略开关关闭 → 仍按次放行（flag 只管策略校验，不是按次开关）', async () => {
+    authorizeSpendMock.mockResolvedValue({
+      allow: true, code: 'POLICY_DISABLED', reason: '花费策略未启用', decision: 'allow', remainingWei: '0',
+    })
 
     const res = await canAccessAgentOrPay(SUB, AGENT, { refId: 'task:5' })
 
-    expect(res.allowed).toBe(false)
-    expect(res.spendCode).toBe('POLICY_DISABLED')
-    expect(payWithSessionKeyMock).not.toHaveBeenCalled()
+    expect(res.allowed).toBe(true)
+    expect(res.mode).toBe('pay-per-call')
+    expect(payWithSessionKeyMock).toHaveBeenCalledTimes(1)
   })
 
   it('拒绝：策略闸门拒绝（单笔超限）→ 透传 spendCode', async () => {

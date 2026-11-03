@@ -22,7 +22,7 @@ import { config } from '../config'
 import { paymentsService } from './payments'
 import { log } from './chain-data-reader'
 import { type PaymentRail } from './a2a-pay-log'
-import { authorizeSpend, isSpendPolicyEnabled, recordSpendEvent } from './spend-policy'
+import { authorizeSpend, recordSpendEvent } from './spend-policy'
 import { parseAgentChain } from './agent-chain'
 import { loadSpendSession, payWithSessionKey, sessionTokenCap } from './session-pay'
 import { resolveAgentPayee } from './agent-payout'
@@ -177,12 +177,8 @@ export async function canAccessAgentOrPay(
     }
 
     // 4.1 必须有 enabled 的按次支付 session —— 否则就是「未授权」，返回 402 要求。
-    if (!isSpendPolicyEnabled()) {
-      return {
-        allowed: false, mode: 'denied', amountWei: '0', insufficient: true, payment,
-        reason: '按次付费未启用（SPEND_POLICY_ENABLED=false）', spendCode: 'POLICY_DISABLED',
-      }
-    }
+    //     SPEND_POLICY_ENABLED 只控制「是否强制校验花费策略」（见 authorizeSpend），
+    //     不再是按次付费的开关：关闭时按次照常走，策略引擎返回 POLICY_DISABLED 放行。
     let session = null
     try {
       session = await loadSpendSession(sub, chain)

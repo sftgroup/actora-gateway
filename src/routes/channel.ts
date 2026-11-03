@@ -10,16 +10,24 @@
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { log } from '../services/chain-data-reader'
+import { normalizeCurrency, sumByCurrency, nativeBucket } from '../lib/channel-currency'
 
 const router = Router()
 
 // POST /api/v1/channel/attribute — report an on-chain subscription to a channel
-// body: { subscriber, agentId, planId?, channelId, source?, amountPaid?, txHash?, blockNumber?, expiresAt? }
+// body: { subscriber, agentId, planId?, channelId, source?, amountPaid?, token?, decimals?, txHash?, blockNumber?, expiresAt? }
 router.post('/attribute', async (req: Request, res: Response, next) => {
   try {
-    const { subscriber, agentId, planId, channelId, source, amountPaid, txHash, blockNumber, expiresAt } = req.body || {}
+    const { subscriber, agentId, planId, channelId, source, amountPaid, token, decimals, txHash, blockNumber, expiresAt } = req.body || {}
     if (!subscriber || !agentId || !channelId) {
       res.status(400).json({ error: 'subscriber, agentId and channelId are required' })
+      return
+    }
+    let currency: { token: string | null; decimals: number | null }
+    try {
+      currency = normalizeCurrency(token, decimals)
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message })
       return
     }
     const pool = getPool()
@@ -32,11 +40,12 @@ router.post('/attribute', async (req: Request, res: Response, next) => {
     // Upsert; keep first attribution on duplicate (UNIQUE subscriber+agent+channel).
     const result = await pool.query(
       `INSERT INTO channel_attributions
-         (subscriber, agent_id, plan_id, channel_id, source, amount_paid, tx_hash, block_number, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         (subscriber, agent_id, plan_id, channel_id, source, amount_paid, token, decimals, tx_hash, block_number, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
        ON CONFLICT (subscriber, agent_id, channel_id) DO NOTHING
        RETURNING id`,
-      [subscriber, agentId, planId ?? null, channelId, source ?? null, amountPaid ?? null, txHash ?? null,
+      [subscriber, agentId, planId ?? null, channelId, source ?? null, amountPaid ?? null,
+       currency.token, currency.decimals, txHash ?? null,
        blockNumber ? Number(blockNumber) : null, expiresAt ? Number(expiresAt) : null]
     )
     const created = (result.rowCount ?? 0) > 0
@@ -114,8 +123,8 @@ router.get('/report', async (req: Request, res: Response, next) => {
     if (to) { params.push(to); where += ` AND a.created_at <= $${params.length}` }
 
     const { rows } = await pool.query(
-      `SELECT a.id, a.subscriber, a.agent_id, a.plan_id, a.amount_paid, a.tx_hash, a.block_number,
-              a.expires_at, a.settled, a.created_at
+      `SELECT a.id, a.subscriber, a.agent_id, a.plan_id, a.amount_paid, a.token, a.decimals,
+              a.tx_hash, a.block_number, a.expires_at, a.settled, a.created_at
        FROM channel_attributions a
        WHERE ${where}
        ORDER BY a.created_at DESC`,
@@ -129,6 +138,8 @@ router.get('/report', async (req: Request, res: Response, next) => {
       agentId: r.agent_id,
       planId: r.plan_id,
       amountPaid: r.amount_paid,
+      token: r.token ?? null,
+      decimals: r.decimals ?? (r.token ? null : 18),
       shareBps,
       channelShare: r.amount_paid ? (BigInt(r.amount_paid) * BigInt(shareBps)) / 10000n : 0n,
       txHash: r.tx_hash,
@@ -137,13 +148,17 @@ router.get('/report', async (req: Request, res: Response, next) => {
       settled: r.settled,
       createdAt: r.created_at,
     }))
-    const totalShare = items.reduce((acc, it) => acc + (typeof it.channelShare === 'bigint' ? it.channelShare : 0n), 0n)
+    // 金额不能跨币种相加：按 (token, decimals) 分组；旧字段只报原生币桶。
+    const totals = sumByCurrency(rows, shareBps)
+    const native = nativeBucket(totals)
 
     log.info(`report(channelId=${channelId}, from=${from?.toISOString() ?? '-'}, to=${to?.toISOString() ?? '-'}) → ${items.length} attributions`)
     res.json({
       channel: { id: ch.id, name: ch.name, shareBps, wallet: ch.wallet, active: ch.active },
       count: items.length,
-      totalShareWei: totalShare.toString(),
+      totalShareWei: native.channelShare,
+      totalAttributedWei: native.amountPaid,
+      totalShareByToken: totals,
       items: items.map((it) => ({ ...it, channelShare: it.channelShare.toString() })),
     })
   } catch (err) {

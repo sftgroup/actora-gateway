@@ -1158,11 +1158,17 @@ export function startPlanSyncWatchers(): void {
  * 未命中映射（canonical 原生 agent）时原样返回。
  */
 async function resolveCanonicalAgentId(chain: ChainKey, onChainAgentId: number): Promise<number> {
+  // canonical id 优先：当前索引的 SubscriptionManager 已是 canonical 扩展，事件里带的
+  // 就是 canonical tokenId。只有该 id 在库里不是任何 agent.id 时，才回落到 legacy 映射，
+  // 避免 legacy id（如 1..22）与 canonical id 撞号时把事件写到别的 agent 名下。
   const { rows } = await getPool().query(
-    'SELECT id FROM agents WHERE chain = $1 AND legacy_agent_id = $2 LIMIT 1',
+    `SELECT
+       (SELECT id FROM agents WHERE chain = $1 AND id = $2 LIMIT 1) AS direct_id,
+       (SELECT id FROM agents WHERE chain = $1 AND legacy_agent_id = $2 LIMIT 1) AS legacy_id`,
     [chain, onChainAgentId]
   )
-  return rows.length > 0 ? Number(rows[0].id) : onChainAgentId
+  const row = rows[0] ?? {}
+  return Number(row.direct_id ?? row.legacy_id ?? onChainAgentId)
 }
 
 /** 从链上读一次订阅详情；RPC 限流时短暂重试（回填期间 provider key 可能处于冷却）。 */
