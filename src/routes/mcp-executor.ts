@@ -158,6 +158,21 @@ async function gatewayPatch(path: string, auth: Record<string, string>, body: Re
   return res.json()
 }
 
+/** PUT a gateway endpoint with JSON body; returns parsed JSON or {error}. */
+async function gatewayPut(path: string, auth: Record<string, string>, body: Record<string, unknown>): Promise<unknown> {
+  const res = await fetch(`${gatewayApiBase}${path}`, {
+    method: 'PUT',
+    headers: { ...auth, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (!res.ok) {
+    let detail = ''
+    try { detail = await res.text() } catch {}
+    return { error: `HTTP ${res.status}`, detail: detail.slice(0, 2000) }
+  }
+  return res.json()
+}
+
 /** Run a single-turn conversation (POST /agent/runs) and collect the SSE stream. */
 async function collectChat(auth: Record<string, string>, body: Record<string, unknown>): Promise<unknown> {
   const res = await fetch(`${gatewayApiBase}/agent/runs`, {
@@ -733,6 +748,65 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         const auth = gatewayAuthHeaders(args)
         if (auth.error) return { error: auth.error }
         return gatewayDelete(`/tasks/${encodeURIComponent(taskId)}`, auth.headers)
+      }
+
+      // ── Marketplace listing / endpoint (developer-facing) ───────────
+      case 'actora_listing_get': {
+        const chainKey = String(args.chain ?? 'bsc').toLowerCase()
+        return gatewayGet(`/agent-listings/${encodeURIComponent(chainKey)}/${Number(args.agentId)}`, {})
+      }
+      case 'actora_listing_set': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const body: Record<string, unknown> = {}
+        for (const key of ['endpoint', 'protocol', 'visibility', 'pricingType', 'paymentLinkUrl'] as const) {
+          if (args[key] !== undefined) body[key] = args[key]
+        }
+        if (args.priceUsdCents !== undefined) body.priceUsdCents = Number(args.priceUsdCents)
+        if (args.tags !== undefined) body.tags = args.tags
+        const chainKey = String(args.chain ?? 'bsc').toLowerCase()
+        return gatewayPut(`/agent-listings/${encodeURIComponent(chainKey)}/${Number(args.agentId)}`, auth.headers, body)
+      }
+      case 'actora_listing_price': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const body: Record<string, unknown> = {}
+        if (args.pricingType !== undefined) body.pricingType = args.pricingType
+        if (args.priceUsdCents !== undefined) body.priceUsdCents = Number(args.priceUsdCents)
+        const chainKey = String(args.chain ?? 'bsc').toLowerCase()
+        return gatewayPut(`/agent-listings/${encodeURIComponent(chainKey)}/${Number(args.agentId)}/pricing`, auth.headers, body)
+      }
+      case 'actora_listing_delist': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const chainKey = String(args.chain ?? 'bsc').toLowerCase()
+        return gatewayDelete(`/agent-listings/${encodeURIComponent(chainKey)}/${Number(args.agentId)}`, auth.headers)
+      }
+      case 'actora_endpoint_probe': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const chainKey = String(args.chain ?? 'bsc').toLowerCase()
+        return gatewayPost(`/agent-listings/${encodeURIComponent(chainKey)}/${Number(args.agentId)}/probe`, auth.headers, {})
+      }
+
+      case 'actora_payload_key_list': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const chain = args.chain ? `?chain=${encodeURIComponent(String(args.chain))}` : ''
+        return gatewayGet(`/agents/payload-keys/by-agent/${Number(args.agentId)}${chain}`, auth.headers)
+      }
+
+      // ── Tenant (B-side) ─────────────────────────────────────────────
+      case 'actora_tenant_plans': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        return gatewayGet('/tenant/plans', auth.headers)
+      }
+      case 'actora_tenant_usage': {
+        const auth = gatewayAuthHeaders(args)
+        if (auth.error) return { error: auth.error }
+        const days = args.days === undefined ? 30 : Number(args.days)
+        return gatewayGet(`/tenant/usage?days=${encodeURIComponent(String(days))}`, auth.headers)
       }
 
       default:

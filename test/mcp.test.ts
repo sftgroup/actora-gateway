@@ -51,6 +51,69 @@ const textOf = (body: any): string => body?.result?.content?.[0]?.text ?? ''
 
 // ── tools/list ────────────────────────────────────────────────────────────
 
+describe('MCP tools/list — marketplace & tenant tools', () => {
+  it('registers the 8 marketplace / tenant tools (51 total)', async () => {
+    const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    const names: string[] = res.body.result.tools.map((t: any) => t.name)
+    expect(names).toHaveLength(51)
+    for (const n of [
+      'actora_listing_get',
+      'actora_listing_set',
+      'actora_listing_price',
+      'actora_listing_delist',
+      'actora_endpoint_probe',
+      'actora_payload_key_list',
+      'actora_tenant_plans',
+      'actora_tenant_usage',
+    ]) {
+      expect(names).toContain(n)
+    }
+  })
+})
+
+describe('marketplace listing tools', () => {
+  it('actora_listing_get proxies a public GET', async () => {
+    const fetchMock = vi.fn(async (url: any) => {
+      expect(String(url)).toContain('/api/v1/agent-listings/bsc/1123065')
+      return new Response(JSON.stringify({ listing: { visibility: 'public' } }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callTool('actora_listing_get', { chain: 'bsc', agentId: 1123065 })
+    expect(JSON.parse(textOf(body)).listing.visibility).toBe('public')
+  })
+
+  it('actora_listing_set requires access_token', async () => {
+    const body = await callTool('actora_listing_set', { chain: 'bsc', agentId: 1 })
+    expect(JSON.parse(textOf(body)).error).toContain('access_token')
+  })
+
+  it('actora_listing_set PUTs with Bearer and pricing fields', async () => {
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      expect(String(url)).toContain('/api/v1/agent-listings/bsc/1')
+      expect(init.method).toBe('PUT')
+      expect(init.headers.Authorization).toBe('Bearer jwt')
+      expect(JSON.parse(init.body)).toMatchObject({ pricingType: 'per_call', priceUsdCents: 5 })
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callTool('actora_listing_set', {
+      chain: 'bsc', agentId: 1, pricingType: 'per_call', priceUsdCents: 5, access_token: 'jwt',
+    })
+    expect(JSON.parse(textOf(body)).ok).toBe(true)
+  })
+
+  it('actora_tenant_usage forwards days and Bearer', async () => {
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      expect(String(url)).toContain('/api/v1/tenant/usage?days=7')
+      expect(init.headers.Authorization).toBe('Bearer jwt')
+      return new Response(JSON.stringify({ summary: [] }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callTool('actora_tenant_usage', { days: 7, access_token: 'jwt' })
+    expect(JSON.parse(textOf(body)).summary).toEqual([])
+  })
+})
+
 describe('MCP tools/list — conversation & task tools', () => {
   it('registers all 6 gateway conversation/task tools', async () => {
     const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })

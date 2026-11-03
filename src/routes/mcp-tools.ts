@@ -417,6 +417,119 @@ const MCP_TOOLS: MCPTool[] = [
       required: ['task_id'],
     },
   },
+  // ── Marketplace listing / endpoint (developer-facing) ───────────────────
+  {
+    name: 'actora_listing_get',
+    description: 'Get the marketplace listing for an agent: visibility, pricing type, USD price, payment link. Public read — works for on-chain agents and centralized (negative) agentIds.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chain: { type: 'string', description: 'Chain or "central" for off-chain agents', enum: ['bsc', 'ethereum', 'base', 'central'] },
+        agentId: { type: 'integer', description: 'Agent ID (negative for centralized agents)' },
+      },
+      required: ['chain', 'agentId'],
+    },
+  },
+  {
+    name: 'actora_listing_set',
+    description: 'Publish or update a listing (visibility / pricing / payment link) and register the agent endpoint with a liveness probe in one call. Requires access_token (owner JWT). Omit endpoint for a platform-hosted centralized agent (negative agentId). WRITE operation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chain: { type: 'string', description: 'Chain or "central"', enum: ['bsc', 'ethereum', 'base', 'central'] },
+        agentId: { type: 'integer', description: 'Agent ID (negative for centralized agents)' },
+        endpoint: { type: 'string', description: 'Agent endpoint URL (a2a or mcp). Omit/empty = platform-hosted (central only)' },
+        protocol: { type: 'string', description: 'Endpoint protocol (default a2a)', enum: ['a2a', 'mcp'] },
+        visibility: { type: 'string', description: 'Marketplace visibility', enum: ['public', 'unlisted'] },
+        pricingType: { type: 'string', description: 'Pricing model', enum: ['subscription', 'per_call', 'free'] },
+        priceUsdCents: { type: 'integer', description: 'USD cents (required when pricingType=per_call)' },
+        paymentLinkUrl: { type: 'string', description: 'Publisher-hosted fiat checkout link (platform does not collect)' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Up to 10 discovery tags' },
+        access_token: { type: 'string', description: 'Gateway JWT — owner auth (required)' },
+      },
+      required: ['chain', 'agentId', 'access_token'],
+    },
+  },
+  {
+    name: 'actora_listing_price',
+    description: 'Update pricing for an existing listing (subscription / per_call / free + USD cents). Requires access_token (owner JWT). WRITE operation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chain: { type: 'string', description: 'Chain or "central"', enum: ['bsc', 'ethereum', 'base', 'central'] },
+        agentId: { type: 'integer', description: 'Agent ID' },
+        pricingType: { type: 'string', description: 'Pricing model', enum: ['subscription', 'per_call', 'free'] },
+        priceUsdCents: { type: 'integer', description: 'USD cents (required when pricingType=per_call)' },
+        access_token: { type: 'string', description: 'Gateway JWT — owner auth (required)' },
+      },
+      required: ['chain', 'agentId', 'access_token'],
+    },
+  },
+  {
+    name: 'actora_listing_delist',
+    description: 'Remove a listing (delist) and mark its endpoints as delisted. Requires access_token (owner JWT). WRITE operation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chain: { type: 'string', description: 'Chain or "central"', enum: ['bsc', 'ethereum', 'base', 'central'] },
+        agentId: { type: 'integer', description: 'Agent ID' },
+        access_token: { type: 'string', description: 'Gateway JWT — owner auth (required)' },
+      },
+      required: ['chain', 'agentId', 'access_token'],
+    },
+  },
+  {
+    name: 'actora_endpoint_probe',
+    description: 'Re-probe the primary endpoint of a listed agent (a2a or mcp) and return the liveness result. Requires access_token (owner JWT).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chain: { type: 'string', description: 'Chain or "central"', enum: ['bsc', 'ethereum', 'base', 'central'] },
+        agentId: { type: 'integer', description: 'Agent ID' },
+        access_token: { type: 'string', description: 'Gateway JWT — owner auth (required)' },
+      },
+      required: ['chain', 'agentId', 'access_token'],
+    },
+  },
+
+  {
+    name: 'actora_payload_key_list',
+    description: 'List payload-key records for an agent you own (public key, mode, chain, export count — never the private key). Requires access_token. Exporting/decrypting keys is not exposed over MCP.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agentId: { type: 'integer', description: 'Agent ID' },
+        chain: { type: 'string', description: 'Optional chain filter', enum: ['bsc', 'ethereum', 'base'] },
+        access_token: { type: 'string', description: 'Gateway JWT — owner auth (required)' },
+      },
+      required: ['agentId', 'access_token'],
+    },
+  },
+
+  // ── Tenant (B-side) ─────────────────────────────────────────────────────
+  {
+    name: 'actora_tenant_plans',
+    description: 'List platform plans for B-side tenants (Free / Pro / Enterprise: quota, rate limit, concurrency, BYOK). Requires access_token (registered-user JWT).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        access_token: { type: 'string', description: 'Gateway JWT (required)' },
+      },
+      required: ['access_token'],
+    },
+  },
+  {
+    name: 'actora_tenant_usage',
+    description: 'Token/tool-call usage summary and daily timeline for the current tenant. Requires access_token (registered-user JWT).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'integer', description: 'Lookback window in days (1..365, default 30)' },
+        access_token: { type: 'string', description: 'Gateway JWT (required)' },
+      },
+      required: ['access_token'],
+    },
+  },
 ]
 
 export { MCP_TOOLS }
