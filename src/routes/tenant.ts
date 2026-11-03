@@ -104,6 +104,8 @@ router.get('/me', async (req: Request, res: Response) => {
       slug: planRow.rows[0].slug,
       quota_daily: planRow.rows[0].quota_daily,
       quota_used: tenant!.quotaUsed,
+      quota_monthly: planRow.rows[0].quota_monthly,
+      quota_month_used: parseInt(usageRow.rows[0]?.month_tokens || '0', 10),
       platform_models: platformModels,
       byok_enabled: planRow.rows[0].byok_enabled,
       rate_limit_rpm: planRow.rows[0].rate_limit_rpm,

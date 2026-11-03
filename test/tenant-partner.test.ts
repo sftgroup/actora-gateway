@@ -104,7 +104,7 @@ describe('GET /api/v1/tenant/me — partner tenant without plan', () => {
         })
       }
       if (sql.startsWith('SELECT id, provider, model')) return Promise.resolve({ rows: [] })
-      if (sql.startsWith('SELECT COALESCE(SUM(tokens_total)')) return Promise.resolve({ rows: [{ total_tokens: '0', total_tool_calls: '0' }] })
+      if (sql.startsWith('SELECT COALESCE(SUM(tokens_total)')) return Promise.resolve({ rows: [{ total_tokens: '0', total_tool_calls: '0', month_tokens: '420' }] })
       return Promise.resolve({ rows: [] })
     })
 
@@ -120,5 +120,7 @@ describe('GET /api/v1/tenant/me — partner tenant without plan', () => {
     expect((planQueries[0] as unknown[])[1]).toEqual(['plan-pro'])
     const body = res.json.mock.calls[0][0]
     expect(body.plan.slug).toBe('pro')
+    expect(body.plan.quota_monthly).toBe(0)
+    expect(body.plan.quota_month_used).toBe(420)
   })
 })
