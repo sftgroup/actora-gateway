@@ -70,7 +70,10 @@ router.get('/me', async (req: Request, res: Response) => {
   const [planRow, keysRow, usageRow] = await Promise.all([
     planPromise,
     pool.query(`SELECT id, provider, model, label, endpoint, is_active, last_validated, created_at FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenant!.id]),
-    pool.query(`SELECT COALESCE(SUM(tokens_total), 0) as total_tokens, COALESCE(SUM(tool_calls), 0) as total_tool_calls FROM usage_logs WHERE tenant_id = $1 AND created_at > NOW() - INTERVAL '24 hours'`, [tenant!.id]),
+    pool.query(`SELECT COALESCE(SUM(tokens_total) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours'), 0) as total_tokens,
+                       COALESCE(SUM(tool_calls) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours'), 0) as total_tool_calls,
+                       COALESCE(SUM(tokens_total) FILTER (WHERE created_at >= date_trunc('month', NOW())), 0) as month_tokens
+                  FROM usage_logs WHERE tenant_id = $1`, [tenant!.id]),
   ])
 
   const platformModels = await filterRunnablePlatformModels(planId, planRow.rows[0] ? planRow.rows[0].platform_models : [])

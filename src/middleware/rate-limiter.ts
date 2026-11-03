@@ -75,6 +75,21 @@ export async function tenantRateLimiter(
       }
     }
 
+    // 2b. Monthly quota（自然月窗口；与日配额并列，超限同样 429）
+    if (tenant.quotaMonthly > 0) {
+      const monthKey = quotaMonthKey(tenant.id)
+      const usedMonth = parseInt((await r.get(monthKey)) ?? '0', 10)
+      if (usedMonth >= tenant.quotaMonthly) {
+        res.status(429).json({
+          error: 'Monthly quota exceeded. Upgrade your plan or switch to BYOK mode.',
+          limit: tenant.quotaMonthly,
+          used: usedMonth,
+          limit_type: 'monthly_quota',
+        })
+        return
+      }
+    }
+
     // 3. Concurrency check
     const concurrencyKey = `concurrent:${tenant.id}`
     const currentConcurrent = await r.incr(concurrencyKey)
@@ -108,12 +123,21 @@ export async function tenantRateLimiter(
   }
 }
 
+/** 自然月窗口 key（如 quota:month:<id>:2026-11）。 */
+export function quotaMonthKey(tenantId: string, now: Date = new Date()): string {
+  const stamp = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`
+  return `quota:month:${tenantId}:${stamp}`
+}
+
 export async function updateQuota(tenantId: string, tokens: number): Promise<void> {
   const r = getRedis()
   if (r) {
     const quotaKey = `quota:${tenantId}`
     await r.incrby(quotaKey, tokens)
     await r.expire(quotaKey, 86400)
+    const monthKey = quotaMonthKey(tenantId)
+    await r.incrby(monthKey, tokens)
+    await r.expire(monthKey, 32 * 86400)
   } else {
     await getPool().query(
       'UPDATE tenants SET quota_used = quota_used + $2 WHERE id = $1',

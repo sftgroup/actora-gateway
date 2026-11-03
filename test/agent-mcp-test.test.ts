@@ -12,13 +12,27 @@ const state = vi.hoisted(() => ({
   owner: '0x1111111111111111111111111111111111111111' as string | null,
   centralOwner: '0x1111111111111111111111111111111111111111' as string | null,
   endpoints: [] as { kind: string; url: string; isPrimary: boolean }[],
+  quota: null as null | { limitType: 'daily_quota' | 'monthly_quota'; limit: number; used: number },
 }))
 
 vi.mock('../src/middleware/auth', () => ({
   authMiddleware: (req: any, _res: any, next: any) => {
-    req.tenant = { walletAddress: state.wallet }
+    req.tenant = { id: 't-1', walletAddress: state.wallet, quotaDaily: 5000, quotaMonthly: 150000 }
     next()
   },
+}))
+
+vi.mock('../src/middleware/rate-limiter', () => ({
+  updateQuota: vi.fn(async () => {}),
+}))
+
+vi.mock('../src/services/usage', () => ({
+  recordUsage: vi.fn(),
+}))
+
+vi.mock('../src/services/tenant-quota', () => ({
+  checkTenantQuota: async () => state.quota,
+  estimateTokens: (...parts: string[]) => Math.ceil(parts.join('').length / 4),
 }))
 
 vi.mock('../src/lib/db', () => ({
@@ -40,6 +54,8 @@ vi.mock('../src/services/agent-spec', () => ({
 }))
 
 import agentMcpTestRouter from '../src/routes/agent-mcp-test'
+import { recordUsage } from '../src/services/usage'
+import { updateQuota } from '../src/middleware/rate-limiter'
 
 const app = express()
 app.use(express.json())
@@ -195,5 +211,69 @@ describe('POST /api/v1/agents/:chain/:agentId/mcp-test — 代调用', () => {
 
     expect(res.status).toBe(502)
     expect(res.body.error).toBe('UPSTREAM_ERROR')
+  })
+})
+
+describe('POST /api/v1/agents/:chain/:agentId/mcp-test — 计量与配额（T5）', () => {
+  const okResponse = () => new Response(
+    JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'ok' }] } }),
+    { status: 200, headers: { 'content-type': 'application/json' } },
+  )
+
+  it('调用成功 → 记 usage_logs(mcp_test) 并累加配额', async () => {
+    stubFetch(async () => okResponse())
+
+    const res = await request(app)
+      .post('/api/v1/agents/bsc/7/mcp-test')
+      .send({ method: 'tools/call', tool: 'ping', endpoint: 'https://agent.example.com/mcp' })
+
+    expect(res.status).toBe(200)
+    expect(res.body.usage.key_source).toBe('mcp_test')
+    expect(res.body.usage.tokens).toBeGreaterThan(0)
+    expect(recordUsage).toHaveBeenCalledWith(expect.objectContaining({
+      tenantId: 't-1',
+      keySource: 'mcp_test',
+      agentId: 7,
+      toolCalls: 1,
+    }))
+    expect(updateQuota).toHaveBeenCalledWith('t-1', res.body.usage.tokens)
+  })
+
+  it('tools/list 不计 tool_calls', async () => {
+    stubFetch(async () => new Response(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: [] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    ))
+
+    await request(app)
+      .post('/api/v1/agents/bsc/7/mcp-test')
+      .send({ method: 'tools/list', endpoint: 'https://agent.example.com/mcp' })
+
+    expect(recordUsage).toHaveBeenCalledWith(expect.objectContaining({ toolCalls: 0 }))
+  })
+
+  it('日配额超限 → 429 且不发起上游请求', async () => {
+    state.quota = { limitType: 'daily_quota', limit: 5000, used: 5000 }
+    const fetchMock = stubFetch(async () => okResponse())
+
+    const res = await request(app)
+      .post('/api/v1/agents/bsc/7/mcp-test')
+      .send({ method: 'tools/list', endpoint: 'https://agent.example.com/mcp' })
+
+    expect(res.status).toBe(429)
+    expect(res.body.error).toBe('QUOTA_EXCEEDED')
+    expect(res.body.limit_type).toBe('daily_quota')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('月配额超限 → 429 limit_type=monthly_quota', async () => {
+    state.quota = { limitType: 'monthly_quota', limit: 150000, used: 150000 }
+
+    const res = await request(app)
+      .post('/api/v1/agents/bsc/7/mcp-test')
+      .send({ method: 'tools/list', endpoint: 'https://agent.example.com/mcp' })
+
+    expect(res.status).toBe(429)
+    expect(res.body.limit_type).toBe('monthly_quota')
   })
 })

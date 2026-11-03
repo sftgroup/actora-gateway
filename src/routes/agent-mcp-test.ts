@@ -19,6 +19,9 @@ import { parseAgentChain, readAgentOwner } from '../services/agent-chain'
 import { listAgentEndpoints } from '../services/agent-spec'
 import { assertSafeSkillEndpoint } from './agent-mcp'
 import { readFirstJsonRpc } from '../services/agent-listing-probe'
+import { checkTenantQuota, estimateTokens } from '../services/tenant-quota'
+import { recordUsage } from '../services/usage'
+import { updateQuota } from '../middleware/rate-limiter'
 
 const router = Router()
 
@@ -115,6 +118,27 @@ router.post('/:chain/:agentId/mcp-test', authMiddleware, async (req: Request, re
       return
     }
 
+    // 配额预检（T5）：超限直接 429，不消耗上游调用。
+    const tenant = (req as any).tenant
+    if (tenant) {
+      const exceeded = await checkTenantQuota(tenant.id, {
+        quotaDaily: tenant.quotaDaily ?? 0,
+        quotaMonthly: tenant.quotaMonthly ?? 0,
+      })
+      if (exceeded) {
+        res.status(429).json({
+          error: 'QUOTA_EXCEEDED',
+          message: exceeded.limitType === 'daily_quota'
+            ? 'Daily quota exceeded. Upgrade your plan or switch to BYOK mode.'
+            : 'Monthly quota exceeded. Upgrade your plan or switch to BYOK mode.',
+          limit: exceeded.limit,
+          used: exceeded.used,
+          limit_type: exceeded.limitType,
+        })
+        return
+      }
+    }
+
     const rpcId = Date.now()
     const rpcRequest = method === 'tools/call'
       ? { jsonrpc: '2.0', id: rpcId, method, params: { name: tool, arguments: rawArgs ?? {} } }
@@ -149,8 +173,24 @@ router.post('/:chain/:agentId/mcp-test', authMiddleware, async (req: Request, re
     }
 
     const result = (payload as { result?: { tools?: unknown[]; content?: { type?: string; text?: string }[] } } | null)?.result
+
+    // 计费（T5，按 token 口径）：MCP 代理没有上游 usage，按请求 + 响应载荷估算，
+    // 记入 usage_logs(key_source='mcp_test') 并累加到日 / 月配额。
+    const tokens = estimateTokens(JSON.stringify(rpcRequest), bodyText)
+    if (tenant) {
+      recordUsage({
+        tenantId: tenant.id,
+        keySource: 'mcp_test',
+        model: 'mcp-proxy',
+        tokensTotal: tokens,
+        toolCalls: method === 'tools/call' ? 1 : 0,
+        agentId,
+      })
+      void updateQuota(tenant.id, tokens).catch(() => { /* 配额累加失败不影响回放 */ })
+    }
+
     res.json({
-      chain: agentId < 0 ? 'central' : chain,
+      chain: effectiveChain,
       agentId,
       endpoint,
       latencyMs,
@@ -160,6 +200,7 @@ router.post('/:chain/:agentId/mcp-test', authMiddleware, async (req: Request, re
         ok: upstreamOk,
         body: payload ?? null,
       },
+      usage: { key_source: 'mcp_test', tokens },
       ...(method === 'tools/list' && Array.isArray(result?.tools) ? { tools: result?.tools } : {}),
       ...(method === 'tools/call' && result?.content?.[0]?.type === 'text' && typeof result.content[0].text === 'string'
         ? { text: result.content[0].text }

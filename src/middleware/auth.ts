@@ -19,6 +19,8 @@ export interface TenantContext {
   planSlug: string
   quotaDaily: number
   quotaUsed: number
+  /** 自然月 token 配额，来自 plans.quota_monthly（0 = 不限） */
+  quotaMonthly: number
   rateLimitRpm: number
   maxConcurrent: number
   status: string
@@ -66,7 +68,8 @@ export function generateApiKey(): string {
 const TENANT_SELECT_COLUMNS = `t.id, t.wallet_address, t.status, t.api_key, t.api_key_hash,
         t.quota_daily, t.quota_used, t.rate_limit_rpm, t.max_concurrent,
         t.kind, t.allow_parallel_tasks,
-        p.id as plan_id, p.slug as plan_slug, p.features as plan_features`
+        p.id as plan_id, p.slug as plan_slug, p.features as plan_features,
+        p.quota_monthly as plan_quota_monthly`
 
 async function queryTenant(where: string, params: unknown[]): Promise<any> {
   const { rows } = await getPool().query(
@@ -87,6 +90,7 @@ function rowToTenant(row: any): TenantContext {
     planSlug: row.plan_slug || 'free',
     quotaDaily: row.quota_daily,
     quotaUsed: row.quota_used,
+    quotaMonthly: Number(row.plan_quota_monthly ?? 0),
     rateLimitRpm: row.rate_limit_rpm,
     maxConcurrent: row.max_concurrent,
     status: row.status,
@@ -232,6 +236,7 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
       planSlug: '',
       quotaDaily: 0,
       quotaUsed: 0,
+      quotaMonthly: 0,
       rateLimitRpm: 5,
       maxConcurrent: 1,
       status: 'active',
@@ -243,10 +248,11 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     isNew = true
   } else {
     const freePlan = await pool.query(
-      `SELECT id, features, quota_daily FROM plans WHERE slug = 'free' LIMIT 1`
+      `SELECT id, features, quota_daily, quota_monthly FROM plans WHERE slug = 'free' LIMIT 1`
     )
     const planId = freePlan.rows[0]?.id || null
     const freeQuotaDaily = freePlan.rows[0]?.quota_daily ?? 0
+    const freeQuotaMonthly = freePlan.rows[0]?.quota_monthly ?? 0
     apiKey = generateApiKey()
 
     const inserted = await pool.query(
@@ -262,6 +268,7 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
       planSlug: 'free',
       quotaDaily: freeQuotaDaily,
       quotaUsed: 0,
+      quotaMonthly: Number(freeQuotaMonthly),
       rateLimitRpm: 5,
       maxConcurrent: 1,
       status: 'active',
