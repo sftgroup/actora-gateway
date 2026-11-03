@@ -42,7 +42,13 @@ router.post('/', async (req: Request, res: Response) => {
 
       case 'tools/call': {
         const toolName = params?.name as string
-        const toolArgs = (params?.arguments ?? {}) as Record<string, unknown>
+        const toolArgs = { ...((params?.arguments ?? {}) as Record<string, unknown>) }
+
+        // 目录型 MCP 客户端只能配置 HTTP 头，无法给每个工具塞 access_token：
+        // 允许 `Authorization: Bearer <JWT>`，仅在工具未显式传 access_token 时注入。
+        // 这里只补取值来源，JWT 校验与权限判定仍由各工具内部完成。
+        const bearer = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization ?? '').trim())
+        if (bearer && !toolArgs.access_token) toolArgs.access_token = bearer[1].trim()
 
         if (!toolName) {
           res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: missing tool "name"' } })

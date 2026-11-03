@@ -37,6 +37,16 @@ const callTool = async (name: string, args: Record<string, unknown>) => {
   return res.body
 }
 
+const callToolWithHeaders = async (name: string, args: Record<string, unknown>, headers: Record<string, string>) => {
+  const res = await request(app).post('/mcp').set(headers).send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name, arguments: args },
+  })
+  return res.body
+}
+
 const textOf = (body: any): string => body?.result?.content?.[0]?.text ?? ''
 
 // ── tools/list ────────────────────────────────────────────────────────────
@@ -108,6 +118,24 @@ describe('actora_gateway_chat', () => {
     vi.stubGlobal('fetch', fetchMock)
     const body = await callTool('actora_gateway_chat', { message: 'hi', access_token: 'jwt' })
     expect(JSON.parse(textOf(body)).error).toBe('boom')
+  })
+
+  it('accepts Authorization: Bearer as access_token for MCP directory clients', async () => {
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      expect(String(url)).toContain('/api/v1/agent/runs')
+      expect(init.headers.Authorization).toBe('Bearer header-jwt')
+      return new Response(
+        `data: ${JSON.stringify({ type: 'text', content: 'ok' })}\n\ndata: ${JSON.stringify({ type: 'done' })}\n\n`,
+        { status: 200 },
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callToolWithHeaders(
+      'actora_gateway_chat',
+      { message: 'hi', agent_id: 1 },
+      { Authorization: 'Bearer header-jwt' },
+    )
+    expect(JSON.parse(textOf(body)).reply).toBe('ok')
   })
 })
 
