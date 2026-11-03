@@ -39,6 +39,19 @@ router.get('/my', apiKeyAuth, authMiddleware, async (req: Request, res: Response
   }
 })
 
+// GET /api/v1/skills/pending — Admin: pending submissions (Admin auth)
+// NOTE: must be declared BEFORE /:id so express doesn't swallow '/pending' as an id.
+router.get('/pending', adminAuth, async (req: Request, res: Response) => {
+  try {
+    const limit = req.query.limit ? parseInt(req.query.limit as string) : undefined
+    const result = await getSkillService().list({ status: 'pending', limit })
+    res.json(result)
+  } catch (err) {
+    console.error('[Skills] Pending list error:', err)
+    res.status(500).json({ error: 'Failed to list pending skills' })
+  }
+})
+
 // GET /api/v1/skills/:id — Skill detail (public)
 router.get('/:id', async (req: Request, res: Response) => {
   try {

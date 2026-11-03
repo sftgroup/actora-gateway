@@ -8,9 +8,11 @@
 //   - otherwise                        → error (open skill, no remote executor)
 
 import { Router, Request, Response } from 'express'
+import jwt from 'jsonwebtoken'
 import { config } from '../config'
 import { CHAINS, getProvider as getChainProvider, normalizeChainIn } from '../services/chain-config'
 import type { ChainKey } from '../services/chain-config'
+import { authorizeAgentCall } from '../services/agent-authorization'
 import { ethers } from 'ethers'
 
 const router = Router()
@@ -124,6 +126,59 @@ async function loadAgentSkills(agentId: number, chain: ChainKey): Promise<AgentS
   }
 }
 
+// ── Access control ────────────────────────────────────────────────────────
+
+/** 从 `Authorization: Bearer <JWT>`（或 JSON-RPC args.access_token）还原调用方钱包。 */
+function callerWallet(req: Request, args: Record<string, unknown>): string | null {
+  const header = req.headers.authorization
+  const raw = header && header.startsWith('Bearer ')
+    ? header.slice(7)
+    : typeof args.access_token === 'string'
+      ? args.access_token
+      : ''
+  if (!raw) return null
+  try {
+    const decoded = jwt.verify(raw, config.jwtSecret) as { walletAddress?: string }
+    return decoded.walletAddress ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 技能端点安全校验：只允许公网 http(s)，拒绝回环 / 私网 / 链路本地 / metadata 地址。
+ * 端点由发布者填写、由网关代发起请求，不校验即构成 SSRF。
+ */
+export function assertSafeSkillEndpoint(raw: string): URL {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error('Skill endpoint is not a valid URL')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('Skill endpoint must use http(s)')
+  }
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (
+    host === 'localhost' || host === '0.0.0.0' || host === '::1'
+    || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')
+  ) {
+    throw new Error('Skill endpoint must not point to a private host')
+  }
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (v4) {
+    const a = Number(v4[1])
+    const b = Number(v4[2])
+    const isPrivate = a === 0 || a === 10 || a === 127
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254)
+    if (isPrivate) throw new Error('Skill endpoint must not point to a private host')
+  }
+  return url
+}
+
 // ── MCP Router ────────────────────────────────────────────────────────────
 
 router.post('/:agentId', async (req: Request, res: Response) => {
@@ -175,12 +230,35 @@ router.post('/:agentId', async (req: Request, res: Response) => {
 
       case 'tools/call': {
         const toolName = params?.name as string
-        const toolArgs = (params?.arguments ?? {}) as Record<string, unknown>
+        const rawArgs = (params?.arguments ?? {}) as Record<string, unknown>
 
         if (!toolName) {
           res.json({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: missing tool "name"' } })
           return
         }
+
+        // 访问门控：`tools/list` 公开用于发现，执行必须持有网关 JWT 且对该 Agent 有访问权
+        //（与 /chat、/agent/runs 同一套判定；allowPay=false → 未订阅直接拒绝，不做 402）。
+        const wallet = callerWallet(req, rawArgs)
+        if (!wallet) {
+          res.json({
+            jsonrpc: '2.0', id,
+            error: { code: -32001, message: 'Authentication required: pass Authorization: Bearer <gateway JWT> or arguments.access_token' },
+          })
+          return
+        }
+        const gate = await authorizeAgentCall(wallet, agentId, { chain, allowPay: false })
+        if (!gate.allowed) {
+          res.json({
+            jsonrpc: '2.0', id,
+            error: { code: -32001, message: `${gate.code ?? 'AGENT_ACCESS_DENIED'}: ${gate.reason ?? 'No subscription access to this agent'}` },
+          })
+          return
+        }
+
+        // access_token 只用于身份校验，不能透传给第三方技能端点。
+        const toolArgs = { ...rawArgs }
+        delete toolArgs.access_token
 
         // Load agent to find the skill definition (with execution config)
         const agent = await loadAgentSkills(agentId, chain)
@@ -250,7 +328,7 @@ async function executeSkill(skill: RawSkill, toolArgs: Record<string, unknown>):
 
   if (exec?.type === 'mcp' && exec.endpoint) {
     const toolName = exec.toolName || skill.name
-    const res = await fetch(exec.endpoint, {
+    const res = await fetch(assertSafeSkillEndpoint(exec.endpoint).toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -282,7 +360,7 @@ async function executeSkill(skill: RawSkill, toolArgs: Record<string, unknown>):
   }
 
   if (exec?.type === 'http' && exec.endpoint) {
-    const res = await fetch(exec.endpoint, {
+    const res = await fetch(assertSafeSkillEndpoint(exec.endpoint).toString(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(toolArgs),
