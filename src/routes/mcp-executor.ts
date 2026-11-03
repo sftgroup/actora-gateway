@@ -247,7 +247,14 @@ async function readAgentEndpointRows(ck: ChainKey, agentId: number, liveOnly: bo
 }
 
 async function executeToolCall(name: string, args: Record<string, unknown>): Promise<unknown> {
-  const ck = resolveMcpChain(args)
+  // 部分工具自带 chain 语义：listing 工具接受 "central"（链下 agent），租户工具无链概念。
+  // 这些工具跳过统一的链解析，由下游 REST 路由校验具体 chain。
+  const SELF_CHAINED = new Set([
+    'actora_listing_get', 'actora_listing_set', 'actora_listing_price',
+    'actora_listing_delist', 'actora_endpoint_probe',
+  ])
+  const CHAIN_AGNOSTIC = new Set(['actora_tenant_plans', 'actora_tenant_usage'])
+  const ck = resolveMcpChain(args) ?? ((SELF_CHAINED.has(name) || CHAIN_AGNOSTIC.has(name)) ? 'bsc' : null)
   if (!ck) {
     return { error: `unsupported chain "${String(args.chain)}" (use ${MCP_CHAINS.join(' | ')})`, tool: name, chain: String(args.chain) }
   }

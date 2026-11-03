@@ -72,13 +72,13 @@ describe('MCP tools/list — marketplace & tenant tools', () => {
 })
 
 describe('marketplace listing tools', () => {
-  it('actora_listing_get proxies a public GET', async () => {
+  it('actora_listing_get proxies a public GET (central agent, negative id)', async () => {
     const fetchMock = vi.fn(async (url: any) => {
-      expect(String(url)).toContain('/api/v1/agent-listings/bsc/1123065')
+      expect(String(url)).toContain('/api/v1/agent-listings/central/-2')
       return new Response(JSON.stringify({ listing: { visibility: 'public' } }), { status: 200 })
     })
     vi.stubGlobal('fetch', fetchMock)
-    const body = await callTool('actora_listing_get', { chain: 'bsc', agentId: 1123065 })
+    const body = await callTool('actora_listing_get', { chain: 'central', agentId: -2 })
     expect(JSON.parse(textOf(body)).listing.visibility).toBe('public')
   })
 
