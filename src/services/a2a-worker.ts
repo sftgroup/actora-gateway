@@ -43,8 +43,15 @@ import { rpcTransport } from './chain-config'
 import { rankAgentsByPaymentReputation, type RankedAgent } from './a2a-ranking'
 import { readOracleReputation } from './reputation-chain'
 
-/** 委派候选排序使用的信誉链（A2A 合约与 Agent ID 均在 BSC）。 */
-const A2A_REPUTATION_CHAIN = 'bsc' as const
+/**
+ * A2A 当前仅支持 BSC：A2AProtocol 合约部署在 BSC，agent ID 也按 BSC 索引。
+ * 因此 worker 只索引 BSC agent、回执固定写 BSC。
+ * 若将来支持多链 A2A，需从 task 派生链（A2ATaskOnChain 目前没有 chain 字段）。
+ */
+const A2A_CHAIN = 'bsc' as const
+
+/** 委派候选排序使用的信誉链（与 A2A 主链一致）。 */
+const A2A_REPUTATION_CHAIN = A2A_CHAIN
 
 /** P4.5 纯排序函数（单测入口；实现见 services/a2a-ranking.ts）。 */
 export { rankAgentsByPaymentReputation } from './a2a-ranking'
@@ -150,7 +157,10 @@ async function pollAndProcess(): Promise<void> {
     const pool = getPool()
     // 仅处理 BSC 链上 agent（A2A 委派经 BSC A2AProtocol 合约上链，
     // 其他链 agent 的 ID 与 BSC 冲突，混入会串链）。
-    const { rows: agents } = await pool.query(`SELECT id, name, owner, description FROM agents WHERE chain = 'bsc' ORDER BY id`)
+    const { rows: agents } = await pool.query(
+      `SELECT id, name, owner, description FROM agents WHERE chain = $1 ORDER BY id`,
+      [A2A_CHAIN],
+    )
     if (agents.length === 0) { isRunning = false; return }
 
     let processedCount = 0
@@ -517,7 +527,7 @@ async function processTask(
     // 回执：仅顶层链上任务（子委派 taskId 为负），subject = 发起调用的链上地址。
     if (taskId > 0) {
       void issueA2ATaskReceipt({
-        chain: 'bsc',
+        chain: A2A_CHAIN,
         agentId: task.agentId,
         subject: task.clientAddress,
         status: 'ok',
@@ -591,7 +601,7 @@ async function processTask(
     // 回执：顶层链上任务的真实失败（awaiting_payment 不算失败，已在上一分支返回）。
     if (taskId > 0) {
       void issueA2ATaskReceipt({
-        chain: 'bsc',
+        chain: A2A_CHAIN,
         agentId: task.agentId,
         subject: task.clientAddress,
         status: 'error',

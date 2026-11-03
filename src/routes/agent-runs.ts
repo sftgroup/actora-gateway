@@ -57,17 +57,28 @@ router.post('/runs', async (req: Request, res: Response) => {
   // agent-authorization.ts（与 chat-tasks 共用）。B-end (partner) callers may
   // proxy an end-user's subscription via X-End-User-Id.
   const accessSubject = resolveAccessSubject(tenantAddress, req.tenant?.kind, endUserId)
+  // 幂等键：同一次用户发送在「402 审批 → 重试」期间必须保持不变。否则
+  // canAccessAgentOrPay 每次都生成随机 ref，spend_approvals 的 ref_id 随之变化，
+  // 用户批准后重试也消费不到原审批，反而不断新建审批单。
+  const rawIdem = req.headers['x-idempotency-key'] ?? req.body?.refId
+  const idempotencyKey = typeof rawIdem === 'string' && rawIdem.trim()
+    ? rawIdem.trim().slice(0, 128)
+    : undefined
   // 多链：判权返回所用链，继续下传给 conversation-service，保证判权与取上下文同链
   // （同 ID 跨链冲突时不会取到别的链的同名 agent）。
   let chain: ChainKey | undefined
   if (hasAgentId && !hasInline && accessSubject && accessSubject !== 'unknown') {
-    const auth = await authorizeAgentCall(accessSubject, Number(agentId), { allowPay: true })
+    const auth = await authorizeAgentCall(accessSubject, Number(agentId), {
+      allowPay: true,
+      refId: idempotencyKey,
+    })
     if (!auth.allowed) {
       return res.status(auth.status ?? 403).json({
         error: auth.reason ?? 'No subscription access to this agent',
         code: auth.code ?? 'AGENT_ACCESS_DENIED',
         ...(auth.payment ? { payment: auth.payment } : {}),
         ...(auth.approvalId ? { approvalId: auth.approvalId } : {}),
+        ...(idempotencyKey ? { refId: idempotencyKey } : {}),
       })
     }
     chain = auth.chain
