@@ -532,5 +532,21 @@ const MCP_TOOLS: MCPTool[] = [
   },
 ]
 
-export { MCP_TOOLS }
+/** B 端（租户）工具子集：对话 / 会话 / 任务 / 套餐 / 用量。 */
+const TENANT_TOOL_NAMES = new Set([
+  'actora_gateway_chat',
+  'actora_gateway_tenant',
+  'actora_gateway_create_session',
+  'actora_gateway_create_task',
+  'actora_gateway_get_task',
+  'actora_gateway_list_tasks',
+  'actora_gateway_cancel_task',
+  'actora_tenant_plans',
+  'actora_tenant_usage',
+])
+
+/** 开发者工具子集：平台能力减去 B 端子集。 */
+const PLATFORM_TOOL_NAMES = new Set(MCP_TOOLS.map(t => t.name).filter(n => !TENANT_TOOL_NAMES.has(n)))
+
+export { MCP_TOOLS, PLATFORM_TOOL_NAMES, TENANT_TOOL_NAMES }
 export type { MCPTool }

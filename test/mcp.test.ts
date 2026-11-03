@@ -114,6 +114,41 @@ describe('marketplace listing tools', () => {
   })
 })
 
+describe('MCP scopes — /mcp/platform and /mcp/tenant', () => {
+  const listAt = async (path: string) => {
+    const res = await request(app).post(path).send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
+    return (res.body.result.tools as any[]).map(t => t.name)
+  }
+
+  it('platform scope exposes developer tools only', async () => {
+    const names = await listAt('/mcp/platform')
+    expect(names).toHaveLength(42)
+    expect(names).toContain('actora_identity_list')
+    expect(names).toContain('actora_listing_set')
+    expect(names).not.toContain('actora_gateway_chat')
+  })
+
+  it('tenant scope exposes B-side tools only', async () => {
+    const names = await listAt('/mcp/tenant')
+    expect(names).toHaveLength(9)
+    expect(names).toContain('actora_gateway_chat')
+    expect(names).toContain('actora_tenant_usage')
+    expect(names).not.toContain('actora_identity_list')
+  })
+
+  it('platform scope rejects B-side tool calls', async () => {
+    const res = await request(app).post('/mcp/platform').send({
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'actora_gateway_chat', arguments: { message: 'hi' } },
+    })
+    expect(res.body.error.code).toBe(-32601)
+  })
+
+  it('keeps /mcp as the aggregate surface (51)', async () => {
+    const names = await listAt('/mcp')
+    expect(names).toHaveLength(51)
+  })
+})
+
 describe('MCP tools/list — conversation & task tools', () => {
   it('registers all 6 gateway conversation/task tools', async () => {
     const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
