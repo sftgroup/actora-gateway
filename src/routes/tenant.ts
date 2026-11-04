@@ -39,7 +39,7 @@ router.get('/plans', async (_req: Request, res: Response) => {
   try {
     const pool = getPool()
     const result = await pool.query(
-      `SELECT id, name, slug, price_monthly, currency, quota_daily, quota_monthly,
+      `SELECT id, name, slug, price_monthly, currency, quota_daily, quota_monthly, max_agents,
               byok_enabled, rate_limit_rpm, max_concurrent, platform_models, features
        FROM plans WHERE is_active = true ORDER BY price_monthly ASC`
     )
@@ -65,15 +65,19 @@ router.get('/me', async (req: Request, res: Response) => {
   // query so the empty uuid never hits Postgres (string_to_uuid error).
   const planId = tenant!.planId || null
   const planPromise = planId
-    ? pool.query(`SELECT name, slug, quota_daily, quota_monthly, platform_models, byok_enabled, rate_limit_rpm, max_concurrent, features FROM plans WHERE id = $1`, [planId])
+    ? pool.query(`SELECT name, slug, quota_daily, quota_monthly, max_agents, platform_models, byok_enabled, rate_limit_rpm, max_concurrent, features FROM plans WHERE id = $1`, [planId])
     : Promise.resolve({ rows: [] })
-  const [planRow, keysRow, usageRow] = await Promise.all([
+  const [planRow, keysRow, usageRow, hostedRow] = await Promise.all([
     planPromise,
     pool.query(`SELECT id, provider, model, label, endpoint, is_active, last_validated, created_at FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenant!.id]),
     pool.query(`SELECT COALESCE(SUM(tokens_total) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours'), 0) as total_tokens,
                        COALESCE(SUM(tool_calls) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours'), 0) as total_tool_calls,
                        COALESCE(SUM(tokens_total) FILTER (WHERE created_at >= date_trunc('month', NOW())), 0) as month_tokens
                   FROM usage_logs WHERE tenant_id = $1`, [tenant!.id]),
+    // T6：在架中心化 Agent 数量（托管额度占用）。
+    pool.query(`SELECT COUNT(*)::int AS used FROM agents
+                 WHERE source = 'central' AND LOWER(owner) = LOWER($1) AND is_active = true`,
+      [tenant!.walletAddress]),
   ])
 
   const platformModels = await filterRunnablePlatformModels(planId, planRow.rows[0] ? planRow.rows[0].platform_models : [])
@@ -106,6 +110,7 @@ router.get('/me', async (req: Request, res: Response) => {
       quota_used: tenant!.quotaUsed,
       quota_monthly: planRow.rows[0].quota_monthly,
       quota_month_used: parseInt(usageRow.rows[0]?.month_tokens || '0', 10),
+      max_agents: planRow.rows[0].max_agents,
       platform_models: platformModels,
       byok_enabled: planRow.rows[0].byok_enabled,
       rate_limit_rpm: planRow.rows[0].rate_limit_rpm,
@@ -121,6 +126,12 @@ router.get('/me', async (req: Request, res: Response) => {
     usage_today: {
       total_tokens: parseInt(usageRow.rows[0]?.total_tokens || '0', 10),
       total_tool_calls: parseInt(usageRow.rows[0]?.total_tool_calls || '0', 10),
+    },
+    // T6：托管额度（在架中心化 Agent 数量 / 套餐上限）。无套餐按 Free 档兜底。
+    hosted_agents: {
+      used: Number(hostedRow.rows[0]?.used ?? 0),
+      limit: Number(planRow.rows[0]?.max_agents ?? (tenant!.maxAgents > 0 ? tenant!.maxAgents : 1)),
+      plan: planRow.rows[0]?.slug ?? (tenant!.planSlug || 'free'),
     },
   })
 })

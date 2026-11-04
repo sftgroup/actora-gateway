@@ -151,7 +151,7 @@ router.get('/plans', async (_req: Request, res: Response) => {
   try {
     const pool = getPool()
     const result = await pool.query(
-      `SELECT id, name, slug, price_monthly, quota_daily, quota_monthly,
+      `SELECT id, name, slug, price_monthly, quota_daily, quota_monthly, max_agents,
               byok_enabled, rate_limit_rpm, max_concurrent, platform_models, features, is_active
        FROM plans ORDER BY price_monthly ASC`
     )
@@ -168,7 +168,7 @@ router.get('/plans', async (_req: Request, res: Response) => {
 // directly and take effect immediately (tenants read plan_id → quota_daily).
 router.patch('/plans/:id', async (req: Request, res: Response) => {
   try {
-    const { features, quota_daily, quota_monthly, rate_limit_rpm, max_concurrent, price_monthly } = req.body || {}
+    const { features, quota_daily, quota_monthly, max_agents, rate_limit_rpm, max_concurrent, price_monthly } = req.body || {}
     const pool = getPool()
 
     const featureExpr = features && typeof features === 'object' && !Array.isArray(features)
@@ -182,6 +182,7 @@ router.patch('/plans/:id', async (req: Request, res: Response) => {
     }
     if (quota_daily !== undefined) { sets.push('quota_daily = $' + (values.length + 1)); values.push(Number(quota_daily)) }
     if (quota_monthly !== undefined) { sets.push('quota_monthly = $' + (values.length + 1)); values.push(Number(quota_monthly)) }
+    if (max_agents !== undefined) { sets.push('max_agents = $' + (values.length + 1)); values.push(Number(max_agents)) }
     if (rate_limit_rpm !== undefined) { sets.push('rate_limit_rpm = $' + (values.length + 1)); values.push(Number(rate_limit_rpm)) }
     if (max_concurrent !== undefined) { sets.push('max_concurrent = $' + (values.length + 1)); values.push(Number(max_concurrent)) }
     if (price_monthly !== undefined) { sets.push('price_monthly = $' + (values.length + 1)); values.push(Number(price_monthly)) }
@@ -193,7 +194,7 @@ router.patch('/plans/:id', async (req: Request, res: Response) => {
     values.push(req.params.id)
     const result = await pool.query(
       `UPDATE plans SET ${sets.join(', ')} WHERE id = $${values.length}
-       RETURNING id, name, slug, price_monthly, quota_daily, quota_monthly,
+       RETURNING id, name, slug, price_monthly, quota_daily, quota_monthly, max_agents,
                  byok_enabled, rate_limit_rpm, max_concurrent, features, is_active`,
       values
     )

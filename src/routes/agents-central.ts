@@ -157,6 +157,26 @@ router.post('/', async (req: Request, res: Response) => {
       return
     }
 
+    // T6 托管套餐：按档位限制「在架」中心化 Agent 数量（下架的不占额度）。
+    // 未订阅套餐（maxAgents = 0）按 Free 档兜底。
+    const limit = tenant.maxAgents > 0 ? tenant.maxAgents : 1
+    const { rows: countRows } = await getPool().query(
+      `SELECT COUNT(*)::int AS used FROM agents
+        WHERE source = 'central' AND LOWER(owner) = LOWER($1) AND is_active = true`,
+      [tenant.walletAddress]
+    )
+    const used = Number(countRows[0]?.used ?? 0)
+    if (used >= limit) {
+      res.status(403).json({
+        error: 'AGENT_LIMIT_REACHED',
+        message: `Hosted agent limit reached (${tenant.planSlug || 'free'} plan allows ${limit}). Upgrade your plan to host more agents.`,
+        plan: tenant.planSlug || 'free',
+        limit,
+        used,
+      })
+      return
+    }
+
     // chain 必须显式写 'central'：035 起 central_plans 外键为 (chain, agent_id)
     // 且其 chain 默认 'central'；若此处落库成 agents.chain 的默认值（'bsc'），
     // 紧随其后的 central_plans INSERT 必因复合外键指向不存在的行而失败。
