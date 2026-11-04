@@ -44,5 +44,4 @@ npm run dev
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。"Actora" 名称与 Logo 不随 MIT 授权，
-见 [TRADEMARK.md](TRADEMARK.md)。
+Apache License 2.0，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。"Actora" 名称与 Logo 不随许可证授权，见 [TRADEMARK.md](TRADEMARK.md)。

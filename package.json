@@ -43,5 +43,5 @@
     "typescript": "^5.5.0",
     "vitest": "^4.1.10"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }
