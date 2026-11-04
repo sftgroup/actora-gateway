@@ -44,7 +44,7 @@ describe('assertSafeSkillEndpoint — SSRF 防护', () => {
     'http://127.0.0.1:8080',
     'http://10.0.0.5',
     'http://172.20.1.1',
-    'http://REDACTED_HOST',
+    'http://192.168.0.1',
     'http://169.254.169.254/latest/meta-data',
     'http://metadata.internal',
     'file:///etc/passwd',
