@@ -695,8 +695,10 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
 
       // ── Gateway ────────────────────────────────────
       case 'actora_gateway_tenant': {
-        const token = args.accessToken as string
-        if (!token) return { error: 'accessToken required' }
+        // 兼容两种取值来源：工具参数 access_token（与其余工具一致，Bearer 头会自动注入）
+        // 与历史参数名 accessToken。
+        const token = (args.access_token ?? args.accessToken) as string
+        if (!token) return { error: 'access_token required' }
         const res = await fetch(`http://127.0.0.1:${config.port}/api/v1/tenant/me`, { headers: { Authorization: `Bearer ${token}` } })
         if (!res.ok) return { error: `HTTP ${res.status}`, detail: await res.text() }
         return res.json()

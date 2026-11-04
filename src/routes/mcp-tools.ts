@@ -334,8 +334,15 @@ const MCP_TOOLS: MCPTool[] = [
   // ── Gateway ─────────────────────────────────────────────────────────────
   {
     name: 'actora_gateway_tenant',
-    description: 'Get tenant profile, plan, quota.',
-    inputSchema: { type: 'object', properties: { accessToken: { type: 'string', description: 'Gateway JWT token' } }, required: ['accessToken'] },
+    description: 'Get tenant profile, plan, quota. Requires access_token (registered-user JWT); `Authorization: Bearer` is injected automatically.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        access_token: { type: 'string', description: 'Gateway JWT token (registered-user auth)' },
+        // 历史参数名，仍兼容。
+        accessToken: { type: 'string', description: 'Deprecated alias of access_token' },
+      },
+    },
   },
   {
     name: 'actora_gateway_health',

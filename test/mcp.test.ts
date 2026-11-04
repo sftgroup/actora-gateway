@@ -376,3 +376,34 @@ describe('MCP chain domain', () => {
     expect(out.error).toContain('bsc | ethereum | base')
   })
 })
+
+// ── actora_gateway_tenant：access_token 与历史 accessToken 双入口 ──────────
+// 目录型 MCP 客户端只能配 Authorization 头，所以 Bearer 必须能覆盖这个工具。
+
+describe('actora_gateway_tenant', () => {
+  it('缺少 token → access_token required', async () => {
+    const body = await callTool('actora_gateway_tenant', {})
+    expect(JSON.parse(textOf(body)).error).toContain('access_token required')
+  })
+
+  it('Authorization: Bearer 注入 access_token 后调用 /tenant/me', async () => {
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      expect(String(url)).toContain('/api/v1/tenant/me')
+      expect(init.headers.Authorization).toBe('Bearer header-jwt')
+      return new Response(JSON.stringify({ id: 't1', plan: { name: 'Pro' } }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callToolWithHeaders('actora_gateway_tenant', {}, { Authorization: 'Bearer header-jwt' })
+    expect(JSON.parse(textOf(body)).plan.name).toBe('Pro')
+  })
+
+  it('历史参数名 accessToken 仍兼容', async () => {
+    const fetchMock = vi.fn(async (_url: any, init: any) => {
+      expect(init.headers.Authorization).toBe('Bearer legacy-jwt')
+      return new Response(JSON.stringify({ id: 't1', plan: { name: 'Free' } }), { status: 200 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callTool('actora_gateway_tenant', { accessToken: 'legacy-jwt' })
+    expect(JSON.parse(textOf(body)).plan.name).toBe('Free')
+  })
+})
