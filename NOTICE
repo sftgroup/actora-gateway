@@ -1,0 +1,27 @@
+# NOTICE
+
+Actora (internal codename: Agentx)
+Copyright (c) 2026 sftgroup
+
+This product is licensed under the MIT License (see [LICENSE](./LICENSE)).
+
+## Third-party components
+
+The repository includes or depends on the following third-party software. Their
+licenses apply to those components; the MIT license of this repository does not
+override them.
+
+| Component | Version / source | License | Notes |
+|---|---|---|---|
+| `@keelcodes/payments`, `@keelcodes/sdk` | npm dependencies | MIT | Payment engine and account-abstraction SDK |
+| `@0xinfrax/aa-sdk` | npm dependency | First-party (same npm maintainer) | License metadata pending upstream; see THIRD_PARTY_LICENSES.md |
+
+
+## Trademarks
+
+"Actora", "Agentx" and associated logos are **not** licensed under the MIT
+License. See [TRADEMARK.md](./TRADEMARK.md).
+
+## Security disclosures
+
+See [SECURITY.md](./SECURITY.md).

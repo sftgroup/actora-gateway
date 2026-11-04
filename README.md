@@ -1,0 +1,48 @@
+# @actora/gateway
+
+[![CI](https://github.com/sftgroup/actora-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/sftgroup/actora-gateway/actions/workflows/ci.yml)
+
+Actora Gateway — JSON-RPC 执行层与多租户 LLM 代理：钱包登录、Agent 运行时、
+订阅与计费、信誉、A2A、以及 MCP 服务（52 个工具）。
+
+- 运行时：TypeScript / Node.js 22
+- 存储：PostgreSQL（`db/migrations`，77 个迁移）+ Redis（限流与会话）
+- 默认端口：3090
+
+## 本地启动
+
+```bash
+cp .env.example .env      # 填入 DATABASE_URL / REDIS_URL / JWT_SECRET 等
+npm ci
+for f in db/migrations/*.sql; do psql "$DATABASE_URL" -f "$f"; done
+npm run dev
+```
+
+## 常用命令
+
+| 命令 | 说明 |
+|---|---|
+| `npm run dev` | 开发模式（tsx watch） |
+| `npm run build` | 编译到 `dist/` |
+| `npm start` | 运行编译产物 |
+| `npm run typecheck` | 类型检查 |
+| `npm test` | 单元测试（vitest） |
+
+## MCP 端点
+
+| 路径 | 工具数 | 说明 |
+|---|---|---|
+| `/mcp` | 52 | 聚合入口 |
+| `/mcp/platform` | 43 | 平台侧工具 |
+| `/mcp/tenant` | 9 | 租户侧工具（需 Bearer token） |
+
+## 文档
+
+- 官网与文档：<https://actora.codes/docs/sdk>
+- 安全策略：[SECURITY.md](SECURITY.md)
+- 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。"Actora" 名称与 Logo 不随 MIT 授权，
+见 [TRADEMARK.md](TRADEMARK.md)。
