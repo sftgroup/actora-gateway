@@ -548,6 +548,94 @@ const MCP_TOOLS: MCPTool[] = [
   },
 ]
 
+// ── Directory metadata ──────────────────────────────────────────────────────
+// Claude's Connectors Directory requires a `title` plus `readOnlyHint` /
+// `destructiveHint` on every tool; Cursor and Glama surface the same fields.
+// Kept in one table so a new tool cannot ship without hints —
+// `test/mcp-directory.test.ts` asserts full coverage.
+
+interface MCPToolHints {
+  title: string
+  /** No side effects on chain, database or user quota. */
+  readOnly: boolean
+  /** Irreversible or overwriting write (payment, cancellation, deletion). */
+  destructive: boolean
+}
+
+const TOOL_HINTS: Record<string, MCPToolHints> = {
+  // Identity
+  actora_identity_list: { title: 'List Agents by Owner', readOnly: true, destructive: false },
+  actora_identity_get: { title: 'Get Agent', readOnly: true, destructive: false },
+  actora_identity_list_all: { title: 'List All Agents', readOnly: true, destructive: false },
+  actora_identity_metadata: { title: 'Get Agent Metadata', readOnly: true, destructive: false },
+  actora_identity_exists: { title: 'Check Agent Exists', readOnly: true, destructive: false },
+  actora_identity_total_count: { title: 'Count Registered Agents', readOnly: true, destructive: false },
+  actora_identity_register: { title: 'Register Agent', readOnly: false, destructive: false },
+  // Subscriptions
+  actora_subscription_plans: { title: 'Get Subscription Plan', readOnly: true, destructive: false },
+  actora_subscription_check: { title: 'Check Subscription', readOnly: true, destructive: false },
+  actora_subscription_detail: { title: 'Get Subscription Detail', readOnly: true, destructive: false },
+  actora_subscription_my_list: { title: 'List My Subscriptions', readOnly: true, destructive: false },
+  actora_subscription_subscribe: { title: 'Subscribe to Plan', readOnly: false, destructive: true },
+  actora_subscription_cancel: { title: 'Cancel Subscription', readOnly: false, destructive: true },
+  actora_subscription_release: { title: 'Release Subscription (Deprecated)', readOnly: false, destructive: false },
+  actora_subscription_fee: { title: 'Get Platform Fee', readOnly: true, destructive: false },
+  actora_subscription_create_plan: { title: 'Create Subscription Plan', readOnly: false, destructive: false },
+  // Centralised agents
+  actora_central_agent_list: { title: 'List Central Agents', readOnly: true, destructive: false },
+  actora_central_subscription_check: { title: 'Check Central Subscription', readOnly: true, destructive: false },
+  actora_central_agent_create: { title: 'Create Central Agent', readOnly: false, destructive: false },
+  actora_central_agent_update: { title: 'Update Central Agent', readOnly: false, destructive: true },
+  actora_central_subscription_subscribe: { title: 'Subscribe Central Agent', readOnly: false, destructive: true },
+  // A2A
+  actora_a2a_create_task: { title: 'Create A2A Task', readOnly: false, destructive: false },
+  actora_a2a_get_task: { title: 'Get A2A Task', readOnly: true, destructive: false },
+  actora_a2a_complete_task: { title: 'Complete A2A Task', readOnly: false, destructive: true },
+  actora_a2a_my_tasks: { title: 'List My A2A Tasks', readOnly: true, destructive: false },
+  actora_a2a_agent_card: { title: 'Get Agent A2A Card', readOnly: true, destructive: false },
+  // Reputation
+  actora_reputation_rate: { title: 'Rate Agent', readOnly: false, destructive: true },
+  actora_reputation_get: { title: 'Get Agent Rating', readOnly: true, destructive: false },
+  actora_reputation_reviews: { title: 'List Agent Reviews', readOnly: true, destructive: false },
+  // Config
+  actora_config_get: { title: 'Get Agent Config', readOnly: true, destructive: false },
+  actora_config_list: { title: 'List Agent Config', readOnly: true, destructive: false },
+  actora_config_set: { title: 'Set Agent Config', readOnly: false, destructive: true },
+  // Endpoints
+  actora_endpoint_list: { title: 'List Agent Endpoints', readOnly: true, destructive: false },
+  actora_endpoint_active: { title: 'List Live Endpoints', readOnly: true, destructive: false },
+  actora_endpoint_best_mcp: { title: 'Get Best MCP Endpoint', readOnly: true, destructive: false },
+  actora_endpoint_status: { title: 'Get Endpoint Health', readOnly: true, destructive: false },
+  actora_endpoint_probe: { title: 'Probe Agent Endpoint', readOnly: false, destructive: false },
+  // Gateway / tenant
+  actora_gateway_tenant: { title: 'Get Tenant Profile', readOnly: true, destructive: false },
+  actora_gateway_health: { title: 'Gateway Health', readOnly: true, destructive: false },
+  actora_gateway_chat: { title: 'Chat with Agent', readOnly: false, destructive: false },
+  actora_gateway_create_session: { title: 'Create Chat Session', readOnly: false, destructive: false },
+  actora_gateway_create_task: { title: 'Create Background Task', readOnly: false, destructive: false },
+  actora_gateway_get_task: { title: 'Get Task', readOnly: true, destructive: false },
+  actora_gateway_list_tasks: { title: 'List Session Tasks', readOnly: true, destructive: false },
+  actora_gateway_cancel_task: { title: 'Cancel Task', readOnly: false, destructive: true },
+  // Listings
+  actora_listing_get: { title: 'Get Marketplace Listing', readOnly: true, destructive: false },
+  actora_listing_set: { title: 'Publish or Update Listing', readOnly: false, destructive: true },
+  actora_listing_price: { title: 'Update Listing Price', readOnly: false, destructive: true },
+  actora_listing_delist: { title: 'Delist Agent', readOnly: false, destructive: true },
+  // Keys and B-side tenant
+  actora_payload_key_list: { title: 'List Payload Keys', readOnly: true, destructive: false },
+  actora_tenant_plans: { title: 'List Tenant Plans', readOnly: true, destructive: false },
+  actora_tenant_usage: { title: 'Get Tenant Usage', readOnly: true, destructive: false },
+}
+
+/**
+ * Hints attached to `tools/list`. Unknown names fall back to the conservative
+ * pair (write + destructive) so a missing entry fails safe rather than telling
+ * a client that a write tool is read-only.
+ */
+function toolHintsFor(name: string): MCPToolHints {
+  return TOOL_HINTS[name] ?? { title: name, readOnly: false, destructive: true }
+}
+
 /** B 端（租户）工具子集：对话 / 会话 / 任务 / 套餐 / 用量。 */
 const TENANT_TOOL_NAMES = new Set([
   'actora_gateway_chat',
@@ -564,5 +652,5 @@ const TENANT_TOOL_NAMES = new Set([
 /** 开发者工具子集：平台能力减去 B 端子集。 */
 const PLATFORM_TOOL_NAMES = new Set(MCP_TOOLS.map(t => t.name).filter(n => !TENANT_TOOL_NAMES.has(n)))
 
-export { MCP_TOOLS, PLATFORM_TOOL_NAMES, TENANT_TOOL_NAMES }
-export type { MCPTool }
+export { MCP_TOOLS, PLATFORM_TOOL_NAMES, TENANT_TOOL_NAMES, toolHintsFor }
+export type { MCPTool, MCPToolHints }

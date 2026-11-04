@@ -15,7 +15,7 @@
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
-import { MCP_TOOLS, PLATFORM_TOOL_NAMES, TENANT_TOOL_NAMES } from './mcp-tools'
+import { MCP_TOOLS, PLATFORM_TOOL_NAMES, TENANT_TOOL_NAMES, toolHintsFor } from './mcp-tools'
 import { executeToolCall } from './mcp-executor'
 
 const router = Router()
@@ -48,11 +48,22 @@ function mcpHandler(scope: Scope) {
         case 'tools/list': {
           const tools = MCP_TOOLS
             .filter(t => allows(scope, t.name))
-            .map(t => ({
-              name: t.name,
-              description: t.description,
-              inputSchema: t.inputSchema,
-            }))
+            .map(t => {
+              // Directory clients (Claude, Cursor, Glama) require a title and
+              // readOnly/destructive hints; see TOOL_HINTS in mcp-tools.ts.
+              const hints = toolHintsFor(t.name)
+              return {
+                name: t.name,
+                title: hints.title,
+                description: t.description,
+                inputSchema: t.inputSchema,
+                annotations: {
+                  title: hints.title,
+                  readOnlyHint: hints.readOnly,
+                  destructiveHint: hints.destructive,
+                },
+              }
+            })
           res.json({ jsonrpc: '2.0', id, result: { tools } })
           return
         }
