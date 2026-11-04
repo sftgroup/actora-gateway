@@ -253,7 +253,7 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
     'actora_listing_get', 'actora_listing_set', 'actora_listing_price',
     'actora_listing_delist', 'actora_endpoint_probe',
   ])
-  const CHAIN_AGNOSTIC = new Set(['actora_tenant_plans', 'actora_tenant_usage'])
+  const CHAIN_AGNOSTIC = new Set(['actora_tenant_plans', 'actora_tenant_usage', 'actora_endpoint_status'])
   const ck = resolveMcpChain(args) ?? ((SELF_CHAINED.has(name) || CHAIN_AGNOSTIC.has(name)) ? 'bsc' : null)
   if (!ck) {
     return { error: `unsupported chain "${String(args.chain)}" (use ${MCP_CHAINS.join(' | ')})`, tool: name, chain: String(args.chain) }
@@ -681,6 +681,16 @@ async function executeToolCall(name: string, args: Record<string, unknown>): Pro
         const endpoints = await readAgentEndpointRows(ck, Number(args.agentId), true)
         const mcp = endpoints.find((e) => e.kind === 'mcp')
         return { agentId: Number(args.agentId), mcpUrl: mcp ? mcp.url : null, source: 'agent_endpoints', chain: chainLabel, chainId }
+      }
+      case 'actora_endpoint_status': {
+        // T7：owner 维度聚合，直接复用 REST（同一查询，避免两处口径漂移）。
+        const token = args.access_token as string
+        if (!token) return { error: 'access_token required' }
+        const res = await fetch(`http://127.0.0.1:${config.port}/api/v1/tenant/endpoints`, {
+          headers: { Authorization: `Bearer ${token}` },
+        })
+        if (!res.ok) return { error: `HTTP ${res.status}`, detail: (await res.text()).slice(0, 2000) }
+        return res.json()
       }
 
       // ── Gateway ────────────────────────────────────

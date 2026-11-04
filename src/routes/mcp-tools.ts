@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — MCP Tool Definitions (split from mcp.ts, R7)
 // ---------------------------------------------------------------------------
-// Declarative list of all 43 Actora MCP tools with input schemas. Consumed by
+// Declarative list of all 52 Actora MCP tools with input schemas. Consumed by
 // the MCP router (tools/list) and by the tool executor (name validation).
 // ---------------------------------------------------------------------------
 
@@ -320,6 +320,15 @@ const MCP_TOOLS: MCPTool[] = [
     name: 'actora_endpoint_best_mcp',
     description: 'Best available MCP endpoint URL from the platform DB.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
+  },
+  {
+    name: 'actora_endpoint_status',
+    description: 'Owner-level endpoint health across all your agents — liveness counts (live / failed / pending / delisted), last probe result and retry time. Requires access_token (owner JWT).',
+    inputSchema: {
+      type: 'object',
+      properties: { access_token: { type: 'string', description: 'Gateway JWT — owner auth (required)' } },
+      required: ['access_token'],
+    },
   },
 
   // ── Gateway ─────────────────────────────────────────────────────────────

@@ -52,16 +52,17 @@ const textOf = (body: any): string => body?.result?.content?.[0]?.text ?? ''
 // ── tools/list ────────────────────────────────────────────────────────────
 
 describe('MCP tools/list — marketplace & tenant tools', () => {
-  it('registers the 8 marketplace / tenant tools (51 total)', async () => {
+  it('registers the 9 marketplace / tenant tools (52 total)', async () => {
     const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     const names: string[] = res.body.result.tools.map((t: any) => t.name)
-    expect(names).toHaveLength(51)
+    expect(names).toHaveLength(52)
     for (const n of [
       'actora_listing_get',
       'actora_listing_set',
       'actora_listing_price',
       'actora_listing_delist',
       'actora_endpoint_probe',
+      'actora_endpoint_status',
       'actora_payload_key_list',
       'actora_tenant_plans',
       'actora_tenant_usage',
@@ -112,6 +113,25 @@ describe('marketplace listing tools', () => {
     const body = await callTool('actora_tenant_usage', { days: 7, access_token: 'jwt' })
     expect(JSON.parse(textOf(body)).summary).toEqual([])
   })
+
+  it('actora_endpoint_status requires access_token', async () => {
+    const body = await callTool('actora_endpoint_status', {})
+    expect(JSON.parse(textOf(body)).error).toContain('access_token')
+  })
+
+  it('actora_endpoint_status GETs /api/v1/tenant/endpoints with Bearer', async () => {
+    const fetchMock = vi.fn(async (url: any, init: any) => {
+      expect(String(url)).toContain('/api/v1/tenant/endpoints')
+      expect(init.headers.Authorization).toBe('Bearer jwt')
+      return new Response(
+        JSON.stringify({ summary: { total: 1, live: 1 }, endpoints: [{ chain: 'central', agent_id: -2 }] }),
+        { status: 200 },
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = await callTool('actora_endpoint_status', { access_token: 'jwt' })
+    expect(JSON.parse(textOf(body)).summary.live).toBe(1)
+  })
 })
 
 describe('MCP scopes — /mcp/platform and /mcp/tenant', () => {
@@ -122,7 +142,7 @@ describe('MCP scopes — /mcp/platform and /mcp/tenant', () => {
 
   it('platform scope exposes developer tools only', async () => {
     const names = await listAt('/mcp/platform')
-    expect(names).toHaveLength(42)
+    expect(names).toHaveLength(43)
     expect(names).toContain('actora_identity_list')
     expect(names).toContain('actora_listing_set')
     expect(names).not.toContain('actora_gateway_chat')
@@ -143,9 +163,9 @@ describe('MCP scopes — /mcp/platform and /mcp/tenant', () => {
     expect(res.body.error.code).toBe(-32601)
   })
 
-  it('keeps /mcp as the aggregate surface (51)', async () => {
+  it('keeps /mcp as the aggregate surface (52)', async () => {
     const names = await listAt('/mcp')
-    expect(names).toHaveLength(51)
+    expect(names).toHaveLength(52)
   })
 })
 

@@ -136,6 +136,77 @@ router.get('/me', async (req: Request, res: Response) => {
   })
 })
 
+// GET /api/v1/tenant/endpoints — T7 owner 维度端点健康度聚合
+// 跨该租户钱包名下的全部 agent（含中心化托管），一次返回 live/failed/pending/
+// delisted 计数与每个端点的探活结果，供开发者控制台与 MCP 工具共用。
+router.get('/endpoints', async (req: Request, res: Response) => {
+  try {
+    const pool = getPool()
+    const { rows } = await pool.query(
+      `SELECT e.chain, e.agent_id, e.kind, e.url, e.protocol_version, e.is_primary,
+              e.status, e.probe_result, e.probed_at, e.retry_after,
+              a.name AS agent_name, a.source AS agent_source, a.is_active AS agent_active
+         FROM agent_endpoints e
+         JOIN agents a ON a.chain = e.chain AND a.id = e.agent_id
+        WHERE LOWER(a.owner) = LOWER($1)
+        ORDER BY CASE e.status
+                   WHEN 'failed' THEN 0 WHEN 'pending' THEN 1
+                   WHEN 'live' THEN 2 ELSE 3
+                 END,
+                 e.probed_at DESC NULLS LAST, e.chain, e.agent_id, e.is_primary DESC, e.kind`,
+      [req.tenant!.walletAddress],
+    )
+
+    let live = 0
+    let failed = 0
+    let pending = 0
+    let delisted = 0
+    let lastProbeAt: Date | null = null
+
+    const endpoints = rows.map((r) => {
+      switch (r.status) {
+        case 'live': live += 1; break
+        case 'failed': failed += 1; break
+        case 'pending': pending += 1; break
+        default: delisted += 1
+      }
+      if (r.probed_at) {
+        const probed = new Date(r.probed_at)
+        if (!lastProbeAt || probed > lastProbeAt) lastProbeAt = probed
+      }
+      return {
+        chain: r.chain,
+        agent_id: Number(r.agent_id),
+        agent_name: r.agent_name ?? '',
+        agent_source: r.agent_source ?? '',
+        agent_active: Boolean(r.agent_active),
+        kind: r.kind,
+        url: r.url,
+        protocol_version: r.protocol_version ?? '',
+        is_primary: Boolean(r.is_primary),
+        status: r.status,
+        probe_result: r.probe_result ?? null,
+        probed_at: r.probed_at ?? null,
+        retry_after: r.retry_after ?? null,
+      }
+    })
+
+    res.json({
+      summary: {
+        total: endpoints.length,
+        live,
+        failed,
+        pending,
+        delisted,
+        last_probe_at: lastProbeAt ? (lastProbeAt as Date).toISOString() : null,
+      },
+      endpoints,
+    })
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message })
+  }
+})
+
 // GET /api/v1/tenant/keys
 router.get('/keys', async (req: Request, res: Response) => {
   const pool = getPool()

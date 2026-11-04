@@ -2,7 +2,7 @@
 // Actora Gateway — MCP Server (Model Context Protocol)
 // ---------------------------------------------------------------------------
 // Standard MCP JSON-RPC 2.0 endpoints. Multi-chain (BSC / Ethereum / Base).
-//   POST /mcp            → all tools (51) — kept for backward compatibility
+//   POST /mcp            → all tools (52) — kept for backward compatibility
 //   POST /mcp/platform   → developer tools (identity / subscription / listing / …)
 //   POST /mcp/tenant     → B-side tools (chat / sessions / tasks / quota / plans)
 //     tools/list  → tool definitions (definitions in mcp-tools.ts)
