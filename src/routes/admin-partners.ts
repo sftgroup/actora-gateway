@@ -15,6 +15,7 @@
 import crypto from 'crypto'
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
+import { applyPlanToTenant } from '../services/tenant-plans'
 import { config } from '../config'
 
 const router = Router()
@@ -289,14 +290,17 @@ router.patch('/integrations/:id', async (req: Request, res: Response) => {
     if (notes !== undefined) push('notes', notes)
     if (active !== undefined) push('active', Boolean(active))
     if (plan_slug !== undefined) {
-      const plan = await pool.query(`SELECT id FROM plans WHERE slug = $1`, [plan_slug])
+      const plan = await pool.query(`SELECT id FROM plans WHERE slug = $1 AND is_active = true`, [plan_slug])
       if (plan.rows.length === 0) {
         res.status(400).json({ error: `Invalid plan_slug: ${plan_slug}` })
         return
       }
       if (row.tenant_id) {
-        await pool.query(`UPDATE tenants SET plan_id = $1, updated_at = NOW() WHERE id = $2`,
-          [plan.rows[0].id, row.tenant_id])
+        const applied = await applyPlanToTenant(row.tenant_id, plan.rows[0].id, { resetQuota: false })
+        if (!applied) {
+          res.status(404).json({ error: 'Tenant not found for this integration' })
+          return
+        }
       }
     }
     if (sets.length === 0) {

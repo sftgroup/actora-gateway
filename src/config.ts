@@ -247,6 +247,10 @@ export const config = {
   // 中心化 Agent 没有链上原生币计价，计划美元价 → 内部 wei 镜像按此单位价换算
   // （正常就是 1，不是行情汇率）。
   fiatTokenUsdPrice: parseFloat(process.env.FIAT_TOKEN_USD_PRICE || '1'),
+  // 上面缺省 1 只适用于「内部 wei 镜像」（中心化计划按 1:1 记账）。对外收款的
+  // 套餐价格必须显式配置该变量，否则 $29 会被当成 29 个原生币 —— 禁止暴露
+  // 链上支付金额（T9-4 定价守卫）。
+  fiatTokenUsdPriceConfigured: Boolean(process.env.FIAT_TOKEN_USD_PRICE),
 
   // ── x402 pay-per-request (A2) ────────────────────────────────────────────
   // Enabled when X402_ENABLED=true; pay-to wallet receives native-token

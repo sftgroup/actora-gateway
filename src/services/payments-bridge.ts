@@ -26,6 +26,7 @@ import { chainDataReader, log } from './chain-data-reader'
 import { PENDING_RAIL } from './a2a-pay-log'
 import { recordSettlement } from './payment-settlements'
 import { commitSettlementByReference } from './settlement-commit'
+import { applyPlanToTenant, findTenantIdByWallet } from './tenant-plans'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
 import { CHAINS, type ChainKey as LocalChainKey } from './chain-config'
@@ -340,27 +341,14 @@ export class PaymentsBridge {
     planId: string
     reference: string
   }): Promise<{ tenantId: string; planSlug: string; quotaDaily: string }> {
-    const pool = getPool()
-    const { rows } = await pool.query(
-      `UPDATE tenants t
-       SET plan_id = p.id,
-           quota_daily = p.quota_daily,
-           quota_used = 0,
-           updated_at = NOW()
-       FROM plans p
-       WHERE t.wallet_address = $1 AND p.id = $2 AND p.is_active = true
-       RETURNING t.id AS tenant_id, p.slug AS plan_slug, p.quota_daily`,
-      [input.subscriber.toLowerCase(), input.planId]
-    )
-    if (!rows.length) {
-      const missing = await pool.query('SELECT 1 FROM tenants WHERE wallet_address = $1', [input.subscriber.toLowerCase()])
-      if (!missing.rows.length) {
-        throw new Error(`bindTenantPlan: tenant not found for ${input.subscriber}`)
-      }
-      throw new Error(`bindTenantPlan: plan ${input.planId} not found or inactive`)
-    }
-    log.info(`bindTenantPlan(subscriber=${input.subscriber}, plan=${input.planId}, ref=${input.reference}) → tenant=${rows[0].tenant_id}, slug=${rows[0].plan_slug}`)
-    return { tenantId: rows[0].tenant_id, planSlug: rows[0].plan_slug, quotaDaily: String(rows[0].quota_daily) }
+    const tenantId = await findTenantIdByWallet(input.subscriber)
+    if (!tenantId) throw new Error(`bindTenantPlan: tenant not found for ${input.subscriber}`)
+    // 限额三项（日配额 / RPM / 并发）必须随套餐一起落到 tenants，否则
+    // auth 中间件读到的仍是旧档位 —— 统一走 applyPlanToTenant。
+    const applied = await applyPlanToTenant(tenantId, input.planId, { resetQuota: true })
+    if (!applied) throw new Error(`bindTenantPlan: plan ${input.planId} not found or inactive`)
+    log.info(`bindTenantPlan(subscriber=${input.subscriber}, plan=${input.planId}, ref=${input.reference}) → tenant=${applied.tenantId}, slug=${applied.planSlug}`)
+    return { tenantId: applied.tenantId, planSlug: applied.planSlug, quotaDaily: applied.quotaDaily }
   }
 
   /**

@@ -24,6 +24,7 @@ import { adminAuth } from '../middleware/adminAuth'
 import { encryptApiKey } from '../lib/crypto'
 import { config } from '../config'
 import { chainDataReader, log } from '../services/chain-data-reader'
+import { applyPlanToTenant } from '../services/tenant-plans'
 import financeRouter from './admin-finance'
 import partnersRouter from './admin-partners'
 import entitlementsRouter from './admin-entitlements'
@@ -250,14 +251,19 @@ router.patch('/tenants/:id', async (req: Request, res: Response) => {
     const pool = getPool()
 
     if (plan_slug) {
-      const planResult = await pool.query(`SELECT id FROM plans WHERE slug = $1`, [plan_slug])
+      const planResult = await pool.query(`SELECT id FROM plans WHERE slug = $1 AND is_active = true`, [plan_slug])
       if (planResult.rows.length === 0) {
         res.status(400).json({ error: 'Invalid plan slug' })
         return
       }
       const plan = planResult.rows[0]
-      await pool.query(`UPDATE tenants SET plan_id = $1, updated_at = NOW() WHERE id = $2`,
-        [plan.id, req.params.id])
+      // 换档必须连带把 quota_daily / rate_limit_rpm / max_concurrent 落到 tenants，
+      // 否则 auth 中间件读到的仍是旧档位。
+      const applied = await applyPlanToTenant(req.params.id, plan.id, { resetQuota: false })
+      if (!applied) {
+        res.status(404).json({ error: 'Tenant not found' })
+        return
+      }
     }
 
     if (status) {
@@ -275,6 +281,89 @@ router.patch('/tenants/:id', async (req: Request, res: Response) => {
     res.json({ success: true })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
+  }
+})
+
+// ── T9-2 套餐链下开通申请（审批） ──────────────────────────────────────────
+
+// GET /api/v1/admin/plan-requests?status=pending
+router.get('/plan-requests', async (req: Request, res: Response) => {
+  try {
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined
+    const params: unknown[] = []
+    let where = ''
+    if (status && ['pending', 'approved', 'rejected', 'cancelled'].includes(status)) {
+      params.push(status)
+      where = 'WHERE r.status = $1'
+    }
+    const { rows } = await getPool().query(
+      `SELECT r.id, r.tenant_id, t.wallet_address, t.name AS tenant_name,
+              r.plan_id, p.slug AS plan_slug, p.name AS plan_name, p.price_monthly,
+              r.status, r.contact, r.note, r.decision_note, r.decided_by, r.decided_at, r.created_at
+         FROM tenant_plan_requests r
+         JOIN plans p ON p.id = r.plan_id
+         LEFT JOIN tenants t ON t.id = r.tenant_id
+         ${where}
+        ORDER BY r.created_at DESC
+        LIMIT 200`,
+      params,
+    )
+    res.json({ requests: rows })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// POST /api/v1/admin/plan-requests/:id/decide  { decision: 'approved' | 'rejected', note? }
+// 通过 = 在同一事务内套用套餐（plan_id + 日配额 / RPM / 并发）并清空当日用量。
+router.post('/plan-requests/:id/decide', async (req: Request, res: Response) => {
+  const { decision, note } = req.body ?? {}
+  if (!['approved', 'rejected'].includes(decision)) {
+    res.status(400).json({ error: 'decision must be "approved" or "rejected"' })
+    return
+  }
+  const pool = getPool()
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const cur = await client.query(
+      `SELECT id, tenant_id, plan_id, status FROM tenant_plan_requests WHERE id = $1 FOR UPDATE`,
+      [req.params.id],
+    )
+    if (cur.rowCount === 0) {
+      await client.query('ROLLBACK')
+      res.status(404).json({ error: 'Plan request not found' })
+      return
+    }
+    const request = cur.rows[0]
+    if (request.status !== 'pending') {
+      await client.query('ROLLBACK')
+      res.status(400).json({ error: `Plan request already ${request.status}` })
+      return
+    }
+    let applied = null
+    if (decision === 'approved') {
+      applied = await applyPlanToTenant(request.tenant_id, request.plan_id, { resetQuota: true, executor: client })
+      if (!applied) {
+        await client.query('ROLLBACK')
+        res.status(409).json({ error: 'Plan not found or inactive' })
+        return
+      }
+    }
+    await client.query(
+      `UPDATE tenant_plan_requests
+          SET status = $1, decision_note = $2, decided_by = 'admin', decided_at = NOW(), updated_at = NOW()
+        WHERE id = $3`,
+      [decision, note ?? null, request.id],
+    )
+    await client.query('COMMIT')
+    log.info(`plan-request ${request.id} → ${decision}${applied ? ` (tenant=${applied.tenantId}, slug=${applied.planSlug})` : ''}`)
+    res.json({ success: true, decision, applied })
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {})
+    res.status(500).json({ error: err.message })
+  } finally {
+    client.release()
   }
 })
 

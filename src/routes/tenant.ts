@@ -45,9 +45,11 @@ router.get('/plans', async (_req: Request, res: Response) => {
     )
     const plans = result.rows.map((p) => {
       const usd = parseFloat(String(p.price_monthly))
-      const priceWei = Number.isFinite(usd) && usd > 0
+      // 未显式配置 FIAT_TOKEN_USD_PRICE 时不做 1:1 换算：否则 $29 会被前端
+      // 当成 29 个原生币支付（误收）。此时 price_wei = null，前端只展示免费档。
+      const priceWei = config.fiatTokenUsdPriceConfigured && Number.isFinite(usd) && usd > 0
         ? usdToWei(usd).toString()
-        : '0'
+        : null
       return { ...p, price_wei: priceWei }
     })
     res.json({ plans })
@@ -390,6 +392,74 @@ router.get('/models', async (req: Request, res: Response) => {
       label: r.label,
     })),
   })
+})
+
+// ── T9-2 套餐链下开通申请 ──────────────────────────────────────────────────
+// 生产未接 Stripe、链上轨又被 T9-4 定价守卫拦住时，B 端的唯一开通路径：
+// 提交申请 → 后台审批（线下收款）→ 审批通过即套用套餐并同步限额。
+
+// POST /api/v1/tenant/plan-requests  { plan_slug? | plan_id?, contact?, note? }
+router.post('/plan-requests', async (req: Request, res: Response) => {
+  try {
+    const tenant = req.tenant!
+    const body = (req.body ?? {}) as { plan_slug?: string; plan_id?: string; contact?: string; note?: string }
+    const key = body.plan_id || body.plan_slug
+    if (!key) {
+      res.status(400).json({ error: 'plan_id or plan_slug is required' })
+      return
+    }
+    const pool = getPool()
+    const plan = await pool.query(
+      `SELECT id, slug, name, price_monthly FROM plans
+        WHERE is_active = true AND ${body.plan_id ? 'id = $1' : 'slug = $1'}`,
+      [key],
+    )
+    if (plan.rowCount === 0) {
+      res.status(404).json({ error: 'Plan not found or inactive' })
+      return
+    }
+    const pending = await pool.query(
+      `SELECT id FROM tenant_plan_requests WHERE tenant_id = $1 AND status = 'pending' LIMIT 1`,
+      [tenant.id],
+    )
+    if (pending.rowCount) {
+      res.status(409).json({ error: 'A pending plan request already exists', requestId: pending.rows[0].id })
+      return
+    }
+    const { rows } = await pool.query(
+      `INSERT INTO tenant_plan_requests (tenant_id, plan_id, contact, note)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id, tenant_id, plan_id, status, contact, note, created_at`,
+      [tenant.id, plan.rows[0].id, body.contact ?? null, body.note ?? null],
+    )
+    res.status(201).json({ request: { ...rows[0], plan_slug: plan.rows[0].slug, plan_name: plan.rows[0].name } })
+  } catch (err: any) {
+    // 并发提交时由部分唯一索引兜底。
+    if (err?.code === '23505') {
+      res.status(409).json({ error: 'A pending plan request already exists' })
+      return
+    }
+    res.status(500).json({ error: err.message })
+  }
+})
+
+// GET /api/v1/tenant/plan-requests — 自己最近的申请（含审批结果）
+router.get('/plan-requests', async (req: Request, res: Response) => {
+  try {
+    const { rows } = await getPool().query(
+      `SELECT r.id, r.plan_id, p.slug AS plan_slug, p.name AS plan_name, p.price_monthly,
+              r.status, r.contact, r.note, r.decision_note, r.decided_at, r.created_at
+         FROM tenant_plan_requests r
+         JOIN plans p ON p.id = r.plan_id
+        WHERE r.tenant_id = $1
+        ORDER BY r.created_at DESC
+        LIMIT 50`,
+      [req.tenant!.id],
+    )
+    res.json({ requests: rows })
+  } catch (err: any) {
+    res.status(500).json({ error: err.message })
+  }
 })
 
 export default router

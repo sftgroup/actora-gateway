@@ -19,6 +19,7 @@ import { verifyAndCredit, x402Available } from './x402'
 import { prepareSubscriptionPayment } from './x402-subscription'
 import type { ChainKey as GatewayChainKey } from './chain-config'
 import { createCheckoutSession, stripeConfigured } from './stripe'
+import { config } from '../config'
 
 /** 业务校验 / 状态码错误：路由层按 status 直接返回，不再走通用 500。 */
 export class PaymentIntentError extends Error {
@@ -166,6 +167,12 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
     }
     if (!txHash) {
       throw new PaymentIntentError(400, 'tenant-plan: txHash is required (chain | x402)')
+    }
+    // T9-4 定价守卫：未显式配置 FIAT_TOKEN_USD_PRICE 时，套餐的 USD 价无法换算成
+    // 链上金额（缺省会 1:1 → $29 收成 29 个原生币）。此时直接拒绝链上轨，
+    // 让 B 端走银行卡 / 线下开通。
+    if (!config.fiatTokenUsdPriceConfigured) {
+      throw new PaymentIntentError(503, 'tenant-plan: on-chain pricing is disabled (FIAT_TOKEN_USD_PRICE not configured); use fiat (card) or plan request')
     }
     const bound = await paymentsBridge.buyTenantPlan({
       subscriber,
