@@ -1,7 +1,7 @@
--- @agentxv2/payments module-owned tables for P2 (MPP) + P4 (period auths).
+-- Payment module-owned tables for P2 (MPP) + P4 (period auths).
 -- The generic engine's PgMPPSessionStore / PgAuthorizationStore read/write
--- exactly these columns (see payments/db/migrations/005_payment_authorizations.sql
--- for the canonical module schema). Every statement is idempotent.
+-- exactly these columns (the canonical module schema ships with the external
+-- payments package). Every statement is idempotent.
 
 -- MPP payment channels: open → vouchers* → close (with topup).
 CREATE TABLE IF NOT EXISTS payment_sessions (
