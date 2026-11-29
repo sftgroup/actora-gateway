@@ -1,4 +1,4 @@
--- AgentX — 自动续订按链隔离（subscription_id / plan_id 在多链下非全局唯一）
+-- Actora — 自动续订按链隔离（subscription_id / plan_id 在多链下非全局唯一）
 -- ---------------------------------------------------------------------------
 -- 背景：migration 035 把 subscription_plans / chain_subscriptions 的主键改成
 --   (chain, …)，即 subscription_id 与 plan_id 只在**链内**唯一。生产实测：

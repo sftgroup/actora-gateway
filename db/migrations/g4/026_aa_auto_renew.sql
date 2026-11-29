@@ -1,4 +1,4 @@
--- AgentX — ERC-4337 Auto-Renew Sessions (t9)
+-- Actora — ERC-4337 Auto-Renew Sessions (t9)
 -- ---------------------------------------------------------------------------
 -- 用户对某个链上订阅（chain_subscriptions）开启自动续订：网关经 aa-relay 创建
 -- ERC-4337 Session Key（Kernel v3 智能账户 + Session Module）。用户 EOA 一次

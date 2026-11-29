@@ -9,31 +9,31 @@
 import { createHash } from 'node:crypto'
 import type { Request } from 'express'
 import * as accessPay from '../../services/agent-access-pay'
-import * as agentX402 from '../../services/agent-x402'
+import * as actora402 from '../../services/agent-x402'
 import * as keelX402 from '../../services/keel-x402'
 import * as subscriptionAccess from '../../services/subscription-access'
 import * as tenantQuota from '../../services/tenant-quota'
-import type { AgentX402ErrorCode, AgentX402Quote } from '../../services/agent-x402'
+import type { Actora402ErrorCode, Actora402Quote } from '../../services/agent-x402'
 import type { A2AAccessResult } from '../../services/agent-access-pay'
 import type { KeelGateOutcome } from '../../services/keel-x402'
 import type { QuotaExceeded } from '../../services/tenant-quota'
 import { remoteCallsEnabled } from './config'
 import { postJson } from './http'
 
-export type { AgentX402ErrorCode, AgentX402Quote }
+export type { Actora402ErrorCode, Actora402Quote }
 export type { A2AAccessResult }
 export type { KeelAcceptContext, KeelGateOutcome, KeelSettledInfo } from '../../services/keel-x402'
 export type { QuotaExceeded, TenantQuotaLimits } from '../../services/tenant-quota'
 
 /** bigint 不能进 JSON：报价/结算在线上统一用十进制字符串。 */
-type WireQuote = Omit<AgentX402Quote, 'amount'> & { amount: string }
+type WireQuote = Omit<Actora402Quote, 'amount'> & { amount: string }
 
-function toWireQuote(quote: AgentX402Quote): WireQuote {
+function toWireQuote(quote: Actora402Quote): WireQuote {
   return { ...quote, amount: quote.amount.toString() }
 }
 
-type QuoteResult = Awaited<ReturnType<typeof agentX402.quoteAgentX402>>
-type SettleResult = Awaited<ReturnType<typeof agentX402.settleAgentX402>>
+type QuoteResult = Awaited<ReturnType<typeof actora402.quoteActora402>>
+type SettleResult = Awaited<ReturnType<typeof actora402.settleActora402>>
 
 export const hasSubscriptionAccess: typeof subscriptionAccess.hasSubscriptionAccess = async (
   subscriber,
@@ -89,12 +89,12 @@ export const canAccessAgentOrPay: typeof accessPay.canAccessAgentOrPay = async (
   })
 }
 
-export const quoteAgentX402: typeof agentX402.quoteAgentX402 = async (agentId, chainInput) => {
-  if (!remoteCallsEnabled()) return agentX402.quoteAgentX402(agentId, chainInput)
+export const quoteActora402: typeof actora402.quoteActora402 = async (agentId, chainInput) => {
+  if (!remoteCallsEnabled()) return actora402.quoteActora402(agentId, chainInput)
   const out = await postJson<{
     ok?: boolean
     quote?: WireQuote
-    code?: AgentX402ErrorCode
+    code?: Actora402ErrorCode
     message?: string
   }>('paymentsX402Quote', { agentId, chain: chainInput })
   if (!out.ok || !out.quote) {
@@ -110,14 +110,14 @@ export const quoteAgentX402: typeof agentX402.quoteAgentX402 = async (agentId, c
   } satisfies QuoteResult
 }
 
-export const settleAgentX402: typeof agentX402.settleAgentX402 = async (txHash, quote) => {
-  if (!remoteCallsEnabled()) return agentX402.settleAgentX402(txHash, quote)
+export const settleActora402: typeof actora402.settleActora402 = async (txHash, quote) => {
+  if (!remoteCallsEnabled()) return actora402.settleActora402(txHash, quote)
   const out = await postJson<{
     ok?: boolean
     payer?: string
     amount?: string
     refId?: string
-    code?: AgentX402ErrorCode
+    code?: Actora402ErrorCode
     message?: string
   }>('paymentsX402Settle', { txHash, quote: toWireQuote(quote) }, {
     // 同一笔链上交易只会换一次调用：以 txHash 作为跨重试稳定的幂等键。
@@ -157,7 +157,7 @@ function forwardableHeaders(req: Request): Record<string, string> {
  * 网络切换会换 IP，导致新键 → 重复授权），也不含付款头（402 挑战与付款后
  * 重试是同一逻辑请求；服务端只在 pass 时落幂等记录）。
  */
-function keelAuthorizeKey(req: Request, quote: AgentX402Quote, resourceUrl: string): string {
+function keelAuthorizeKey(req: Request, quote: Actora402Quote, resourceUrl: string): string {
   const inbound = String(req.headers['x-request-id'] ?? '').trim()
   if (inbound) return `x402-keel:${inbound}`.slice(0, 200)
   const digest = createHash('sha256')
@@ -189,8 +189,8 @@ export const authorizeKeelAgentCall: typeof keelX402.authorizeKeelAgentCall = as
 }
 
 // 纯函数：无跨进程依赖，直接复用本地实现（单一来源）。
-export const agentX402Challenge: typeof agentX402.agentX402Challenge =
-  agentX402.agentX402Challenge
-export const paymentTxFromHeaders: typeof agentX402.paymentTxFromHeaders =
-  agentX402.paymentTxFromHeaders
+export const actora402Challenge: typeof actora402.actora402Challenge =
+  actora402.actora402Challenge
+export const paymentTxFromHeaders: typeof actora402.paymentTxFromHeaders =
+  actora402.paymentTxFromHeaders
 export const keelX402Accepts: typeof keelX402.keelX402Accepts = keelX402.keelX402Accepts

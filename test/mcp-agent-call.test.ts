@@ -27,11 +27,11 @@ vi.mock('../src/services/tenant-quota', () => ({
 }))
 vi.mock('../src/services/token-credits', () => ({ billPlatformTokens: billMock }))
 vi.mock('../src/services/usage', () => ({ recordUsage: recordUsageMock }))
-// 保留真实的 agentX402Challenge（挑战结构由 agent-x402.test.ts 覆盖），
+// 保留真实的 actora402Challenge（挑战结构由 agent-x402.test.ts 覆盖），
 // 只替换需要读库 / 读链的 quote 与 settle。
 vi.mock('../src/services/agent-x402', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/agent-x402')>()
-  return { ...actual, quoteAgentX402: quoteMock, settleAgentX402: settleMock }
+  return { ...actual, quoteActora402: quoteMock, settleActora402: settleMock }
 })
 vi.mock('../src/services/agent-access', () => ({
   resolveAgentAccess: resolveAccessMock,

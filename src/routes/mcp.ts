@@ -23,7 +23,7 @@ import { executeToolCall } from '../domains/dev-ecosystem/services/mcp-executor'
 import {
   authorizeKeelAgentCall,
   paymentTxFromHeaders,
-  type AgentX402Quote,
+  type Actora402Quote,
 } from '../entries/u3-http-clients/payments'
 import { allowsWrite, isJtiRevoked } from './oauth'
 import { resolveTenantByApiKey } from '../middleware/auth'
@@ -179,7 +179,7 @@ function mcpHandler(scope: Scope, opts: { oauth?: boolean } = {}) {
           // Keel 托管轨：未付款时下发标准 402 挑战（PAYMENT-REQUIRED）。
           const paymentTx = paymentTxFromHeaders(req.headers) ?? undefined
           const paymentGate = config.keelX402Enabled
-            ? (quote: AgentX402Quote, resourceUrl: string) =>
+            ? (quote: Actora402Quote, resourceUrl: string) =>
                 authorizeKeelAgentCall(req, quote, resourceUrl)
             : undefined
           const result = await executeToolCall(toolName, toolArgs, {

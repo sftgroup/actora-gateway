@@ -1,4 +1,4 @@
--- AgentX — ERC-4337 Auto-Renew 资金巡检（e4）
+-- Actora — ERC-4337 Auto-Renew 资金巡检（e4）
 -- ---------------------------------------------------------------------------
 -- 余额不足主动告警：在续订窗口开启前（到期前 AA_ALERT_AHEAD_SEC 秒）对 enabled
 -- 登记做资金预检，escrow / native / EP deposit 任一不足时提前发送站内/webhook

@@ -1,4 +1,4 @@
--- AgentX Gateway — Agents Index Table
+-- Actora Gateway — Agents Index Table
 -- Stores agent metadata indexed from the IdentityRegistry contract
 
 CREATE TABLE IF NOT EXISTS agents (

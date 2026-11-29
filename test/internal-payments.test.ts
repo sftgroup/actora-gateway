@@ -59,8 +59,8 @@ vi.mock('../src/middleware/rate-limiter', () => ({
 }))
 
 vi.mock('../src/services/agent-x402', () => ({
-  quoteAgentX402: async () => state.quoteResult,
-  agentX402Challenge: (quote: { amount: bigint; chainId: number }, url: string) => ({
+  quoteActora402: async () => state.quoteResult,
+  actora402Challenge: (quote: { amount: bigint; chainId: number }, url: string) => ({
     x402Version: 2,
     resource: { url },
     accepts: [
@@ -72,7 +72,7 @@ vi.mock('../src/services/agent-x402', () => ({
     ],
   }),
   paymentTxFromHeaders: (headers: Record<string, string>) => headers['x-payment'] ?? null,
-  settleAgentX402: async (txHash: string, quote: unknown) => {
+  settleActora402: async (txHash: string, quote: unknown) => {
     state.settleCalls += 1
     if (state.settleImpl) return state.settleImpl(txHash, quote)
     return state.settleResult

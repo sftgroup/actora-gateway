@@ -1,4 +1,4 @@
--- AgentX — ERC-4337 Auto-Renew escrow 计费对账（e5）
+-- Actora — ERC-4337 Auto-Renew escrow 计费对账（e5）
 -- ---------------------------------------------------------------------------
 -- 对账基础设施：同步 InfraXEscrow 的 Charged/Refunded 事件到本地，与
 -- aa_auto_renew.renew_log 逐期续订做健全性对账（防漏计费 / 防重复扣费）。

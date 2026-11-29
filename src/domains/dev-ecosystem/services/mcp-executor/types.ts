@@ -2,7 +2,7 @@
 // Actora Gateway — MCP executor shared types
 // ---------------------------------------------------------------------------
 
-import type { AgentX402Quote } from '../../../../entries/u3-http-clients/payments'
+import type { Actora402Quote } from '../../../../entries/u3-http-clients/payments'
 import type { ChainInfo, ChainKey } from '../../../../services/chain-config'
 
 /** X-Api-Key 解析出的无钱包租户（Stripe 订阅者）。 */
@@ -59,7 +59,7 @@ export interface ToolCtx {
    * 不在 Keel 支持范围，调用方回退到自研 txHash 轨。
    */
   paymentGate?: (
-    quote: AgentX402Quote,
+    quote: Actora402Quote,
     resourceUrl: string,
   ) => Promise<PaymentGateResult | null>
 }

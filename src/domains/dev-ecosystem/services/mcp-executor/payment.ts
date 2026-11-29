@@ -2,7 +2,7 @@
 // Actora Gateway — MCP executor payment helpers
 // ---------------------------------------------------------------------------
 
-import type { AgentX402ErrorCode } from '../../../../entries/u3-http-clients/payments'
+import type { Actora402ErrorCode } from '../../../../entries/u3-http-clients/payments'
 import type { A2AAccessResult } from '../../../../entries/u3-http-clients/payments'
 import { issueX402CallReceipt } from '../../../../entries/u3-http-clients/trust'
 import type { PaymentGateSettled } from './types'
@@ -27,7 +27,7 @@ export function perCallReason(access: A2AAccessResult): string {
 /**
  * x402 直付判定码 → 对客户端稳定的 error 码（与 perCallReason 同风格）。
  */
-export function x402Reason(code: AgentX402ErrorCode): string {
+export function x402Reason(code: Actora402ErrorCode): string {
   switch (code) {
     case 'AGENT_NOT_FOUND': return 'agent_not_found'
     case 'X402_CHAIN_UNSUPPORTED': return 'x402_chain_unsupported'

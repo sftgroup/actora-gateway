@@ -14,7 +14,7 @@ vi.mock('../src/services/chain-data-reader', () => ({
 
 import { recordKeelSettlement } from '../src/services/keel-x402-ledger'
 import { config } from '../src/config'
-import type { AgentX402Quote } from '../src/services/agent-x402'
+import type { Actora402Quote } from '../src/services/agent-x402'
 
 const BASE_USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
 const TX = `0x${'ab'.repeat(32)}`
@@ -24,7 +24,7 @@ const SOL_NETWORK = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp'
 const SOL_TX = '5'.repeat(88)
 const SOL_PAYER = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
 
-const QUOTE: AgentX402Quote = {
+const QUOTE: Actora402Quote = {
   agentId: 1123065,
   chain: 'base',
   chainId: 8453,

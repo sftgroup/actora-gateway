@@ -1,6 +1,6 @@
--- AgentX Gateway — 021: self-hosted a2a-pay + period-authorization rails (R17.5)
+-- Actora Gateway — 021: self-hosted a2a-pay + period-authorization rails (R17.5)
 -- @0xinfrax/payments@0.1.2 剥离了 a2a rail 与 period 授权 rail（行为变更，见
--- PROGRESS R17.5 / issue #1）。AgentX 定制层在自有表上重新实现这两个能力，
+-- PROGRESS R17.5 / issue #1）。Actora 定制层在自有表上重新实现这两个能力，
 -- 保持 HTTP 契约与 SDK 客户端签名不变（B 端零改动）。
 -- 表结构与原通用模块一致；所有语句幂等，可安全重复应用。
 

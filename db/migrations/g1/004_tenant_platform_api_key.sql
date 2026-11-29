@@ -1,7 +1,7 @@
 -- ============================================================
--- AgentX Gateway — Tenant Platform API Key
+-- Actora Gateway — Tenant Platform API Key
 -- ============================================================
--- Each tenant gets an AgentX platform API key for programmatic
+-- Each tenant gets an Actora platform API key for programmatic
 -- access as an alternative to wallet-signature JWT auth.
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;

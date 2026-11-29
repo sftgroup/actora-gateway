@@ -6,7 +6,7 @@ import type { Request } from 'express'
 import { decodeHeader, encodeHeader } from '@keelcodes/payments'
 import { config } from '../src/config'
 import { authorizeKeelAgentCall, keelGateSupports } from '../src/services/keel-x402'
-import type { AgentX402Quote } from '../src/services/agent-x402'
+import type { Actora402Quote } from '../src/services/agent-x402'
 
 const recordMock = vi.hoisted(() => vi.fn())
 vi.mock('../src/services/keel-x402-ledger', async (importOriginal) => {
@@ -55,7 +55,7 @@ const SOL_FEE_PAYER = 'GmLPf8FZxR7LY4UAoZer3jk1pFdonL8rdZ8MaBgnxPCu'
 const SOL_PAYER = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU'
 const SOL_TX = '5'.repeat(88)
 
-const QUOTE: AgentX402Quote = {
+const QUOTE: Actora402Quote = {
   agentId: 12,
   chain: 'base',
   chainId: 8453,
@@ -372,7 +372,7 @@ describe('authorizeKeelAgentCall', () => {
     // 结算成功 → 落本地账（agent 报价 + Keel 回执）
     expect(recordMock).toHaveBeenCalledTimes(1)
     const [recordedQuote, recordedReceipt] = recordMock.mock.calls[0] as [
-      AgentX402Quote,
+      Actora402Quote,
       { transaction?: string; payer?: string; amount?: string },
     ]
     expect(recordedQuote.agentId).toBe(12)

@@ -18,7 +18,7 @@ import { decodeHeader, encodeHeader } from '@keelcodes/payments'
 import { config } from '../config'
 import { executeToolCall } from '../domains/dev-ecosystem/services/mcp-executor'
 import { paymentTxFromHeaders } from '../shared/x402-headers'
-import type { AgentX402Quote } from '../services/agent-x402'
+import type { Actora402Quote } from '../services/agent-x402'
 import { keelGatePort } from '../shared/contracts'
 
 const router = Router()
@@ -56,7 +56,7 @@ router.post('/:id/call', async (req: Request, res: Response) => {
   const paymentTx = paymentTxFromHeaders(req.headers) ?? undefined
   // Keel 托管轨：只对 Base USDC 报价生效；其它链返回 null，executor 回退 txHash 轨。
   const paymentGate = config.keelX402Enabled
-    ? (quote: AgentX402Quote, resourceUrl: string) =>
+    ? (quote: Actora402Quote, resourceUrl: string) =>
         keelGatePort().authorize(req, quote, resourceUrl)
     : undefined
   const result = await executeToolCall(

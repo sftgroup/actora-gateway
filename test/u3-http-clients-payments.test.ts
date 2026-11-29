@@ -9,10 +9,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Request } from 'express'
 
-import { quoteAgentX402, settleAgentX402, authorizeKeelAgentCall } from '../src/entries/u3-http-clients/payments'
-import type { AgentX402Quote } from '../src/entries/u3-http-clients/payments'
+import { quoteActora402, settleActora402, authorizeKeelAgentCall } from '../src/entries/u3-http-clients/payments'
+import type { Actora402Quote } from '../src/entries/u3-http-clients/payments'
 
-const QUOTE: AgentX402Quote = {
+const QUOTE: Actora402Quote = {
   agentId: 7,
   chain: 'base',
   chainId: 8453,
@@ -53,7 +53,7 @@ describe('U3 → /internal/v1 G4', () => {
       jsonResponse({ ok: true, quote: { ...QUOTE, amount: '1000' } }),
     )
 
-    const result = await quoteAgentX402(7, 'base')
+    const result = await quoteActora402(7, 'base')
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, init] = fetchMock.mock.calls[0]
@@ -68,7 +68,7 @@ describe('U3 → /internal/v1 G4', () => {
       jsonResponse({ ok: false, code: 'X402_CHAIN_UNSUPPORTED', message: 'base only' }),
     )
 
-    const result = await quoteAgentX402(7, 'bsc')
+    const result = await quoteActora402(7, 'bsc')
 
     expect(result).toEqual({
       ok: false,
@@ -82,7 +82,7 @@ describe('U3 → /internal/v1 G4', () => {
       jsonResponse({ ok: true, payer: '0xpayer', amount: '1000', refId: 'x402:0xabc' }),
     )
 
-    const result = await settleAgentX402('0xABC', QUOTE)
+    const result = await settleActora402('0xABC', QUOTE)
 
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('http://gateway.internal/internal/v1/x402/settle')
@@ -96,7 +96,7 @@ describe('U3 → /internal/v1 G4', () => {
       jsonResponse({ ok: false, code: 'PAYMENT_TX_USED', message: 'used' }),
     )
 
-    const result = await settleAgentX402('0xabc', QUOTE)
+    const result = await settleActora402('0xabc', QUOTE)
 
     expect(result).toEqual({ ok: false, code: 'PAYMENT_TX_USED', message: 'used' })
   })

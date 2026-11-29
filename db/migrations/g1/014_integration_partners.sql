@@ -1,6 +1,6 @@
 -- 014_integration_partners.sql
 -- R11: Multi-caller (integrator) access configuration management.
---   One row per external system that calls AgentX (e.g. aitrader, aiservicer, aihunter-saas).
+--   One row per external system that calls Actora (e.g. aitrader, aiservicer, aihunter-saas).
 --   Each partner owns a tenant (auto-created on POST /admin/integrations) whose
 --   tenants.api_key is surfaced to the caller as AGENTX_CONVERSATION_API_KEY.
 CREATE TABLE IF NOT EXISTS integration_partners (

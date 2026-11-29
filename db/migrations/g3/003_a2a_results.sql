@@ -1,4 +1,4 @@
--- AgentX Gateway — A2A Task Results Table
+-- Actora Gateway — A2A Task Results Table
 -- Stores LLM-processed results for A2A tasks, ready for agent SDK to pick up
 
 CREATE TABLE IF NOT EXISTS a2a_task_results (

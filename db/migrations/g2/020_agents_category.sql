@@ -1,4 +1,4 @@
--- AgentX Gateway — Agent category column
+-- Actora Gateway — Agent category column
 -- Application category / use case (SDK AGENT_CATEGORIES: operations,
 -- customer-service, sales, personal-assistant, coding, server-monitoring,
 -- airdrop, quant-trading, data-analysis, content, security, finance, other).

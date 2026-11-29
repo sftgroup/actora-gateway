@@ -26,7 +26,7 @@ import { usdcFor } from '../lib/stablecoins'
 import { getPool } from '../lib/db'
 import { log } from './chain-data-reader'
 
-export type AgentX402ErrorCode =
+export type Actora402ErrorCode =
   | 'AGENT_NOT_FOUND'
   | 'UNSUPPORTED_CHAIN'
   | 'X402_CHAIN_UNSUPPORTED'
@@ -37,7 +37,7 @@ export type AgentX402ErrorCode =
   | 'PAYMENT_TX_USED'
 
 /** 本次调用的报价（单价 + 收款方 + 结算资产），挑战与结算共用同一份。 */
-export interface AgentX402Quote {
+export interface Actora402Quote {
   agentId: number
   chain: AgentChainKey
   chainId: number
@@ -52,12 +52,12 @@ export interface AgentX402Quote {
   priceVersion?: string
 }
 
-export type AgentX402QuoteResult =
-  | { ok: true; quote: AgentX402Quote }
-  | { ok: false; code: AgentX402ErrorCode; message: string }
+export type Actora402QuoteResult =
+  | { ok: true; quote: Actora402Quote }
+  | { ok: false; code: Actora402ErrorCode; message: string }
 
 /** x402 v2 challenge（`accepts[]` 只给 USDC exact 方案）。 */
-export interface AgentX402Challenge {
+export interface Actora402Challenge {
   x402Version: 2
   resource: { url: string }
   accepts: Array<{
@@ -74,10 +74,10 @@ export interface AgentX402Challenge {
  * 解析外部 x402 调用的报价。
  * @param chainInput Agent 真实存在的链（调用方不得信任客户端传的 chain）
  */
-export async function quoteAgentX402(
+export async function quoteActora402(
   agentId: number,
   chainInput: string,
-): Promise<AgentX402QuoteResult> {
+): Promise<Actora402QuoteResult> {
   const chain = parseAgentChain(chainInput)
   if (!chain) {
     return { ok: false, code: 'UNSUPPORTED_CHAIN', message: `unsupported settlement chain "${chainInput}"` }
@@ -107,7 +107,7 @@ export async function quoteAgentX402(
     // stale / error 不新增对外 code（保持既有契约），仅日志区分原因
     if (price.reason !== 'missing') {
       log.warn(
-        `quoteAgentX402: per-call price ${price.reason} (agent=${agentId} chain=${chain})`,
+        `quoteActora402: per-call price ${price.reason} (agent=${agentId} chain=${chain})`,
       )
     }
     return {
@@ -151,7 +151,7 @@ export async function quoteAgentX402(
 }
 
 /** 组装 402 挑战（`resource.url` 由调用方给出，指向 MCP 入口）。 */
-export function agentX402Challenge(quote: AgentX402Quote, resourceUrl: string): AgentX402Challenge {
+export function actora402Challenge(quote: Actora402Quote, resourceUrl: string): Actora402Challenge {
   return {
     x402Version: 2,
     resource: { url: resourceUrl },
@@ -168,9 +168,9 @@ export function agentX402Challenge(quote: AgentX402Quote, resourceUrl: string): 
   }
 }
 
-export type AgentX402SettleResult =
+export type Actora402SettleResult =
   | { ok: true; payer: string; amount: bigint; refId: string }
-  | { ok: false; code: AgentX402ErrorCode; message: string }
+  | { ok: false; code: Actora402ErrorCode; message: string }
 
 /** EVM 交易哈希（32 字节）。 */
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/
@@ -185,10 +185,10 @@ export { paymentTxFromHeaders } from '../shared/x402-headers'
  * 顺序：交易哈希格式 → 回执未消费（x402_payments）→ 链上 Transfer 校验 →
  * `a2a_pay_log` 幂等写入（真正的一次性闸门）→ 落 x402_payments 回执。
  */
-export async function settleAgentX402(
+export async function settleActora402(
   txHash: string,
-  quote: AgentX402Quote,
-): Promise<AgentX402SettleResult> {
+  quote: Actora402Quote,
+): Promise<Actora402SettleResult> {
   const tx = txHash.trim()
   if (!TX_HASH_RE.test(tx)) {
     return { ok: false, code: 'PAYMENT_INVALID', message: 'payment_tx must be a 32-byte transaction hash' }
@@ -230,7 +230,7 @@ export async function settleAgentX402(
       asset: quote.asset,
       chainId: quote.chainId,
     })
-    .catch((err) => log.warn(`settleAgentX402: credit failed (tx=${normalized}): ${(err as Error).message}`))
+    .catch((err) => log.warn(`settleActora402: credit failed (tx=${normalized}): ${(err as Error).message}`))
 
   log.info(
     `x402 pay-per-call settled: agent=${quote.agentId} chain=${quote.chain} payer=${paid.payer} ` +

@@ -1,4 +1,4 @@
--- AgentX — Agent Payer MPC Wallets (t8)
+-- Actora — Agent Payer MPC Wallets (t8)
 -- ---------------------------------------------------------------------------
 -- 配置了自主钱包（InfraX MPC 钱包，Email 2-of-2 TSS）的 Agent，在 A2A 委派
 -- 需要付款时可用自己的钱包自动付款（无需用户钱包弹窗/预充值）。

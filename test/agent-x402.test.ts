@@ -26,10 +26,10 @@ vi.mock('../src/services/chain-data-reader', () => ({
 }))
 
 import {
-  agentX402Challenge,
-  quoteAgentX402,
-  settleAgentX402,
-  type AgentX402Quote,
+  actora402Challenge,
+  quoteActora402,
+  settleActora402,
+  type Actora402Quote,
 } from '../src/services/agent-x402'
 import { bindAgentPayeePort } from '../src/shared/contracts'
 
@@ -40,7 +40,7 @@ const PAYEE = '0x2222222222222222222222222222222222222222'
 const PAYER = '0x3333333333333333333333333333333333333333'
 const TX = `0x${'ab'.repeat(32)}`
 
-const QUOTE: AgentX402Quote = {
+const QUOTE: Actora402Quote = {
   agentId: 12,
   chain: 'base',
   chainId: 8453,
@@ -62,20 +62,20 @@ beforeEach(() => {
   creditMock.mockResolvedValue(undefined)
 })
 
-describe('quoteAgentX402', () => {
+describe('quoteActora402', () => {
   it('把美分单价折算成该链 USDC 最小单位', async () => {
-    const result = await quoteAgentX402(12, 'base')
+    const result = await quoteActora402(12, 'base')
 
     expect(result).toEqual({ ok: true, quote: QUOTE })
     expect(resolvePriceMock).toHaveBeenCalledWith('base', 12)
   })
 
   it('BSC / Ethereum 不提供 x402 → X402_CHAIN_UNSUPPORTED（不查库）', async () => {
-    await expect(quoteAgentX402(12, 'bsc')).resolves.toMatchObject({
+    await expect(quoteActora402(12, 'bsc')).resolves.toMatchObject({
       ok: false,
       code: 'X402_CHAIN_UNSUPPORTED',
     })
-    await expect(quoteAgentX402(12, 'ethereum')).resolves.toMatchObject({
+    await expect(quoteActora402(12, 'ethereum')).resolves.toMatchObject({
       ok: false,
       code: 'X402_CHAIN_UNSUPPORTED',
     })
@@ -85,14 +85,14 @@ describe('quoteAgentX402', () => {
   it('Agent 不存在 → AGENT_NOT_FOUND（不生成 402）', async () => {
     queryMock.mockResolvedValue({ rows: [] })
 
-    await expect(quoteAgentX402(12, 'base')).resolves.toMatchObject({ ok: false, code: 'AGENT_NOT_FOUND' })
+    await expect(quoteActora402(12, 'base')).resolves.toMatchObject({ ok: false, code: 'AGENT_NOT_FOUND' })
     expect(resolvePriceMock).not.toHaveBeenCalled()
   })
 
   it('没有按次价 → PER_CALL_PRICE_NOT_CONFIGURED', async () => {
     resolvePriceMock.mockResolvedValue({ ok: false, reason: 'missing' })
 
-    await expect(quoteAgentX402(12, 'base')).resolves.toMatchObject({
+    await expect(quoteActora402(12, 'base')).resolves.toMatchObject({
       ok: false,
       code: 'PER_CALL_PRICE_NOT_CONFIGURED',
     })
@@ -103,7 +103,7 @@ describe('quoteAgentX402', () => {
     for (const reason of ['stale', 'error']) {
       resolvePriceMock.mockResolvedValue({ ok: false, reason })
 
-      await expect(quoteAgentX402(12, 'base')).resolves.toMatchObject({
+      await expect(quoteActora402(12, 'base')).resolves.toMatchObject({
         ok: false,
         code: 'PER_CALL_PRICE_NOT_CONFIGURED',
         message: 'Agent #12 未设置按次价（需开发者按 USDC 定价）',
@@ -117,24 +117,24 @@ describe('quoteAgentX402', () => {
       throw new Error('USDC address is not configured')
     })
 
-    await expect(quoteAgentX402(12, 'base')).resolves.toMatchObject({ ok: false, code: 'USDC_NOT_CONFIGURED' })
+    await expect(quoteActora402(12, 'base')).resolves.toMatchObject({ ok: false, code: 'USDC_NOT_CONFIGURED' })
   })
 
   it('未配置 payout_address → PAYOUT_NOT_CONFIGURED（绝不回落到平台账户）', async () => {
     payeeMock.mockResolvedValue(null)
 
-    await expect(quoteAgentX402(12, 'base')).resolves.toMatchObject({ ok: false, code: 'PAYOUT_NOT_CONFIGURED' })
+    await expect(quoteActora402(12, 'base')).resolves.toMatchObject({ ok: false, code: 'PAYOUT_NOT_CONFIGURED' })
   })
 
   it('不支持的链直接拒绝，不查库', async () => {
-    await expect(quoteAgentX402(12, 'sepolia')).resolves.toMatchObject({ ok: false, code: 'UNSUPPORTED_CHAIN' })
+    await expect(quoteActora402(12, 'sepolia')).resolves.toMatchObject({ ok: false, code: 'UNSUPPORTED_CHAIN' })
     expect(queryMock).not.toHaveBeenCalled()
   })
 })
 
-describe('agentX402Challenge', () => {
+describe('actora402Challenge', () => {
   it('只给 USDC exact 一条 accept，payTo 是开发者收款地址', () => {
-    const challenge = agentX402Challenge(QUOTE, 'https://actora.codes/mcp?agentId=12')
+    const challenge = actora402Challenge(QUOTE, 'https://actora.codes/mcp?agentId=12')
 
     expect(challenge).toEqual({
       x402Version: 2,
@@ -153,9 +153,9 @@ describe('agentX402Challenge', () => {
   })
 })
 
-describe('settleAgentX402', () => {
+describe('settleActora402', () => {
   it('非交易哈希 → PAYMENT_INVALID，不读链', async () => {
-    await expect(settleAgentX402('not-a-tx', QUOTE)).resolves.toMatchObject({
+    await expect(settleActora402('not-a-tx', QUOTE)).resolves.toMatchObject({
       ok: false,
       code: 'PAYMENT_INVALID',
     })
@@ -165,14 +165,14 @@ describe('settleAgentX402', () => {
   it('已消费的回执 → PAYMENT_TX_USED', async () => {
     isCreditRecordedMock.mockResolvedValue(true)
 
-    await expect(settleAgentX402(TX, QUOTE)).resolves.toMatchObject({ ok: false, code: 'PAYMENT_TX_USED' })
+    await expect(settleActora402(TX, QUOTE)).resolves.toMatchObject({ ok: false, code: 'PAYMENT_TX_USED' })
     expect(readPaymentMock).not.toHaveBeenCalled()
   })
 
   it('链上找不到足额 Transfer → PAYMENT_INVALID', async () => {
     readPaymentMock.mockResolvedValue(null)
 
-    await expect(settleAgentX402(TX, QUOTE)).resolves.toMatchObject({ ok: false, code: 'PAYMENT_INVALID' })
+    await expect(settleActora402(TX, QUOTE)).resolves.toMatchObject({ ok: false, code: 'PAYMENT_INVALID' })
     expect(queryMock).not.toHaveBeenCalled()
   })
 
@@ -180,14 +180,14 @@ describe('settleAgentX402', () => {
     readPaymentMock.mockResolvedValue({ payer: PAYER, amount: 50000n })
     queryMock.mockResolvedValue({ rows: [], rowCount: 0 })
 
-    await expect(settleAgentX402(TX, QUOTE)).resolves.toMatchObject({ ok: false, code: 'PAYMENT_TX_USED' })
+    await expect(settleActora402(TX, QUOTE)).resolves.toMatchObject({ ok: false, code: 'PAYMENT_TX_USED' })
     expect(creditMock).not.toHaveBeenCalled()
   })
 
   it('成功：按 rail=x402 记审计并落幂等回执', async () => {
     readPaymentMock.mockResolvedValue({ payer: PAYER, amount: 50000n })
 
-    await expect(settleAgentX402(TX, QUOTE)).resolves.toEqual({
+    await expect(settleActora402(TX, QUOTE)).resolves.toEqual({
       ok: true,
       payer: PAYER,
       amount: 50000n,

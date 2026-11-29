@@ -5,10 +5,10 @@
 // 本轮只做 HTTP 化，不改计费模型、不做额度预留与会话对账（第 3 轮）。
 //
 // 端点（全部 POST + JSON）：
-//   /x402/quote            services/agent-x402.quoteAgentX402
-//   /x402/challenge        services/agent-x402.agentX402Challenge（纯函数）
+//   /x402/quote            services/agent-x402.quoteActora402
+//   /x402/challenge        services/agent-x402.actora402Challenge（纯函数）
 //   /x402/payment-tx       services/agent-x402.paymentTxFromHeaders（纯函数）
-//   /x402/settle           services/agent-x402.settleAgentX402（慢调用，≥30s）
+//   /x402/settle           services/agent-x402.settleActora402（慢调用，≥30s）
 //   /x402/keel-supports    services/keel-x402.keelGateSupports（纯函数）
 //   /x402/keel-accepts     services/keel-x402.keelX402Accepts（纯函数）
 //   /x402/keel-authorize   services/keel-x402.authorizeKeelAgentCall
@@ -41,11 +41,11 @@ import { getRedis } from '../middleware/rate-limiter'
 import { stableHash } from '../services/internal-idempotency'
 import { internalError, internalGuard, requestIdOf } from './internal-guard'
 import {
-  agentX402Challenge,
+  actora402Challenge,
   paymentTxFromHeaders,
-  quoteAgentX402,
-  settleAgentX402,
-  type AgentX402Quote,
+  quoteActora402,
+  settleActora402,
+  type Actora402Quote,
 } from '../services/agent-x402'
 import { canAccessAgentOrPay } from '../services/agent-access-pay'
 import {
@@ -173,11 +173,11 @@ interface WireQuote {
   priceUsdCents: number
 }
 
-function toWireQuote(quote: AgentX402Quote): WireQuote {
+function toWireQuote(quote: Actora402Quote): WireQuote {
   return { ...quote, amount: quote.amount.toString() }
 }
 
-function parseQuote(raw: unknown): AgentX402Quote | null {
+function parseQuote(raw: unknown): Actora402Quote | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
   const q = raw as Record<string, unknown>
   const agentId = Number(q.agentId)
@@ -210,7 +210,7 @@ function parseQuote(raw: unknown): AgentX402Quote | null {
 
   return {
     agentId,
-    chain: q.chain as AgentX402Quote['chain'],
+    chain: q.chain as Actora402Quote['chain'],
     chainId,
     payTo: q.payTo,
     asset: q.asset,
@@ -592,7 +592,7 @@ router.post('/x402/quote', async (req: Request, res: Response) => {
   }
 
   try {
-    const result = await quoteAgentX402(agentId, chain)
+    const result = await quoteActora402(agentId, chain)
     if (result.ok) {
       res.locals.outcome = 'quoted'
       res.json({ ok: true, quote: toWireQuote(result.quote) })
@@ -621,7 +621,7 @@ router.post('/x402/challenge', (req: Request, res: Response) => {
   }
 
   res.locals.outcome = 'challenge'
-  res.json({ challenge: agentX402Challenge(quote, resourceUrl) })
+  res.json({ challenge: actora402Challenge(quote, resourceUrl) })
 })
 
 // ── POST /internal/v1/x402/payment-tx ─────────────────────────────────────
@@ -703,9 +703,9 @@ router.post('/x402/settle', async (req: Request, res: Response) => {
 
   try {
     const result = await withTimeout(
-      settleAgentX402(txHash, quote),
+      settleActora402(txHash, quote),
       config.internalX402SettleTimeoutMs,
-      'settleAgentX402',
+      'settleActora402',
     )
     if (result.ok) {
       res.locals.outcome = 'settled'

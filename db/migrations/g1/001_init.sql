@@ -1,5 +1,5 @@
 -- ============================================================
--- AgentX Gateway — Multi-Tenant SaaS Initial Schema
+-- Actora Gateway — Multi-Tenant SaaS Initial Schema
 -- ============================================================
 
 -- 1. Plans (platform subscription tiers)

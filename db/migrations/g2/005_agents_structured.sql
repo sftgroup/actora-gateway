@@ -1,4 +1,4 @@
--- AgentX Gateway — Structured agent metadata columns
+-- Actora Gateway — Structured agent metadata columns
 -- Marketplace-visible fields parsed from tokenURI metadata by the indexer.
 
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true;

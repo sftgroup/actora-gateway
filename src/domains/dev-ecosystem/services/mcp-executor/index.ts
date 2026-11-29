@@ -6,7 +6,7 @@
 // ---------------------------------------------------------------------------
 
 import { CHAINS } from '../../../../services/chain-config'
-import type { AgentX402Quote } from '../../../../entries/u3-http-clients/payments'
+import type { Actora402Quote } from '../../../../entries/u3-http-clients/payments'
 import { MCP_TOOLS } from '../../../../routes/mcp-tools'
 import { CHAIN_LABELS, MCP_CHAINS, resolveMcpChain } from './chains'
 import { loopErrorText } from './chat'
@@ -30,7 +30,7 @@ async function executeToolCall(
      * 不在 Keel 支持范围，调用方回退到自研 txHash 轨。
      */
     paymentGate?: (
-      quote: AgentX402Quote,
+      quote: Actora402Quote,
       resourceUrl: string,
     ) => Promise<PaymentGateResult | null>
   }

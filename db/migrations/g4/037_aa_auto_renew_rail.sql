@@ -1,4 +1,4 @@
--- AgentX — 自动续订支持 x402（escrow 托管）轨道
+-- Actora — 自动续订支持 x402（escrow 托管）轨道
 -- ---------------------------------------------------------------------------
 -- 背景：现有续订引擎只服务**链上订阅**（SubscriptionManager.subscribe）——订阅锚点
 -- 取自 chain_subscriptions，扣款用 session key 发 UserOp 调 subscribe(planId)。

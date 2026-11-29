@@ -28,7 +28,7 @@ import {
 } from '@keelcodes/x402-gate'
 import { config } from '../config'
 import { log } from './chain-data-reader'
-import type { AgentX402Quote } from './agent-x402'
+import type { Actora402Quote } from './agent-x402'
 import { tenantAlertsPort, type KeelGatePort } from '../shared/contracts'
 import {
   normalizeKeelReceipt,
@@ -85,7 +85,7 @@ const USD_COIN_DOMAIN = { name: 'USD Coin', version: '2' }
 const PLATFORM_CREDENTIAL_HEADERS = new Set(['authorization', 'x-api-key', 'x-service-key'])
 
 /** 该报价是否走 Keel 托管轨（当前仅 Base USDC）。 */
-export function keelGateSupports(quote: AgentX402Quote): boolean {
+export function keelGateSupports(quote: Actora402Quote): boolean {
   return (
     config.keelX402Enabled &&
     quote.chainId === BASE_CHAIN_ID &&
@@ -191,7 +191,7 @@ function fingerprint(value: string): string {
  */
 export async function authorizeKeelAgentCall(
   req: Request,
-  quote: AgentX402Quote,
+  quote: Actora402Quote,
   resourceUrl: string,
 ): Promise<KeelGateOutcome | null> {
   if (!keelGateSupports(quote)) return null
@@ -436,5 +436,5 @@ async function releaseQuietly(reservationId: string | null): Promise<void> {
  */
 export const keelGatePort: KeelGatePort = {
   authorize: (req, quote, resourceUrl) =>
-    authorizeKeelAgentCall(req as Request, quote as AgentX402Quote, resourceUrl),
+    authorizeKeelAgentCall(req as Request, quote as Actora402Quote, resourceUrl),
 }

@@ -6,10 +6,10 @@
 
 import { config } from '../../../../../../config'
 import {
-  agentX402Challenge,
+  actora402Challenge,
   keelX402Accepts,
-  quoteAgentX402,
-  settleAgentX402,
+  quoteActora402,
+  settleActora402,
 } from '../../../../../../entries/u3-http-clients/payments'
 import { loopErrorText } from '../../chat'
 import { recordX402Receipt, x402Reason } from '../../payment'
@@ -26,7 +26,7 @@ export async function handleX402Call(
   },
 ): Promise<unknown> {
   const { agentId, agentChain, agentChainLabel, runGuest } = params
-  const quote = await quoteAgentX402(agentId, agentChain)
+  const quote = await quoteActora402(agentId, agentChain)
   if (!quote.ok) {
     return {
       error: x402Reason(quote.code),
@@ -189,7 +189,7 @@ export async function handleX402Call(
       identityLevel: 'L0',
       agentId,
       chain: agentChainLabel,
-      x402: agentX402Challenge(
+      x402: actora402Challenge(
         q,
         ctx.resourceUrl ?? `${config.oauthIssuer}/mcp?agentId=${agentId}`,
       ),
@@ -213,7 +213,7 @@ export async function handleX402Call(
     }
   }
 
-  const settled = await settleAgentX402(paymentTx, q)
+  const settled = await settleActora402(paymentTx, q)
   if (!settled.ok) {
     return {
       error: x402Reason(settled.code),

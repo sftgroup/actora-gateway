@@ -1,4 +1,4 @@
--- AgentX Gateway — Migration 001: Skills Marketplace
+-- Actora Gateway — Migration 001: Skills Marketplace
 
 DO $$
 BEGIN

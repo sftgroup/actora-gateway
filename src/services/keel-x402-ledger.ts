@@ -14,7 +14,7 @@ import { config } from '../config'
 import { getPool } from '../lib/db'
 import { log } from './chain-data-reader'
 import { actoraPaymentStore } from './payments-bridge'
-import type { AgentX402Quote } from './agent-x402'
+import type { Actora402Quote } from './agent-x402'
 
 /** Keel `PAYMENT-RESPONSE` 回执结构（@keelcodes/x402-gate 生成）。 */
 export interface KeelX402Receipt {
@@ -47,7 +47,7 @@ export interface NormalizedKeelReceipt {
  * @returns null 表示 tx/payer 形态与网络不匹配，不能记账。
  */
 export function normalizeKeelReceipt(
-  quote: Pick<AgentX402Quote, 'chain'>,
+  quote: Pick<Actora402Quote, 'chain'>,
   receipt: KeelX402Receipt,
 ): NormalizedKeelReceipt | null {
   const tx = String(receipt.transaction ?? '').trim()
@@ -71,7 +71,7 @@ export type X402Collector = 'developer' | 'platform'
  * 幂等：同一份回执重复调用只落一次账（唯一键 + `ON CONFLICT DO NOTHING`）。
  */
 export async function recordKeelSettlement(
-  quote: AgentX402Quote,
+  quote: Actora402Quote,
   receipt: KeelX402Receipt,
   collector: X402Collector = 'developer',
 ): Promise<void> {
