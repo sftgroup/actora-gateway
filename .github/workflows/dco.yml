@@ -10,7 +10,7 @@ permissions:
 jobs:
   signoff:
     name: Verify Signed-off-by
-    runs-on: [self-hosted, linux, x64, actora-ci]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
