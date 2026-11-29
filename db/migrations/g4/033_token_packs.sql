@@ -1,5 +1,5 @@
 -- 033_token_packs.sql
--- 超额 token 包 addon（AGENTX_CHARGING_PLAN §7.1，2026-08-29）
+-- 超额 token 包 addon（内部计费方案 §7.1，2026-08-29）
 -- 套餐每日配额耗尽后，已购 token 包继续放行平台 LLM 对话。
 -- 扣费顺序：套餐配额 quota_daily → token 包（先到期先用）→ 429 daily_quota
 

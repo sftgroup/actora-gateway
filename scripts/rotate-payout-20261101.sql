@@ -16,9 +16,9 @@
 --   即 DB 的 legacy_agent_id 与链上 canonical id 不可直接映射。
 --   本次按用户明确指示执行；后续应以链上 ownerOf 为准修索引再复核归属。
 --
--- 执行（生产，pocketx-prod）：
---   ssh pocketx-prod "sudo docker exec -i agentx-pg \
---     psql -U agentx -d agentx_conversation -v ON_ERROR_STOP=1" < rotate-payout-20261101.sql
+-- 执行（生产）：
+--   ssh <prod-host> "sudo docker exec -i <pg-container> \
+--     psql -U <db-user> -d <db-name> -v ON_ERROR_STOP=1" < rotate-payout-20261101.sql
 --
 -- 回滚：把下列 id 的 payout_address 改回 NULL 或各自的 owner。
 
