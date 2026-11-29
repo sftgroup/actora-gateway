@@ -28,6 +28,16 @@ npm run dev
 | `npm run typecheck` | 类型检查 |
 | `npm test` | 单元测试（vitest） |
 
+## 部署与 CI 差异
+
+本仓是**公开分发镜像**：部署件（`deploy/`、`scripts/aa-l12-heal-verify.mjs`）与
+monorepo 专属测试（`test/u2-split-routing`、`test/route-ownership`）不随本仓分发，
+部署与完整门禁只在私有主仓执行。
+
+因此本仓 CI 是**主仓门禁的公开子集**（typecheck + 单测 + build + gitleaks）：
+不含 `check-u3-boundaries.mjs`（跨域边界）、`check-route-ownership.mjs`（41 前缀归属）
+与 `u2-split-routing`。**公开仓 CI 通过 ≠ 主仓门禁通过。**
+
 ## MCP 端点
 
 | 路径 | 工具数 | 说明 |
