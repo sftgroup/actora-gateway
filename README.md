@@ -38,6 +38,12 @@ monorepo 专属测试（`test/u2-split-routing`、`test/route-ownership`）不�
 不含 `check-u3-boundaries.mjs`（跨域边界）、`check-route-ownership.mjs`（41 前缀归属）
 与 `u2-split-routing`。**公开仓 CI 通过 ≠ 主仓门禁通过。**
 
+### 发布契约（只读消费）
+主仓是唯一发布编排点：由 `release-gateway.yml` 构建不可变制品 `gateway-<sha12>.tgz`
+（dist 内容 + package/lock + ecosystem + db/migrations + `ARTIFACT.json`），生产用
+`gw_deploy.py --from-artifact` 消费；发布/部署凭据只在私有主仓。本仓可由同一份源码
+构建同规格制品用于审计或自建，但**不部署、不发布**。
+
 ## MCP 端点
 
 | 路径 | 工具数 | 说明 |
