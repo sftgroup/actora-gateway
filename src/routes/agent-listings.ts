@@ -23,7 +23,8 @@ import { getPool } from '../lib/db'
 import { CHAIN_LABEL, parseListingAgentId, parseListingChain, type ListingChain } from '../lib/listing-id'
 import { apiKeyAuth, authMiddleware } from '../middleware/auth'
 import { readAgentOwner, readAgentWallet } from '../services/agent-chain'
-import { checkEndpointSafety, probeListing, type ProbeProtocol, type ProbeResult } from '../services/agent-listing-probe'
+import { probeListing, type ProbeProtocol, type ProbeResult } from '../services/agent-listing-probe'
+import { checkEndpointSafety } from '../shared/url-safety'
 import {
   declareAgentSpecTags,
   delistOtherAgentEndpoints,
@@ -34,6 +35,7 @@ import {
   type AgentEndpoint,
 } from '../services/agent-spec'
 import { isValidPerCallUsdCents } from '../services/per-call-price'
+import { tenantPayeePort } from '../shared/contracts'
 
 const router = Router()
 
@@ -393,6 +395,8 @@ router.put('/:chain/:agentId', apiKeyAuth, authMiddleware, async (req: Request, 
     await declareAgentSpecTags(chain, agentId, input.tags!, gate.address)
 
     res.json({ ok: true, listing: await buildListingView(rows[0]) })
+    // Base 链价格会影响 Keel 目录展示价（最低按次价）：后台同步，不阻塞响应。
+    if (chain === 'base') void tenantPayeePort().syncListingAmount(gate.address)
   } catch (err: any) {
     console.error('[agent-listings] put error:', err?.message)
     fail(res, 500, 'INTERNAL', '上架失败')
@@ -453,6 +457,8 @@ router.put('/:chain/:agentId/pricing', apiKeyAuth, authMiddleware, async (req: R
     }
 
     res.json({ ok: true, listing: await buildListingView(rows[0]) })
+    // 调价后同步 Keel 目录展示价（amount 在签名域内，只能走 PATCH）。
+    if (chain === 'base') void tenantPayeePort().syncListingAmount(gate.address)
   } catch (err: any) {
     console.error('[agent-listings] pricing error:', err?.message)
     fail(res, 500, 'INTERNAL', '定价更新失败')

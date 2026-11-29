@@ -39,6 +39,9 @@ vi.mock('../src/services/agent-chain', async (importOriginal) => {
 
 vi.mock('../src/services/agent-listing-probe', () => ({
   probeListing: probeMock,
+}))
+
+vi.mock('../src/shared/url-safety', () => ({
   checkEndpointSafety: safetyMock,
 }))
 

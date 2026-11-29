@@ -19,6 +19,8 @@ import { PERIOD_SECONDS } from '../lib/constants'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import { verifyWebhookSignature } from '../services/stripe'
 import { parseListingAgentId, parseListingChain } from '../lib/listing-id'
+import { claimCodesPort } from '../shared/contracts'
+import { ensureWalletlessTenant, findTenantIdByAddress, normalizeEmail } from '../services/walletless-identity'
 
 const router = Router()
 
@@ -53,7 +55,9 @@ router.get('/subscriptions', async (req: Request, res: Response, next) => {
 // GET /api/v1/fiat/status?subscriber=&agentId= — active fiat subscription check
 router.get('/status', async (req: Request, res: Response, next) => {
   try {
-    const subscriber = String(req.query.subscriber ?? '')
+    // fiat_subscriptions.subscriber 一律按小写落库（见本文件写入路径），
+    // 此处必须同样归一化，否则校验和地址会恒查不到（与 /subscriptions 口径一致）。
+    const subscriber = String(req.query.subscriber ?? '').trim().toLowerCase()
     const agentId = Number(req.query.agentId)
     if (!subscriber || !agentId) {
       res.status(400).json({ error: 'subscriber and agentId are required' })
@@ -81,6 +85,8 @@ type PublisherEvent =
   | {
       kind: 'activate'
       subscriber: string
+      /** 无钱包订阅者的邮箱；有值时 subscriber 由平台派生。 */
+      subscriberEmail: string | null
       planId: number
       period: string
       providerSubId: string
@@ -126,6 +132,7 @@ function normalizePublisherEvent(body: any): PublisherEvent {
     return {
       kind: 'activate',
       subscriber: String(meta.subscriber ?? '').trim().toLowerCase(),
+      subscriberEmail: normalizeEmail(meta.subscriber_email ?? meta.email),
       planId: Number(meta.plan_id ?? meta.planId),
       period: String(meta.period ?? 'month').trim().toLowerCase(),
       providerSubId:
@@ -148,6 +155,7 @@ function normalizePublisherEvent(body: any): PublisherEvent {
   return {
     kind: 'activate',
     subscriber: String(body?.subscriber ?? '').trim().toLowerCase(),
+    subscriberEmail: normalizeEmail(body?.subscriberEmail ?? body?.subscriber_email ?? body?.email),
     planId: Number(body?.planId ?? body?.plan_id),
     period: String(body?.period ?? 'month').trim().toLowerCase(),
     providerSubId,
@@ -221,9 +229,14 @@ router.post('/publisher-webhook/:chain/:agentId', async (req: Request, res: Resp
       return
     }
 
-    if (!isEvmAddress(event.subscriber)) {
-      res.status(400).json({ error: 'subscriber must be a 0x wallet address' })
-      return
+    // 无钱包订阅者：用邮箱派生稳定身份串；有 EVM 地址则保持原逻辑。
+    let subscriber = event.subscriber
+    if (!isEvmAddress(subscriber)) {
+      if (!event.subscriberEmail) {
+        res.status(400).json({ error: 'subscriber must be a 0x wallet address, or provide subscriber_email' })
+        return
+      }
+      subscriber = (await ensureWalletlessTenant(event.subscriberEmail)).address
     }
     if (!Number.isSafeInteger(event.planId) || event.planId <= 0) {
       res.status(400).json({ error: 'planId must be a positive integer' })
@@ -270,6 +283,17 @@ router.post('/publisher-webhook/:chain/:agentId', async (req: Request, res: Resp
       amountCents = rows[0]?.price_usd_cents == null ? 0 : Number(rows[0].price_usd_cents)
     }
 
+    // 仅无钱包订阅者需要判断「首次开通」（用于发放领取码）；
+    // 钱包路径保持原有查询次数与 INSERT 形状不变。
+    let isFirstActivation = false
+    if (event.subscriberEmail) {
+      const { rows: priorRows } = await pool.query(
+        `SELECT 1 FROM fiat_subscriptions WHERE provider_sub_id = $1 LIMIT 1`,
+        [event.providerSubId]
+      )
+      isFirstActivation = priorRows.length === 0
+    }
+
     const { rows: subRows } = await pool.query(
       `INSERT INTO fiat_subscriptions
          (subscriber, agent_id, plan_id, provider, provider_sub_id, status, currency,
@@ -287,7 +311,7 @@ router.post('/publisher-webhook/:chain/:agentId', async (req: Request, res: Resp
          WHERE fiat_subscriptions.last_event_id IS DISTINCT FROM EXCLUDED.last_event_id
        RETURNING id, expires_at`,
       [
-        event.subscriber, agentId, event.planId, event.providerSubId,
+        subscriber, agentId, event.planId, event.providerSubId,
         amountCents, period, seconds, event.eventId,
       ]
     )
@@ -308,13 +332,36 @@ router.post('/publisher-webhook/:chain/:agentId', async (req: Request, res: Resp
     }
 
     log.info(
-      `publisher-webhook(${chain}/${agentId}) activate subscriber=${event.subscriber} plan=${event.planId} ` +
+      `publisher-webhook(${chain}/${agentId}) activate subscriber=${subscriber} plan=${event.planId} ` +
         `period=${period} sub=${event.providerSubId} → id=${subRows[0].id}, expires=${new Date(subRows[0].expires_at).toISOString()}`
     )
+
+    // 无钱包订阅者首次开通：把一次性领取码回给发布者，展示在支付成功页。
+    let claim: { code: string; claimUrl: string } | null = null
+    if (event.subscriberEmail) {
+      await pool.query(
+        `UPDATE fiat_subscriptions SET subscriber_email = $2 WHERE provider_sub_id = $1`,
+        [event.providerSubId, event.subscriberEmail]
+      )
+    }
+    if (isFirstActivation && event.subscriberEmail) {
+      const tenantId = await findTenantIdByAddress(subscriber)
+      if (tenantId) {
+        claim = await claimCodesPort().createClaim({
+          tenantId,
+          email: event.subscriberEmail,
+          purpose: 'agent-subscription',
+          agentId,
+          chain,
+        })
+      }
+    }
+
     res.json({
       received: true,
       subscriptionId: subRows[0].id,
       expiresAt: new Date(subRows[0].expires_at).toISOString(),
+      ...(claim ? { claimCode: claim.code, claimUrl: claim.claimUrl } : {}),
     })
   } catch (err) {
     log.error(`publisher-webhook failed: ${(err as Error).message}`)

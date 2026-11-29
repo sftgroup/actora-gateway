@@ -14,6 +14,7 @@
 import { getPool } from '../lib/db'
 import { isPrimaryInstance } from '../lib/instance'
 import { log } from './chain-data-reader'
+import type { AgentReputationPort } from '../shared/contracts'
 
 /** 达到该观测数才算 verified。 */
 export const VERIFIED_MIN_OBSERVATIONS = 20
@@ -287,4 +288,11 @@ export function startReputationBucketRefresher(): void {
 export function stopReputationBucketRefresher(): void {
   if (refreshTimer) clearInterval(refreshTimer)
   refreshTimer = null
+}
+
+// ── P3-3a A 段：端口实现对象（仅供组合根装配） ─────────────────────────────
+// listAgentReputations 的 Map 键 `${chain}:${agentId}` 原样透传，不改格式。
+export const agentReputationPort: AgentReputationPort = {
+  getAgentReputation,
+  listAgentReputations,
 }

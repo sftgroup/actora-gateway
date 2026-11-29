@@ -10,7 +10,7 @@ import { getPool } from '../lib/db'
 import { decryptApiKey } from '../lib/crypto'
 import { config } from '../config'
 import { resolveTenantKey } from '../services/tenant-keys'
-import { updateQuota } from '../middleware/rate-limiter'
+import { tenantQuotaPort, tokenBillingPort } from '../shared/contracts'
 import { recordUsage } from '../services/usage'
 
 const router = Router()
@@ -60,10 +60,21 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
       tenantKeyId = tk.id
     } else if (tenant.quotaDaily > 0) {
       // ── Platform Mode ──
-      if (tenant.quotaUsed >= tenant.quotaDaily) {
+      // Quota gate lives here (not in the global rate limiter) so BYOK traffic
+      // is never blocked by platform-token exhaustion. Uses the live Redis
+      // counter with a usage_logs fallback.
+      const exceeded = await tenantQuotaPort().check(tenant.id, {
+        quotaDaily: tenant.quotaDaily,
+        quotaMonthly: tenant.quotaMonthly,
+      })
+      if (exceeded) {
         res.status(429).json({
-          error: 'Platform quota exhausted',
-          hint: 'Switch to BYOK mode or upgrade your plan',
+          error: exceeded.limitType === 'daily_quota'
+            ? 'Daily quota exceeded. Upgrade your plan or switch to BYOK mode.'
+            : 'Monthly quota exceeded. Upgrade your plan or switch to BYOK mode.',
+          limit: exceeded.limit,
+          used: exceeded.used,
+          limit_type: exceeded.limitType,
         })
         return
       }
@@ -126,6 +137,11 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
     if (temperature !== undefined) llmBody.temperature = temperature
     if (max_tokens) llmBody.max_tokens = max_tokens
 
+    // 客户端提前断开时中止上游 LLM 请求，避免孤儿连接继续计费/占资源。
+    const abort = new AbortController()
+    const onClientClose = () => { if (!res.writableEnded) abort.abort() }
+    res.on('close', onClientClose)
+
     const llmResponse = await fetch(`${endpoint}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -133,21 +149,29 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
         'Authorization': `Bearer ${apiKey}`,
       },
       body: JSON.stringify(llmBody),
+      signal: abort.signal,
     })
 
     if (!llmResponse.ok) {
+      res.off('close', onClientClose)
       const errText = await llmResponse.text()
       res.status(llmResponse.status).json({ error: `LLM error: ${errText}` })
       return
     }
 
     // ── SSE Stream Pipe ──
-    res.setHeader('Content-Type', 'text/event-stream')
-    res.setHeader('Cache-Control', 'no-cache')
-    res.setHeader('Connection', 'keep-alive')
+    // 禁压缩（不设 Content-Encoding）、禁缓冲（X-Accel-Buffering: no + 自控 flushHeaders）。
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    res.flushHeaders()
 
     const reader = llmResponse.body?.getReader()
     if (!reader) {
+      res.off('close', onClientClose)
       res.status(500).json({ error: 'No response from LLM' })
       return
     }
@@ -187,6 +211,7 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
         res.write(buffer + '\n')
       }
     } finally {
+      res.off('close', onClientClose)
       reader.releaseLock()
     }
 
@@ -203,11 +228,14 @@ router.post('/chat/completions', async (req: Request, res: Response) => {
     })
 
     if (keySource === 'platform' && totalTokens > 0) {
-      updateQuota(tenant.id, totalTokens).catch(() => {})
+      // 月度额度 → token 包 依次扣减（Redis 计数 + 包额度记账）
+      tokenBillingPort().billPlatformTokens(tenant.id, totalTokens).catch(() => {})
     }
 
     res.end()
   } catch (err) {
+    // 客户端主动断开触发 abort 属预期路径，不回写错误响应。
+    if (res.destroyed || (err instanceof Error && err.name === 'AbortError')) return
     if (!res.headersSent) {
       res.status(500).json({ error: 'Internal proxy error' })
     }

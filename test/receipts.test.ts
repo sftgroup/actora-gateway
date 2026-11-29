@@ -15,8 +15,6 @@ vi.mock('../src/config', () => configMock)
 vi.mock('../src/services/chain-config', () => ({
   CHAINS: { bsc: { chainId: 56 }, ethereum: { chainId: 1 }, base: { chainId: 8453 }, sepolia: { chainId: 11155111 } },
 }))
-vi.mock('../src/services/entitlements', () => ({ hasActiveEntitlement: entitlementMock }))
-vi.mock('../src/services/subscription-access', () => ({ hasSubscriptionAccess: subscriptionMock }))
 vi.mock('../src/services/webhooks', () => ({ dispatchEvent: dispatchMock }))
 
 import {
@@ -25,6 +23,7 @@ import {
   issueA2ATaskReceipt,
   issueReceipt,
   issueRunReceipt,
+  issueX402CallReceipt,
   listReceipts,
   listUnsignedReceipts,
   receiptHashOf,
@@ -32,6 +31,7 @@ import {
   signStoredReceipt,
   verifyReceipt,
 } from '../src/services/receipts'
+import { bindEntitlementPort, bindSubscriptionAccessPort } from '../src/shared/contracts'
 
 // Anvil #1 — 固定的测试私钥，只用于本地签名。
 const TEST_KEY = '0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d' as Hex
@@ -95,6 +95,9 @@ beforeEach(() => {
   entitlementMock.mockReset().mockResolvedValue(false)
   subscriptionMock.mockReset().mockResolvedValue(false)
   dispatchMock.mockReset().mockResolvedValue(0)
+  // resolveReceiptRail 经端口访问 G4/G2；用假端口绑定，不 mock accessor。
+  bindEntitlementPort({ hasActive: entitlementMock, consume: vi.fn() })
+  bindSubscriptionAccessPort({ hasSubscriptionAccess: subscriptionMock })
   configMock.config.settlementWriterPrivateKey = TEST_KEY
   installDb()
 })
@@ -309,6 +312,79 @@ describe('issueRunReceipt', () => {
 
   it('subject 为空 / unknown 时不签发', async () => {
     expect(await issueRunReceipt({ chain: 'bsc', agentId: 7, subject: 'unknown' })).toBeNull()
+    expect(queryMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('issueX402CallReceipt（x402 按次结算回执）', () => {
+  const TX = '0xaaa5784154fde8e8dbb6c59752295ac4a338378d96fe4af87e6da8f9ca6ad384'
+
+  it('rail=per_call、reference=txHash、幂等键 x402:<chain>:<txHash>', async () => {
+    const receipt = await issueX402CallReceipt({
+      chain: 'base',
+      agentId: 7,
+      payer: '0xABC',
+      amountWei: '10000',
+      payTo: '0xdef',
+      txHash: TX,
+      latencyMs: 800,
+    })
+
+    expect(receipt!.rail).toBe('per_call')
+    expect(receipt!.kind).toBe('run')
+    expect(receipt!.status).toBe('ok')
+    expect(receipt!.subject).toBe('0xabc')
+    expect(receipt!.reference).toBe(TX)
+    expect(receipt!.amountWei).toBe('10000')
+    expect(receipt!.payTo).toBe('0xdef')
+    expect(receipt!.latencyMs).toBe(800)
+
+    const insert = queryMock.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO receipts'))!
+    expect(insert[1][13]).toBe(`x402:base:${TX}`)
+  })
+
+  it('同一 txHash 重放不重复签发（网关重试幂等）', async () => {
+    const args = { chain: 'base', agentId: 7, payer: '0xabc', amountWei: '1', payTo: '0xdef', txHash: TX }
+    const first = await issueX402CallReceipt(args)
+    const second = await issueX402CallReceipt(args)
+
+    expect(second!.receiptId).toBe(first!.receiptId)
+    expect(dispatchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('付款后执行失败记 status=error（只降声誉，不补偿）', async () => {
+    const receipt = await issueX402CallReceipt({
+      chain: 'base',
+      agentId: 7,
+      payer: '0xabc',
+      amountWei: '1',
+      payTo: '0xdef',
+      txHash: TX,
+      status: 'error',
+    })
+    expect(receipt!.status).toBe('error')
+  })
+
+  it('自营 agent（负 ID）回执 chain=central，幂等键仍用实际结算链', async () => {
+    const receipt = await issueX402CallReceipt({
+      chain: 'base',
+      agentId: -5,
+      payer: '0xabc',
+      amountWei: '1',
+      payTo: '0xdef',
+      txHash: TX,
+    })
+    expect(receipt!.chain).toBe('central')
+
+    const insert = queryMock.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO receipts'))!
+    expect(insert[1][13]).toBe(`x402:base:${TX}`)
+  })
+
+  it('payer 为空 / unknown / 无 txHash 直接返回 null（不查库）', async () => {
+    const base = { chain: 'base', agentId: 7, amountWei: '1', payTo: '0xdef', txHash: TX }
+    expect(await issueX402CallReceipt({ ...base, payer: '' })).toBeNull()
+    expect(await issueX402CallReceipt({ ...base, payer: 'unknown' })).toBeNull()
+    expect(await issueX402CallReceipt({ ...base, payer: '0xabc', txHash: '' })).toBeNull()
     expect(queryMock).not.toHaveBeenCalled()
   })
 })

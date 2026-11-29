@@ -49,10 +49,6 @@ vi.mock('../src/services/chain-config', async (importOriginal) => {
   }
 })
 
-vi.mock('../src/services/payment-settlements', () => ({
-  getSettlement: getSettlementMock,
-}))
-
 vi.mock('../src/services/reputation-mirror', () => ({
   mirrorSubmission: mirrorMock,
 }))
@@ -69,6 +65,7 @@ vi.mock('viem', async (importOriginal) => {
 
 import { config } from '../src/config'
 import { CHAINS } from '../src/services/chain-config'
+import { bindPaymentSettlementsPort } from '../src/shared/contracts'
 import type { SettlementRecord } from '../src/services/payment-settlements'
 import {
   buildSettlementProof,
@@ -190,6 +187,7 @@ beforeEach(() => {
   queryMock.mockReset()
   writeContractMock.mockReset()
   getSettlementMock.mockReset()
+  bindPaymentSettlementsPort({ getSettlement: getSettlementMock })
   mirrorMock.mockReset()
   mirrorMock.mockResolvedValue({ ok: true, status: 'mirrored' })
   writeContractMock.mockResolvedValue(TX)

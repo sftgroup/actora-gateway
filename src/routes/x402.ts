@@ -2,7 +2,7 @@
 // Actora Gateway — x402 v2 verification & discovery API
 // ---------------------------------------------------------------------------
 // 预充值余额轨道已下线：不再有 /balance，也不再有「先充值再调用」。
-// 按次付费由调用方以受花费策略约束的 session key 直付收款方（见 agent-access-pay.ts）。
+// 按次付费由调用方直接转账给开发者 payout_address，并携 txHash 重试。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'
@@ -20,9 +20,9 @@ import { decodeHeader } from '@keelcodes/payments'
 import type { X402PaymentRequired } from '@keelcodes/payments'
 import { log } from '../services/chain-data-reader'
 import { paymentsBridge } from '../services/payments-bridge'
-import { resolveAgentPayee } from '../services/agent-payout'
+import { agentPayeePort } from '../shared/contracts'
 import { prepareSubscriptionPayment } from '../services/x402-subscription'
-import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey, x402EscrowFor } from '../services/chain-config'
+import { CHAINS, SETTLEMENT_CHAINS, normalizeChainIn, x402ChainKey } from '../services/chain-config'
 import { PERIOD_SECONDS } from '../lib/constants'
 
 const router = Router()
@@ -45,7 +45,7 @@ router.get('/info', async (req: Request, res: Response, next) => {
         res.status(400).json({ error: 'agentId must be a number' })
         return
       }
-      const payee = await resolveAgentPayee(agentId, chain)
+      const payee = await agentPayeePort().payee(agentId, chain)
       if (!payee) {
         res.status(409).json({
           error: 'PAYOUT_NOT_CONFIGURED',
@@ -61,8 +61,6 @@ router.get('/info', async (req: Request, res: Response, next) => {
       enabled: x402Available(),
       priceWei: (own ? BigInt(own.priceWei) : priceWei()).toString(),
       payTo,
-      // OE-5: escrow 金库地址（配置时存在）。
-      escrowAddress: own?.escrow ?? (x402EscrowFor(chain) || undefined),
       network: `eip155:${CHAINS[chain].chainId}`,
       chain,
       ...(payeeSource ? { payeeSource } : {}),
@@ -71,7 +69,7 @@ router.get('/info', async (req: Request, res: Response, next) => {
       // 否则按 accepts[] 付款的客户端会把订阅款打进平台 collector。
       accepts: paymentRequiredChallenge(chain, '/api/v1/x402/info', payeeSource ? { payTo } : undefined).accepts,
       stablecoins: stablecoinEntries(chain),
-      // P6.1：三链逐链收款配置（payTo / priceWei / maxAmountWei / escrow / 来源）。
+      // P6.1：三链逐链收款配置（payTo / priceWei / maxAmountWei / 来源）。
       collectors,
     })
   } catch (err) {
@@ -165,10 +163,9 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       return
     }
 
-    // 收款通道：
-    //   direct（默认）= agent 的 payout_address（钱直达开发者）；
-    //   escrow        = x402 托管金库（Deposited 事件凭据）。
-    // 结算资产：缺省原生币；token=USDC 走 ERC-20 直付（按计划美元价折算）。
+    // 收款通道：仅 direct = agent 的 payout_address（钱直达开发者；escrow 已下线）。
+    // 结算资产：缺省原生币；token=USDC/USDT（注册表 roles 含 direct）走 ERC-20
+    // 直付（按计划美元价折算；Base 仅 USDC）。
     const prepared = await prepareSubscriptionPayment({
       agentId: Number(agentId),
       planId: Number(planId),
@@ -190,7 +187,7 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       txHash: String(txHash),
       chain,
       expectedUnits: payment.expectedUnits,
-      // 校验绑定收款方（payout / escrow）与金额下限；chain 已在上面解析。
+      // 校验绑定收款方（payout）与金额下限；chain 已在上面解析。
       verify: (tx, ch) => payment.verify(tx, ch as unknown as Parameters<typeof payment.verify>[1]),
     })
     if (!registered) {
@@ -209,6 +206,7 @@ router.post('/subscribe', async (req: Request, res: Response, next) => {
       rail: payment.rail,
       payee: payment.payee,
       ...(payment.amountDisplay ? { amount: payment.amountDisplay } : {}),
+      ...(payment.priceVersion ? { priceVersion: payment.priceVersion } : {}),
     })
   } catch (err) {
     log.error(`x402/subscribe failed: ${(err as Error).message}`)

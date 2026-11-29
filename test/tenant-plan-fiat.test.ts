@@ -23,7 +23,7 @@ vi.mock('../src/services/stripe', () => ({
   stripeConfigured: stripeConfiguredMock,
 }))
 vi.mock('../src/services/payments', () => ({ paymentsService: {} }))
-vi.mock('../src/services/payments-a2a-period', () => ({ a2aPeriodService: {} }))
+vi.mock('../src/services/payments-a2a', () => ({ a2aService: {} }))
 vi.mock('../src/services/x402', () => ({ verifyAndCredit: vi.fn(), x402Available: () => true }))
 vi.mock('../src/services/x402-subscription', () => ({ prepareSubscriptionPayment: vi.fn() }))
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: vi.fn() }) }))
@@ -31,6 +31,7 @@ vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }))
 
+import { bindPaymentsBridgePort } from '../src/shared/contracts'
 import { createPaymentIntent, PaymentIntentError } from '../src/services/payment-intents'
 import { handleStripeEvent } from '../src/services/fiat-webhook'
 
@@ -49,6 +50,7 @@ beforeEach(() => {
   stripeConfiguredMock.mockReturnValue(true)
   resolveCentsMock.mockResolvedValue({ cents: 4900, slug: 'pro' })
   checkoutMock.mockResolvedValue({ sessionId: 'cs_test_9', url: 'https://checkout.stripe.com/c/pay/cs_test_9' })
+  bindPaymentsBridgePort({ bindTenantPlan: bindTenantPlanMock })
 })
 
 describe('createPaymentIntent — tenant-plan + fiat', () => {

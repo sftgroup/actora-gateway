@@ -46,15 +46,3 @@ export async function resolvePerCallUsdCents(agentId: number, chain: string): Pr
     return null
   }
 }
-
-/**
- * 美分 → 代币最小单位。USDC 的 $0.01 = 10^(decimals-2) 个最小单位
- * （6 位链为 1e4，BSC 的 18 位为 1e16）。
- */
-export function usdCentsToTokenUnits(cents: number, decimals: number): bigint {
-  if (!Number.isInteger(cents) || cents <= 0) return 0n
-  if (!Number.isInteger(decimals) || decimals < 2 || decimals > 36) {
-    throw new Error(`unsupported token decimals: ${decimals}`)
-  }
-  return BigInt(cents) * 10n ** BigInt(decimals - 2)
-}

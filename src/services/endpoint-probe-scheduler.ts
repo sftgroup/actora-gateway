@@ -18,7 +18,7 @@ import { isPrimaryInstance } from '../lib/instance'
 import { log } from './chain-data-reader'
 import { probeListing, type ProbeProtocol } from './agent-listing-probe'
 import { recordAgentEndpointProbe } from './agent-spec'
-import { dispatchEvent } from './webhooks'
+import { webhooksPort } from '../shared/contracts'
 
 /** live 端点的重探间隔。 */
 export const PROBE_INTERVAL_MS = 30 * 60_000
@@ -77,7 +77,7 @@ function notifyStateChange(
   probe: { ok: boolean; latencyMs: number; attempts: number; error?: string },
 ): void {
   if (candidate.status === 'live' && !probe.ok) {
-    void dispatchEvent('endpoint.down', {
+    void webhooksPort().dispatchEvent('endpoint.down', {
       chain: candidate.chain,
       agentId: candidate.agentId,
       endpointId: candidate.id,
@@ -89,7 +89,7 @@ function notifyStateChange(
       at: new Date().toISOString(),
     })
   } else if (candidate.status === 'failed' && probe.ok) {
-    void dispatchEvent('endpoint.recovered', {
+    void webhooksPort().dispatchEvent('endpoint.recovered', {
       chain: candidate.chain,
       agentId: candidate.agentId,
       endpointId: candidate.id,

@@ -12,7 +12,8 @@
 // GET    /api/v1/admin/usage                 — Usage stats
 // GET    /api/v1/admin/system                — Service / DB / chain health
 // ├── admin-finance.ts                       — /revenue /payments /channels (R7 split)
-// └── admin-partners.ts                      — /applications /integrations (R7 split)
+// ├── admin-partners.ts                      — /applications /integrations (R7 split)
+// └── /runs 调用流水（096）随 U2（G3）迁移：壳层在 /api/v1/admin/runs 先于本聚合代理
 // ---------------------------------------------------------------------------
 // All admin routes require admin auth — applied once here, before sub-routers.
 // ---------------------------------------------------------------------------
@@ -24,10 +25,15 @@ import { adminAuth } from '../middleware/adminAuth'
 import { encryptApiKey } from '../lib/crypto'
 import { config } from '../config'
 import { chainDataReader, log } from '../services/chain-data-reader'
-import { applyPlanToTenant } from '../services/tenant-plans'
-import financeRouter from './admin-finance'
+// P4-1：tenant-plans.applyPlanToTenant 仅是 tenant-store.applyPlanToTenantRecord 的纯委托；
+// 直接调用 G1 的 tenant-store，避免 U0 壳 → G2 services 的跨域边（行为/返回结构完全一致）。
+import {
+  applyPlanToTenantRecord,
+  setTenantAllowParallelTasks,
+  setTenantStatus,
+  setTenantX402SettlementsOverride,
+} from '../platform/services/tenant-store'
 import partnersRouter from './admin-partners'
-import entitlementsRouter from './admin-entitlements'
 
 const router = Router()
 
@@ -172,6 +178,16 @@ router.patch('/plans/:id', async (req: Request, res: Response) => {
     const { features, quota_daily, quota_monthly, max_agents, rate_limit_rpm, max_concurrent, price_monthly } = req.body || {}
     const pool = getPool()
 
+    // 0 不再表示「不限」：所有套餐都必须有正数 token 限额。
+    if (quota_daily !== undefined && (!Number.isFinite(Number(quota_daily)) || Number(quota_daily) < 1)) {
+      res.status(400).json({ error: 'quota_daily must be a positive integer (0 is not "unlimited")' })
+      return
+    }
+    if (quota_monthly !== undefined && (!Number.isFinite(Number(quota_monthly)) || Number(quota_monthly) < 1)) {
+      res.status(400).json({ error: 'quota_monthly must be a positive integer (0 is not "unlimited")' })
+      return
+    }
+
     const featureExpr = features && typeof features === 'object' && !Array.isArray(features)
       ? `features = COALESCE(features, '{}'::jsonb) || $1::jsonb`
       : null
@@ -224,10 +240,16 @@ router.get('/tenants', async (req: Request, res: Response) => {
         `SELECT t.id, t.wallet_address, t.status,
                 t.quota_daily, t.quota_used, t.rate_limit_rpm, t.max_concurrent,
                 t.allow_parallel_tasks,
+                t.x402_settlements_override,
+                COALESCE(t.x402_settlements_override, p.x402_settlements_monthly) AS x402_included,
+                COALESCE(u.used, 0)::int AS x402_used,
                 t.created_at, t.updated_at,
                 p.slug as plan_slug, p.name as plan_name
          FROM tenants t
          LEFT JOIN plans p ON t.plan_id = p.id
+         LEFT JOIN x402_settlement_usage u
+           ON u.tenant_id = t.id
+          AND u.period_start = date_trunc('month', now() AT TIME ZONE 'UTC')::date
          ORDER BY t.created_at DESC
          LIMIT $1 OFFSET $2`,
         [limit, offset]
@@ -247,7 +269,7 @@ router.get('/tenants', async (req: Request, res: Response) => {
 
 router.patch('/tenants/:id', async (req: Request, res: Response) => {
   try {
-    const { plan_slug, status, allow_parallel_tasks } = req.body
+    const { plan_slug, status, allow_parallel_tasks, x402_settlements_override } = req.body
     const pool = getPool()
 
     if (plan_slug) {
@@ -259,7 +281,7 @@ router.patch('/tenants/:id', async (req: Request, res: Response) => {
       const plan = planResult.rows[0]
       // 换档必须连带把 quota_daily / rate_limit_rpm / max_concurrent 落到 tenants，
       // 否则 auth 中间件读到的仍是旧档位。
-      const applied = await applyPlanToTenant(req.params.id, plan.id, { resetQuota: false })
+      const applied = await applyPlanToTenantRecord(req.params.id, plan.id, { resetQuota: false })
       if (!applied) {
         res.status(404).json({ error: 'Tenant not found' })
         return
@@ -267,15 +289,27 @@ router.patch('/tenants/:id', async (req: Request, res: Response) => {
     }
 
     if (status) {
-      await pool.query(`UPDATE tenants SET status = $1, updated_at = NOW() WHERE id = $2`,
-        [status, req.params.id])
+      await setTenantStatus(req.params.id, status)
     }
 
     // P9: tenant-level override for parallel tasks (null/omitted → inherit plan)
     if (allow_parallel_tasks !== undefined) {
       const value = allow_parallel_tasks === null ? null : Boolean(allow_parallel_tasks)
-      await pool.query(`UPDATE tenants SET allow_parallel_tasks = $1, updated_at = NOW() WHERE id = $2`,
-        [value, req.params.id])
+      await setTenantAllowParallelTasks(req.params.id, value)
+    }
+
+    // x402 月度结算额度覆盖（null → 继承套餐；数字 → 单租户额度）
+    if (x402_settlements_override !== undefined) {
+      let value: number | null = null
+      if (x402_settlements_override !== null) {
+        const n = Number(x402_settlements_override)
+        if (!Number.isInteger(n) || n < 0 || n > 10_000_000) {
+          res.status(400).json({ error: 'x402_settlements_override must be a non-negative integer or null' })
+          return
+        }
+        value = n
+      }
+      await setTenantX402SettlementsOverride(req.params.id, value)
     }
 
     res.json({ success: true })
@@ -343,7 +377,7 @@ router.post('/plan-requests/:id/decide', async (req: Request, res: Response) => 
     }
     let applied = null
     if (decision === 'approved') {
-      applied = await applyPlanToTenant(request.tenant_id, request.plan_id, { resetQuota: true, executor: client })
+      applied = await applyPlanToTenantRecord(request.tenant_id, request.plan_id, { resetQuota: true, executor: client })
       if (!applied) {
         await client.query('ROLLBACK')
         res.status(409).json({ error: 'Plan not found or inactive' })
@@ -467,8 +501,11 @@ router.get('/system', async (_req: Request, res: Response) => {
 // ── Sub-routers (R7 split) ─────────────────────────────────────────────────
 // Auth is enforced above via router.use(adminAuth), so the sub-routers run
 // only after the admin key is verified.
-router.use(financeRouter)
+// P4-1：G4 的 revenue/payments/channels（admin-finance）、deposits（admin-deposits）、
+// entitlements（admin-entitlements）随 U1 迁移并自注册；壳层在 /api/v1/admin/{...}
+// 子前缀透明代理到 actora-u1，不再在此聚合。
+// P4-2：runs（G3 调用流水）随 U2 迁移，壳层在 /api/v1/admin/runs 前缀先于本聚合
+// 代理到 actora-u2；partners 仍属 G1 侧管理面。
 router.use(partnersRouter)
-router.use(entitlementsRouter)
 
 export default router

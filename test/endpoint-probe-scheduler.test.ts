@@ -32,10 +32,6 @@ vi.mock('../src/services/agent-spec', () => ({
   recordAgentEndpointProbe: recordMock,
 }))
 
-vi.mock('../src/services/webhooks', () => ({
-  dispatchEvent: dispatchMock,
-}))
-
 import {
   PROBE_INTERVAL_MS,
   listProbeCandidates,
@@ -43,6 +39,7 @@ import {
   startEndpointProbeScheduler,
   stopEndpointProbeScheduler,
 } from '../src/services/endpoint-probe-scheduler'
+import { bindWebhooksPort } from '../src/shared/contracts'
 
 function candidateRow(over: Record<string, unknown> = {}) {
   return {
@@ -66,6 +63,7 @@ beforeEach(() => {
   dispatchMock.mockReset()
   queryMock.mockResolvedValue({ rows: [] })
   recordMock.mockResolvedValue(1)
+  bindWebhooksPort({ dispatchEvent: dispatchMock })
 })
 
 afterEach(() => {

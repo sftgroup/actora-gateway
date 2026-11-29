@@ -15,7 +15,7 @@
 import crypto from 'crypto'
 import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
-import { applyPlanToTenant } from '../services/tenant-plans'
+import { applyPlanToTenantRecord, rotateTenantPlaintextApiKey, upsertPartnerTenant } from '../platform/services/tenant-store'
 import { config } from '../config'
 
 const router = Router()
@@ -93,14 +93,15 @@ router.post('/applications/:id/decide', async (req: Request, res: Response) => {
           const apiKey = 'actora_' + crypto.randomBytes(16).toString('hex')
           const plan = await client.query(`SELECT id, quota_daily FROM plans WHERE slug = 'enterprise'`)
           if (plan.rows.length === 0) throw new Error('enterprise plan not found')
-          const tenant = await client.query(
-            `INSERT INTO tenants (wallet_address, name, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key, kind)
-             VALUES ($1, $2, $3, $4, 100, 10, $5, 'partner')
-             ON CONFLICT (wallet_address) DO UPDATE
-               SET plan_id = EXCLUDED.plan_id, api_key = EXCLUDED.api_key, api_key_hash = NULL,
-                   kind = 'partner', updated_at = NOW()
-             RETURNING id`,
-            [wallet, `Integration: ${app.company}`, plan.rows[0].id, plan.rows[0].quota_daily, apiKey]
+          const tenantRecord = await upsertPartnerTenant(
+            {
+              walletAddress: wallet,
+              name: `Integration: ${app.company}`,
+              planId: plan.rows[0].id,
+              quotaDaily: plan.rows[0].quota_daily,
+              apiKey,
+            },
+            client
           )
           const partner = await client.query(
             `INSERT INTO integration_partners (slug, name, gateway_url, tenant_id, active, notes)
@@ -109,7 +110,7 @@ router.post('/applications/:id/decide', async (req: Request, res: Response) => {
                SET name = EXCLUDED.name, tenant_id = EXCLUDED.tenant_id,
                    gateway_url = EXCLUDED.gateway_url, notes = EXCLUDED.notes, updated_at = NOW()
              RETURNING id, slug, name, gateway_url, tenant_id, active`,
-            [slug, app.company, config.publicGatewayUrl, tenant.rows[0].id, note || null]
+            [slug, app.company, config.publicGatewayUrl, tenantRecord.id, note || null]
           )
           await client.query(
             `UPDATE partner_applications SET status = 'approved', decision_note = $1, decided_at = NOW()
@@ -226,14 +227,15 @@ router.post('/integrations', async (req: Request, res: Response) => {
       await client.query('BEGIN')
 
       // Tenant (api_key stored plaintext — same as JWT-registered tenants, 004 migration)
-      const tenant = await client.query(
-        `INSERT INTO tenants (wallet_address, name, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key, kind)
-         VALUES ($1, $2, $3, $4, 100, 10, $5, 'partner')
-         ON CONFLICT (wallet_address) DO UPDATE
-           SET plan_id = EXCLUDED.plan_id, api_key = EXCLUDED.api_key, api_key_hash = NULL,
-               kind = 'partner', updated_at = NOW()
-         RETURNING id`,
-        [wallet, `Integration: ${name}`, plan.rows[0].id, plan.rows[0].quota_daily, apiKey]
+      const tenantRecord = await upsertPartnerTenant(
+        {
+          walletAddress: wallet,
+          name: `Integration: ${name}`,
+          planId: plan.rows[0].id,
+          quotaDaily: plan.rows[0].quota_daily,
+          apiKey,
+        },
+        client
       )
 
       const partner = await client.query(
@@ -243,7 +245,7 @@ router.post('/integrations', async (req: Request, res: Response) => {
            SET name = EXCLUDED.name, gateway_url = EXCLUDED.gateway_url,
                tenant_id = EXCLUDED.tenant_id, notes = EXCLUDED.notes, updated_at = NOW()
          RETURNING id, slug, name, gateway_url, tenant_id, active, notes, created_at`,
-        [String(slug).toLowerCase(), name, gateway_url, tenant.rows[0].id, notes || null]
+        [String(slug).toLowerCase(), name, gateway_url, tenantRecord.id, notes || null]
       )
 
       await client.query('COMMIT')
@@ -296,7 +298,7 @@ router.patch('/integrations/:id', async (req: Request, res: Response) => {
         return
       }
       if (row.tenant_id) {
-        const applied = await applyPlanToTenant(row.tenant_id, plan.rows[0].id, { resetQuota: false })
+        const applied = await applyPlanToTenantRecord(row.tenant_id, plan.rows[0].id, { resetQuota: false })
         if (!applied) {
           res.status(404).json({ error: 'Tenant not found for this integration' })
           return
@@ -336,10 +338,7 @@ router.post('/integrations/:id/rotate-key', async (req: Request, res: Response) 
     const apiKey = 'actora_' + crypto.randomBytes(16).toString('hex')
     // Clear api_key_hash as well: auth matches `api_key_hash = $1 OR api_key = $2`,
     // so leaving the old digest in place would keep the previous key valid.
-    await pool.query(
-      `UPDATE tenants SET api_key = $1, api_key_hash = NULL, updated_at = NOW() WHERE id = $2`,
-      [apiKey, tenantId]
-    )
+    await rotateTenantPlaintextApiKey(tenantId, apiKey)
     res.json({ success: true, api_key: apiKey, warning: 'api_key is shown only on creation/rotation' })
   } catch (err: any) {
     res.status(500).json({ error: err.message })

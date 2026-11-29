@@ -104,4 +104,51 @@ describe('pipeSSEWithUsage', () => {
     expect(onUsage).toHaveBeenCalledWith({ totalTokens: 9, promptTokens: 0, completionTokens: 0, llmSource: 'platform' })
     expect(res.text).toContain('data: {"type":"done"')
   })
+
+  it('reports upstream error events so callers do not treat the run as successful', async () => {
+    const onUsage = vi.fn()
+    let result: Awaited<ReturnType<typeof pipeSSEWithUsage>> = {}
+    const app = express()
+    app.post('/sse', (_req, res) => {
+      const upstream = stubUpstream([
+        'data: {"type":"text","content":"partial"}\n\n',
+        'data: {"type":"error","error":"HTTP 401: invalid api key"}\n\n',
+        'data: {"type":"done","usage":{"totalTokens":12},"llmSource":"byok"}\n\n',
+      ])
+      return pipeSSEWithUsage(upstream, res, onUsage).then((r) => { result = r })
+    })
+
+    const res = await request(app).post('/sse')
+    expect(res.status).toBe(200)
+    // 客户端仍收到原样字节，但调用方拿到失败信号。
+    expect(res.text).toContain('"type":"error"')
+    expect(result.error).toBe('HTTP 401: invalid api key')
+    expect(onUsage).toHaveBeenCalledWith({ totalTokens: 12, promptTokens: 0, completionTokens: 0, llmSource: 'byok' })
+  })
+
+  it('reports error events wrapped in the task format { seq, type, payload }', async () => {
+    let result: Awaited<ReturnType<typeof pipeSSEWithUsage>> = {}
+    const app = express()
+    app.post('/sse', (_req, res) => {
+      const upstream = stubUpstream([
+        'data: {"seq":1,"type":"error","payload":{"type":"error","error":"quota exhausted"}}\n\n',
+      ])
+      return pipeSSEWithUsage(upstream, res, vi.fn()).then((r) => { result = r })
+    })
+
+    await request(app).post('/sse')
+    expect(result.error).toBe('quota exhausted')
+  })
+
+  it('leaves error undefined when the stream has no error event', async () => {
+    let result: Awaited<ReturnType<typeof pipeSSEWithUsage>> = {}
+    const app = express()
+    app.post('/sse', (_req, res) => {
+      const upstream = stubUpstream(['data: {"type":"text","content":"ok"}\n\n'])
+      return pipeSSEWithUsage(upstream, res, vi.fn()).then((r) => { result = r })
+    })
+
+    await request(app).post('/sse')
+    expect(result.error).toBeUndefined()
+  })
 })

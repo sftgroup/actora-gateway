@@ -15,6 +15,7 @@
 import { getPool } from '../lib/db'
 import { isEvmAddress } from '../lib/address'
 import { config } from '../config'
+import type { AgentPayeePort } from '../shared/contracts'
 import { log } from './chain-data-reader'
 
 export interface AgentPayout {
@@ -94,3 +95,9 @@ export async function resolveAgentPayee(agentId: number, chain: string): Promise
   if (!isEvmAddress(platform)) return null
   return { payTo: platform, source: 'platform' }
 }
+
+/**
+ * 跨域端口实现（G2 → G4）：只做转调，地址校验 / platform 回落 / 缓存语义
+ * 全在 resolveAgentPayee 内，保持不变。G2 自身路由继续直接调用上面的函数。
+ */
+export const agentPayeePort: AgentPayeePort = { payee: resolveAgentPayee }

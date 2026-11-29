@@ -62,21 +62,24 @@ export async function verifyNativePaymentTo(
 }
 
 /**
- * 校验「付款方 → payTo」的 ERC-20 直付（目前用于 USDC 订阅）。
+ * 只读校验「付款方 → payTo」的 ERC-20 直付，**不落回执**。
  *
  * 以回执里的 `Transfer(token, from, to, value)` 为准（`log.address` 必须是
  * 代币合约，`to` 必须是约定的 payTo）。同一笔交易里可能有多条转账，只累加
  * 收款方为该 payTo 的部分，付款方取第一条命中的 `from`。
  *
- * @returns 实付代币数量（最小单位）；不是有效付款时返回 null。
+ * 需要「先做幂等闸门、再入账」的调用方（对外 x402 按次调用）用本函数：回执
+ * 唯一锚点应优先写审计表，避免校验通过但业务未执行时 tx 被提前占用。
+ *
+ * @returns `{ payer, amount }`；不是有效付款时返回 null。
  */
-export async function verifyErc20PaymentTo(
+export async function readErc20PaymentTo(
   txHash: string,
   chain: ChainKey,
   token: string,
   payTo: string,
   minUnits: bigint = 0n,
-): Promise<bigint | null> {
+): Promise<{ payer: string; amount: bigint } | null> {
   const target = CHAINS[chain]
   if (!target?.rpcUrl || !payTo || !token) return null
   try {
@@ -99,17 +102,35 @@ export async function verifyErc20PaymentTo(
       payer ??= String(transfer.args.from).toLowerCase()
     }
     if (!payer || total < minUnits) return null
-
-    await actoraPaymentStore.credit({
-      reference: txHash.toLowerCase(),
-      payer,
-      amountWei: total.toString(),
-      asset: token,
-      chainId: target.chainId,
-    })
-    return total
+    return { payer, amount: total }
   } catch (err) {
-    log.warn(`verifyErc20PaymentTo failed (tx=${txHash}, chain=${String(chain)}): ${(err as Error).message}`)
+    log.warn(`readErc20PaymentTo failed (tx=${txHash}, chain=${String(chain)}): ${(err as Error).message}`)
     return null
   }
+}
+
+/**
+ * 校验「付款方 → payTo」的 ERC-20 直付（USDC 订阅 / 对外 x402 按次），并落
+ * `x402_payments` 幂等回执。
+ *
+ * @returns 实付代币数量（最小单位）；不是有效付款时返回 null。
+ */
+export async function verifyErc20PaymentTo(
+  txHash: string,
+  chain: ChainKey,
+  token: string,
+  payTo: string,
+  minUnits: bigint = 0n,
+): Promise<bigint | null> {
+  const paid = await readErc20PaymentTo(txHash, chain, token, payTo, minUnits)
+  if (!paid) return null
+  const target = CHAINS[chain]
+  await actoraPaymentStore.credit({
+    reference: txHash.toLowerCase(),
+    payer: paid.payer,
+    amountWei: paid.amount.toString(),
+    asset: token,
+    chainId: target.chainId,
+  })
+  return paid.amount
 }

@@ -20,10 +20,13 @@ import { config } from '../config'
 import { getPool } from '../lib/db'
 import { CHAINS, type ChainKey } from './chain-config'
 import { canonicalize } from './execution-proof'
-import { hasActiveEntitlement } from './entitlements'
-import { hasSubscriptionAccess } from './subscription-access'
 import { dispatchEvent } from './webhooks'
 import { log } from './chain-data-reader'
+import {
+  entitlementPort,
+  subscriptionAccessPort,
+  type ReceiptsIssuePort,
+} from '../shared/contracts'
 
 export const RECEIPT_TAG = 'receipt-v1'
 
@@ -425,6 +428,10 @@ export async function resolveReceiptRail(
   const sub = String(subject || '').toLowerCase()
   if (!sub || sub === 'unknown') return 'none'
   try {
+    // accessor 在函数体内取（不在模块顶层）：U3 的 import 早于组合根 bind，
+    // 顶层取会在 import 阶段抛错。取一次后复用。
+    const entitlement = entitlementPort()
+    const subscription = subscriptionAccessPort()
     if (agentId >= 0) {
       const { rows } = await getPool().query(
         `SELECT 1 FROM agents WHERE chain = $1 AND id = $2 AND LOWER(owner) = $3 LIMIT 1`,
@@ -432,9 +439,9 @@ export async function resolveReceiptRail(
       )
       if (rows.length > 0) return 'owner'
     }
-    if (await hasActiveEntitlement(sub, agentId, agentId < 0 ? 'central' : chain)) return 'entitlement'
+    if (await entitlement.hasActive(sub, agentId, agentId < 0 ? 'central' : chain)) return 'entitlement'
     const chainKey = chain in CHAINS ? (chain as ChainKey) : undefined
-    if (await hasSubscriptionAccess(sub, agentId, chainKey)) return 'subscription'
+    if (await subscription.hasSubscriptionAccess(sub, agentId, chainKey)) return 'subscription'
   } catch (err) {
     log.warn(`resolveReceiptRail failed: ${(err as Error).message}`)
   }
@@ -459,7 +466,7 @@ export interface A2ATaskReceiptInput {
  * subject 口径 = **发起调用的链上地址**（`task.creator`），不是 agent owner；
  * 只对顶层链上任务签发（子委派 taskId 为负，调用方自行过滤）。
  *
- * 幂等键 `a2a:<chain>:<taskId>`：awaiting_payment 恢复 / worker 重跑都不会重复签发。
+ * 幂等键 `a2a:<chain>:<taskId>`：worker 重跑不会重复签发。
  */
 export async function issueA2ATaskReceipt(input: A2ATaskReceiptInput): Promise<Receipt | null> {
   if (!input.subject || input.subject === 'unknown') return null
@@ -506,3 +513,47 @@ export async function issueRunReceipt(input: RunReceiptInput): Promise<Receipt |
     meta: input.meta,
   })
 }
+
+export interface X402CallReceiptInput {
+  chain: string
+  agentId: number
+  /** 付款方地址（EVM / base58），来自结算回执。 */
+  payer: string
+  status?: ReceiptStatus
+  latencyMs?: number | null
+  amountWei: string
+  payTo: string
+  /** x402 结算交易哈希：既作 reference，也作幂等键（一笔付款一次调用）。 */
+  txHash: string
+  meta?: Record<string, unknown>
+}
+
+/**
+ * x402 付费调用结束后签发回执（rail='per_call'）。
+ * 付款成功但执行失败时同样签发 status='error'：这是「声誉」而不是补偿，
+ * 市场卡片按它展示近 30 天成功率。
+ */
+export async function issueX402CallReceipt(
+  input: X402CallReceiptInput,
+): Promise<Receipt | null> {
+  if (!input.payer || input.payer === 'unknown') return null
+  if (!input.txHash) return null
+  return issueReceipt({
+    chain: input.agentId < 0 ? 'central' : input.chain,
+    agentId: input.agentId,
+    kind: 'run',
+    subject: input.payer,
+    rail: 'per_call',
+    reference: input.txHash,
+    amountWei: input.amountWei,
+    payTo: input.payTo,
+    status: input.status ?? 'ok',
+    latencyMs: input.latencyMs ?? null,
+    idempotencyKey: `x402:${input.chain}:${input.txHash}`,
+    meta: input.meta,
+  })
+}
+
+// ── P3-3a A 段：端口实现对象（仅供组合根装配） ─────────────────────────────
+// 函数体与语义零改动：issueRunReceipt / issueA2ATaskReceipt 仍各自「失败返回 null」。
+export const receiptsPort: ReceiptsIssuePort = { issueRunReceipt, issueA2ATaskReceipt }

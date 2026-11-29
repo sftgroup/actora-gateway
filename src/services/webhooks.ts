@@ -15,17 +15,28 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'crypto'
 import { getPool } from '../lib/db'
 import { log } from './chain-data-reader'
-import { checkEndpointSafety } from './agent-listing-probe'
+import { checkEndpointSafety } from '../shared/url-safety'
 import { isPrimaryInstance } from '../lib/instance'
+import type { WebhookDispatchPort } from '../shared/contracts'
 
 /**
  * 支持的事件：
- *   receipt.created    回执签发（065）
- *   endpoint.down      端点探活失败（069 调度器识别，070 起对外投递）
- *   endpoint.recovered 端点由 failed 恢复 live
+ *   receipt.created      回执签发（065）
+ *   endpoint.down        端点探活失败（069 调度器识别，070 起对外投递）
+ *   endpoint.recovered   端点由 failed 恢复 live
+ *   order.grant_failed   订单已付款但额度/套餐发放失败（2026-11-16）
+ *   x402.commit_failed   调用已放行但计次落账失败（2026-11-16）
+ *   x402.loop_detected   同一调用方在窗口内异常高频结算（2026-11-16）
  * 默认只订阅 receipt.created —— 不擅自扩大开发者已同意的接收范围。
  */
-export const WEBHOOK_EVENTS = ['receipt.created', 'endpoint.down', 'endpoint.recovered'] as const
+export const WEBHOOK_EVENTS = [
+  'receipt.created',
+  'endpoint.down',
+  'endpoint.recovered',
+  'order.grant_failed',
+  'x402.commit_failed',
+  'x402.loop_detected',
+] as const
 export const DEFAULT_WEBHOOK_EVENTS = ['receipt.created'] as const
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number]
 
@@ -229,24 +240,32 @@ async function attemptDelivery(delivery: DueDelivery): Promise<void> {
   )
 }
 
+export interface DispatchOptions {
+  /** 只投递给该 owner 的订阅；为空则按事件 / 链 / agent 规则全局匹配。 */
+  owner?: string
+}
+
 /**
- * 事件分发：按订阅规则（event / chain / agentId）入队并立即尝试投递一次。
+ * 事件分发：按订阅规则（event / chain / agentId / owner）入队并立即尝试投递一次。
  * 幂等：同一 endpoint 收到同一载荷只会产生一条投递记录。
  */
 export async function dispatchEvent(
   event: WebhookEvent | string,
   payload: Record<string, unknown>,
+  options: DispatchOptions = {},
 ): Promise<number> {
   try {
     const chain = typeof payload.chain === 'string' ? payload.chain : ''
     const agentId = typeof payload.agentId === 'number' ? payload.agentId : null
+    const owner = String(options.owner ?? '').trim()
     const { rows: endpoints } = await getPool().query(
       `SELECT id, owner, url, secret FROM webhook_endpoints
         WHERE active
           AND ($1 = ANY(events) OR '*' = ANY(events))
           AND (chain = '*' OR chain = $2)
-          AND (agent_id IS NULL OR agent_id = $3)`,
-      [event, chain, agentId],
+          AND (agent_id IS NULL OR agent_id = $3)
+          AND ($4 = '' OR LOWER(owner) = LOWER($4))`,
+      [event, chain, agentId, owner],
     )
     if (endpoints.length === 0) return 0
 
@@ -316,3 +335,7 @@ export function stopWebhookDispatcher(): void {
   if (flushTimer) clearInterval(flushTimer)
   flushTimer = null
 }
+
+// ── P3-3a A 段：端口实现对象（仅供组合根装配） ─────────────────────────────
+// 签名已对齐契约（event: string / options?: { owner?: string } → Promise<number>），直引。
+export const webhooksPort: WebhookDispatchPort = { dispatchEvent }

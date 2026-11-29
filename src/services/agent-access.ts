@@ -13,12 +13,9 @@
 import type { ChainKey } from './chain-config'
 import { CHAINS, isCanonicalIdentity } from './chain-config'
 import { hasSubscriptionAccess } from './subscription-access'
-import { hasActiveEntitlement } from './entitlements'
-import { predictSmartAccount } from './aa-account'
-import { isAaChain } from '../lib/aa-relay'
 import { chainDataReader, log } from './chain-data-reader'
 import { getPool } from '../lib/db'
-import { isEvmAddress } from '../lib/address'
+import { entitlementPort, type AgentAccessPort } from '../shared/contracts'
 
 // ── Short-TTL cache (avoid per-message on-chain round-trips) ───────────────
 const ACCESS_TTL_MS = 30_000
@@ -102,23 +99,6 @@ export async function listOwnedAgentIds(chain: ChainKey, owner: string): Promise
   return [...ids].sort((a, b) => a - b)
 }
 
-// ── owner EOA → 派生智能账户（进程内缓存；派生失败不缓存，避免误固化） ──────
-const smartAccountCache = new Map<string, string>()
-
-/**
- * 主体是其 owner EOA，但 App 内付款方是 ERC-4337 智能账户（escrow 事件的 user =
- * 智能账户），订阅因此记在智能账户名下；而网关鉴权主体是 owner EOA，两个地址
- * 必须能被判定为同一人。派生与 aa-auto-renew 的 subscriber=EOA / account=派生
- * 模型同源（salt=0 + Kernel 配置）。
- */
-async function resolveSmartAccount(owner: string): Promise<string | null> {
-  const cached = smartAccountCache.get(owner)
-  if (cached) return cached
-  const sa = await predictSmartAccount(owner)
-  if (sa) smartAccountCache.set(owner, sa)
-  return sa
-}
-
 /**
  * Whether a caller may interact with an agent **on one given chain**:
  * they own it OR they have subscription access (chain OR fiat/x402).
@@ -133,7 +113,7 @@ async function hasAccess(sub: string, agentId: number, chain: ChainKey): Promise
   try {
     // 0. 平台侧发放的调用权（迁移 061）。中心化 agent 的授权行 chain 固定
     //    为 'central'（负 ID 无链上 token，候选链解析恒为 bsc）。
-    ok = await hasActiveEntitlement(sub, agentId, agentId < 0 ? 'central' : chain)
+    ok = await entitlementPort().hasActive(sub, agentId, agentId < 0 ? 'central' : chain)
     // 1. Owned by the caller (canonical 走 DB；legacy 走链上枚举)
     if (agentId >= 0) {
       const owned = await listOwnedAgentIds(chain, sub)
@@ -149,12 +129,6 @@ async function hasAccess(sub: string, agentId: number, chain: ChainKey): Promise
     }
     // 2. Subscribed (chain OR fiat/x402 — fiat_subscriptions covers central plans)
     if (!ok) ok = await hasSubscriptionAccess(sub, agentId, chain)
-    // 3. 主体是 EOA，但订阅可能记在其派生智能账户名下（App 内 escrow 付款的
-    //    Deposited.user = 智能账户）——派生仅在 内部测试链（AA 栈所在链）。
-    if (!ok && isAaChain(chain)) {
-      const sa = await resolveSmartAccount(sub)
-      if (sa) ok = await hasSubscriptionAccess(sa, agentId, chain)
-    }
   } catch (err) {
     log.warn(`hasAccess failed: ${(err as Error).message}`)
   }
@@ -200,24 +174,20 @@ export async function canAccessAgent(
 }
 
 /**
- * Resolve the access subject for a request.
- * B-end (partner) callers may proxy an end-user's subscription by sending
- * `X-End-User-Id: 0x<wallet>` (or body `endUserId`) — the gateway then
- * authorizes by that wallet's ownership/subscription instead of the partner
- * tenant's own (non-chain) `partner-...` address. Falls back to the tenant's
- * wallet address when the caller is not a partner or no valid end-user address
- * is supplied. Memory isolation still keys off the end-user id as-is.
+ * 跨域端口实现（G2 → G4）：只做转调，30s 缓存与判定逻辑全在 canAccessAgent 内。
+ * 契约层用 string，这里按内部 ChainKey 收窄；G2 自身调用方继续直接调用原函数。
  */
-export function resolveAccessSubject(
-  walletAddress: string,
-  kind: string | undefined,
-  endUserId?: string,
-): string {
-  if (kind === 'partner' && endUserId && isEvmAddress(endUserId)) {
-    return endUserId.toLowerCase()
-  }
-  return walletAddress || 'unknown'
+export const agentAccessPort: AgentAccessPort = {
+  canAccess: (subscriber, agentId, chain) => canAccessAgent(subscriber, agentId, chain as ChainKey | undefined),
+  resolve: (subscriber, agentId, chain) => resolveAgentAccess(subscriber, agentId, chain as ChainKey | undefined),
+  filterAccessible: (subscriber, candidates, chain) =>
+    filterAccessibleAgents(subscriber, candidates, chain as ChainKey | undefined),
 }
+
+// 已下沉到 shared/access-subject.ts（P3-2a 序 3）；保留 re-export 壳永久不删，
+// 供 G2 自有路由（agent-payload-keys / internal-agent-access）从旧路径取，
+// 不计跨域边。G3 路由（chat-tasks / agent-runs）在 2a 序 4 改为直接引 shared。
+export { resolveAccessSubject } from '../shared/access-subject'
 
 /**
  * Filter candidate agents down to those the caller may interact with

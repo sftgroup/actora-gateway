@@ -23,9 +23,17 @@ export interface SseUsage {
   toolCalls?: number
 }
 
+export interface SsePipeResult {
+  /** 上游最后一个 error 事件的文案（无 error 事件时为空）。 */
+  error?: string
+}
+
 /**
  * Pipe an SSE stream (as returned by fetch) through to the client, invoking
  * `onUsage` for every `done` event carrying a usage object.
+ *
+ * 同时收集 `type='error'` 事件：字节仍然原样转发，但调用方需要知道这次运行
+ * 是否失败（回执 / 流水口径不能只看 HTTP 200）。
  *
  * Events are delimited by `\n\n` (matching how conversation-service emits them)
  * and may be split across chunks — buffered until a complete event is seen.
@@ -34,18 +42,28 @@ export async function pipeSSEWithUsage(
   upstream: globalThis.Response,
   res: ExpressResponse,
   onUsage: (usage: SseUsage) => void,
-): Promise<void> {
+): Promise<SsePipeResult> {
+  const result: SsePipeResult = {}
   const reader = upstream.body?.getReader()
   if (!reader) {
     res.end()
-    return
+    return result
   }
   const decoder = new TextDecoder()
   let buffer = ''
+  // 客户端提前断开时取消上游 reader，释放 LLM/agent 侧连接，避免孤儿流继续跑。
+  let clientClosed = false
+  const onClientClose = () => {
+    if (res.writableEnded) return
+    clientClosed = true
+    void reader.cancel().catch(() => {})
+  }
+  res.on('close', onClientClose)
   try {
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
+      if (clientClosed) break
       const chunk = decoder.decode(value, { stream: true })
       res.write(chunk)
       buffer += chunk
@@ -78,6 +96,8 @@ export async function pipeSSEWithUsage(
               agentId: typeof inner.agentId === 'number' ? inner.agentId : undefined,
               toolCalls: typeof inner.toolCalls === 'number' ? inner.toolCalls : undefined,
             })
+          } else if (inner.type === 'error') {
+            result.error = typeof inner.error === 'string' ? inner.error : 'upstream_error'
           }
         } catch {
           // ignore malformed SSE lines
@@ -85,7 +105,9 @@ export async function pipeSSEWithUsage(
       }
     }
   } finally {
+    res.off('close', onClientClose)
     reader.releaseLock()
-    res.end()
+    if (!res.writableEnded) res.end()
   }
+  return result
 }

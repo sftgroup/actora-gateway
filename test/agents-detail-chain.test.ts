@@ -12,6 +12,9 @@ vi.mock('../src/lib/db', () => ({
 }))
 
 import agentsRouter from '../src/routes/agents'
+import { agentReputationPort } from '../src/services/reputation-buckets'
+import { agentOwnerLlmPort } from '../src/services/agent-owner-llm'
+import { bindAgentOwnerLlmPort, bindAgentReputationPort } from '../src/shared/contracts'
 
 const app = express()
 app.use(express.json())
@@ -52,6 +55,8 @@ function hitAgent(agentRow: Record<string, unknown>) {
 beforeEach(() => {
   vi.clearAllMocks()
   queryMock.mockResolvedValue({ rows: [] })
+  bindAgentReputationPort(agentReputationPort)
+  bindAgentOwnerLlmPort(agentOwnerLlmPort)
 })
 
 describe('GET /api/v1/agents/:id — 缺省跨链查找', () => {
@@ -105,5 +110,43 @@ describe('GET /api/v1/agents/:id — 显式 chain', () => {
 
     expect(res.status).toBe(200)
     expect(String(queryMock.mock.calls[0][0])).toContain('array_position')
+  })
+})
+
+describe('GET /api/v1/agents/:id — 游客可调用状态', () => {
+  function hitAgentWithKey(hasKey: boolean) {
+    queryMock.mockImplementation(async (sql: string) => {
+      if (String(sql).includes('FROM agents WHERE id = $1')) return { rows: [row('bsc', 2)] }
+      if (String(sql).includes('JOIN tenant_api_keys')) return { rows: hasKey ? [{}] : [] }
+      return { rows: [] }
+    })
+  }
+
+  it('默认不查询、不返回 guest_call_available（避免影响 conversation-service）', async () => {
+    hitAgent(row('bsc', 2))
+
+    const res = await request(app).get('/api/v1/agents/2')
+
+    expect(res.status).toBe(200)
+    expect(res.body).not.toHaveProperty('guest_call_available')
+    expect(queryMock.mock.calls.some(([sql]) => String(sql).includes('JOIN tenant_api_keys'))).toBe(false)
+  })
+
+  it('with_guest_call=1 且有 active Key → true', async () => {
+    hitAgentWithKey(true)
+
+    const res = await request(app).get('/api/v1/agents/2?with_guest_call=1')
+
+    expect(res.status).toBe(200)
+    expect(res.body.guest_call_available).toBe(true)
+  })
+
+  it('with_guest_call=1 但无 Key → false', async () => {
+    hitAgentWithKey(false)
+
+    const res = await request(app).get('/api/v1/agents/2?with_guest_call=1')
+
+    expect(res.status).toBe(200)
+    expect(res.body.guest_call_available).toBe(false)
   })
 })

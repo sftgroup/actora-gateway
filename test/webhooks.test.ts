@@ -233,6 +233,23 @@ describe('dispatchEvent', () => {
     expect(params[2]).toBe(1)
     expect(params[5]).toBeInstanceOf(Date)
   })
+
+  it('传 owner → 只匹配该 owner 的订阅（用户级告警不广播）', async () => {
+    queryMock.mockResolvedValue({ rows: [], rowCount: 0 })
+
+    await dispatchEvent(
+      'order.grant_failed',
+      { intentId: 'pack-1', tenantId: 't1' },
+      { owner: '0xAbC' },
+    )
+
+    const select = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('FROM webhook_endpoints'),
+    )
+    expect(select).toBeTruthy()
+    expect(String(select![0])).toContain('LOWER(owner) = LOWER($4)')
+    expect((select![1] as unknown[])[3]).toBe('0xAbC')
+  })
 })
 
 describe('flushDueDeliveries', () => {

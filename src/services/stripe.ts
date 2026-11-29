@@ -38,6 +38,8 @@ export interface CheckoutSessionInput {
   /** purpose='tenant-plan' 时的平台套餐 id（`plans.id`）。 */
   tenantPlanId?: string
   chain?: string
+  /** 无钱包订阅者的邮箱；写入 metadata，webhook 据此生成领取码。 */
+  email?: string
   /** 商品名（缺省按 purpose 生成）。 */
   productName?: string
   successUrl?: string
@@ -88,6 +90,7 @@ export async function createCheckoutSession(input: CheckoutSessionInput): Promis
     metadata.plan_id = String(input.planId ?? '')
     metadata.chain = String(input.chain ?? '')
   }
+  if (input.email) metadata.email = input.email
   for (const [k, v] of Object.entries(metadata)) {
     body.set(`metadata[${k}]`, v)
     // 转发到 Subscription 对象：invoice.* / customer.subscription.* 事件也能读到归属。
@@ -111,6 +114,23 @@ export async function createCheckoutSession(input: CheckoutSessionInput): Promis
   }
   log.info(`stripe checkout session created: ${data.id} (agent=${input.agentId}, plan=${input.planId}, cents=${input.amountCents})`)
   return { sessionId: data.id, url: data.url }
+}
+
+/**
+ * 读取 Checkout Session（成功页领取 API Key 时校验 session 真实性）。
+ * 不信任 URL 上的任何客户端字段，归属与支付状态全部以 Stripe 返回为准。
+ */
+export async function retrieveCheckoutSession(sessionId: string): Promise<Record<string, any> | null> {
+  if (!config.stripeSecretKey || !sessionId) return null
+  const resp = await fetch(
+    `${config.stripeApiBase}/checkout/sessions/${encodeURIComponent(sessionId)}`,
+    { headers: { Authorization: `Bearer ${config.stripeSecretKey}` } }
+  )
+  if (!resp.ok) {
+    log.warn(`stripe session retrieve failed (${resp.status}) for ${sessionId}`)
+    return null
+  }
+  return (await resp.json().catch(() => null)) as Record<string, any> | null
 }
 
 /**

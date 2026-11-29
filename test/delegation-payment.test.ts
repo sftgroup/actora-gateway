@@ -1,14 +1,13 @@
 // Actora Gateway — A2A 委派访问编排单元测试。
-// 2026-10-22 口径：按次调用不再走预充值余额，也不需要「先代付再重试」。
-//   - 拥有/订阅 → 放行；
-//   - 未订阅 → canAccessAgentOrPay 内部用 session key 授权额度校验并记账；
-//   - 未授权 / 超限 / 待审批 → access.insufficient=true，由调用方挂起 awaiting_payment。
+//
+// 2026-11-08：按次自动代扣（session key）随 AA 下线。口径收敛为：
+//   拥有/订阅 → 放行；未订阅 → 任务直接失败（提示需订阅），不再挂起 awaiting_payment。
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 const canAccessAgentOrPayMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/config', () => ({
-  config: { sessionKeyChain: 'bsc' },
+  config: { perCallChain: 'bsc' },
 }))
 
 vi.mock('../src/services/agent-access-pay', () => ({
@@ -20,18 +19,17 @@ import { resolveDelegationPayer, assertTopLevelTaskAccess } from '../src/service
 const USER = '0xuser'
 const AGENT = 7
 const REF = 'task:42'
-const PRICE_WEI = '1000000000000000'
 
-/** 未授权 / 超限的访问判定。 */
-function insufficient(extra: Record<string, unknown> = {}) {
+/** 未订阅的访问判定（402 载荷）。 */
+function denied(extra: Record<string, unknown> = {}) {
   return {
     allowed: false,
     mode: 'denied',
     amountWei: '0',
     insufficient: true,
-    payment: { payTo: '0xPAYEE', priceWei: PRICE_WEI },
-    reason: '未授权：请先创建受花费策略约束的 session key',
-    spendCode: 'NO_SESSION_AUTH',
+    payment: { payTo: '0xPAYEE', priceWei: '1000000000000000' },
+    reason: 'Agent #7 需要订阅后才能调用',
+    spendCode: 'SUBSCRIPTION_REQUIRED',
     ...extra,
   }
 }
@@ -40,7 +38,7 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 
-describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
+describe('resolveDelegationPayer', () => {
   it('拥有/订阅直接放行，payer 始终是任务客户端地址', async () => {
     canAccessAgentOrPayMock.mockResolvedValueOnce({ allowed: true, mode: 'subscription', amountWei: '0' })
 
@@ -48,28 +46,17 @@ describe('resolveDelegationPayer — 未订阅 agent 被委派调用', () => {
 
     expect(payer).toBe(USER)
     expect(access.allowed).toBe(true)
-    expect(canAccessAgentOrPayMock).toHaveBeenCalledWith(USER, AGENT, { refId: REF, chain: 'bsc' })
+    expect(canAccessAgentOrPayMock).toHaveBeenCalledWith(USER, AGENT, { chain: 'bsc' })
   })
 
-  it('未授权 → insufficient 保持，并投影花费策略码', async () => {
-    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient())
+  it('未订阅 → 原样返回 access（由调用方判定任务失败）', async () => {
+    canAccessAgentOrPayMock.mockResolvedValueOnce(denied())
 
-    const { payer, access, spend } = await resolveDelegationPayer(USER, AGENT, REF)
+    const { payer, access } = await resolveDelegationPayer(USER, AGENT, REF)
 
     expect(payer).toBe(USER)
     expect(access.allowed).toBe(false)
-    expect(access.insufficient).toBe(true)
-    expect(spend).toMatchObject({ allow: false, code: 'NO_SESSION_AUTH', decision: 'deny' })
-  })
-
-  it('待审批 → spend.decision = needs_approval 且带 approvalId', async () => {
-    canAccessAgentOrPayMock.mockResolvedValueOnce(
-      insufficient({ spendCode: 'APPROVAL_REQUIRED', approvalId: 91, reason: '超过审批阈值' }),
-    )
-
-    const { spend } = await resolveDelegationPayer(USER, AGENT, REF)
-
-    expect(spend).toMatchObject({ code: 'APPROVAL_REQUIRED', decision: 'needs_approval', approvalId: 91 })
+    expect(access.spendCode).toBe('SUBSCRIPTION_REQUIRED')
   })
 })
 
@@ -80,41 +67,17 @@ describe('assertTopLevelTaskAccess — 顶层 on-chain 任务门禁', () => {
     await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).resolves.toBeUndefined()
   })
 
-  it('未授权 → 抛 AwaitingPaymentError（prepay 已下线）', async () => {
-    canAccessAgentOrPayMock.mockResolvedValueOnce(insufficient())
+  it('未订阅 → 直接抛错失败（不挂起 awaiting_payment）', async () => {
+    canAccessAgentOrPayMock.mockResolvedValueOnce(denied())
 
-    await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).rejects.toMatchObject({
-      name: 'AwaitingPaymentError',
-      rootTaskId: 42,
-      payer: USER,
-      targetAgentId: AGENT,
-      payTo: '0xPAYEE',
-      priceWei: PRICE_WEI,
-      refId: 'task:42',
-      payOptions: { prepay: false, sessionKey: true },
-    })
+    await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).rejects.toThrow('No access to Agent #7')
   })
 
-  it('无付款 rail（unknown subscriber）→ 直接抛错失败（不挂起 awaiting_payment）', async () => {
+  it('无付款 rail（unknown subscriber）→ 直接抛错失败', async () => {
     canAccessAgentOrPayMock.mockResolvedValueOnce({
       allowed: false, mode: 'denied', amountWei: '0', reason: 'unknown subscriber',
     })
 
     await expect(assertTopLevelTaskAccess('unknown', AGENT, 42)).rejects.toThrow('No access to Agent #7')
-  })
-
-  it('待审批 → awaiting_payment 携带 spendPolicy', async () => {
-    canAccessAgentOrPayMock.mockResolvedValueOnce(
-      insufficient({ spendCode: 'APPROVAL_REQUIRED', reason: '超过审批阈值', approvalId: 91 }),
-    )
-
-    await expect(assertTopLevelTaskAccess(USER, AGENT, 42)).rejects.toMatchObject({
-      name: 'AwaitingPaymentError',
-      payOptions: {
-        prepay: false,
-        sessionKey: true,
-        spendPolicy: { code: 'APPROVAL_REQUIRED', reason: '超过审批阈值', approvalId: 91 },
-      },
-    })
   })
 })

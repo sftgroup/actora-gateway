@@ -27,6 +27,7 @@ import {
   setPlanUsdCents,
   usdCentsToWei,
 } from '../services/plan-usd-prices'
+import { subscriptionQuotePort } from '../shared/contracts'
 import { authorizeOwner, parseListingAgentId, parseListingChain } from './agent-listings'
 
 const router = Router()
@@ -101,6 +102,10 @@ router.get('/:chain/:agentId/plans/:planId/price', async (req: Request, res: Res
       return
     }
     const priceUsdCents = await getPlanUsdCents(ref.chain, ref.agentId, ref.planId)
+    // 稳定币订阅的可付款方式：同一美元价按各资产精度折算（BSC/ETH: USDC + USDT）。
+    // 中心化计划没有链上直转通道，不回 accepts。
+    const accepts =
+      ref.chain === 'central' ? [] : await subscriptionQuotePort().accepts(ref.chain, priceUsdCents)
     res.json({
       chain: ref.chain,
       agentId: ref.agentId,
@@ -111,6 +116,7 @@ router.get('/:chain/:agentId/plans/:planId/price', async (req: Request, res: Res
       priceWei: String(plan.priceWei),
       source: priceUsdCents === null ? 'unpriced' : 'usd',
       maxUsdCents: MAX_USD_CENTS,
+      accepts,
     })
   } catch (err: any) {
     res.status(500).json({ error: err.message })

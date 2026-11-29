@@ -37,9 +37,9 @@ import { config } from '../config'
 import { getPool } from '../lib/db'
 import { CHAINS, normalizeChain, rpcTransport, type ChainKey } from './chain-config'
 import { log } from './chain-data-reader'
-import { getSettlement, type SettlementRecord } from './payment-settlements'
 import { oracleAddressFor } from './reputation-chain'
 import { mirrorSubmission } from './reputation-mirror'
+import { paymentSettlementsPort, type SettlementLike } from '../shared/contracts'
 
 /** Oracle EIP-712 域（与合约 `EIP712("ActoraPaymentSettlement","1")` 逐字一致）。 */
 export const SETTLEMENT_PROOF_DOMAIN_NAME = 'ActoraPaymentSettlement'
@@ -184,7 +184,7 @@ export function settlementProofTypedData(
 export function buildSettlementProof(input: {
   agentId: number
   payer: string
-  settlement: SettlementRecord
+  settlement: SettlementLike
   rail?: string
   taskRef?: string
 }): SettlementProofMessage {
@@ -299,7 +299,7 @@ export function parseSubmitBody(body: unknown): ParsedBody {
   return { chain, agentId, reference, payer, payerSignature: payerSignature as Hex, deadline, amountWei, metadata }
 }
 
-function agentIdFromSettlement(record: SettlementRecord): number | null {
+function agentIdFromSettlement(record: SettlementLike): number | null {
   const raw = (record.metadata as Record<string, unknown> | undefined)?.agentId
   if (typeof raw !== 'number' && typeof raw !== 'string') return null
   const text = String(raw).trim()
@@ -309,7 +309,7 @@ function agentIdFromSettlement(record: SettlementRecord): number | null {
 }
 
 /** 逐字段核对（PC-4 记录 vs 请求）。不一致抛 FIELD_MISMATCH。 */
-function assertFieldsMatch(parsed: ParsedBody, record: SettlementRecord): void {
+function assertFieldsMatch(parsed: ParsedBody, record: SettlementLike): void {
   const mismatches: Record<string, unknown> = {}
 
   if (record.chain !== parsed.chain) mismatches.chain = { expected: parsed.chain, actual: record.chain }
@@ -401,7 +401,9 @@ export async function submitSettlement(body: unknown): Promise<SubmitSettlementR
 
   const parsed = parseSubmitBody(body)
 
-  const record = await getSettlement(parsed.reference)
+  // 端口在使用点取：调用方 routes/reputation-submit.ts 的 catch 对未知错误回 500，
+  // 不把「未绑定」吞成成功；本函数此处的 try 从链上写入才开始，不含本调用。
+  const record = await paymentSettlementsPort().getSettlement(parsed.reference)
   if (!record) {
     throw new ReputationSubmitError(404, 'SETTLEMENT_NOT_FOUND', `settlement "${parsed.reference}" not found`)
   }

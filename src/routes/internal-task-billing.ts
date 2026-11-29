@@ -3,7 +3,7 @@
 // usage here (POST /api/v1/internal/task-billing), covering tasks that complete
 // without any SSE subscriber. Together with the SSE metering path in
 // routes/chat-tasks.ts, every platform-LLM task is counted exactly once
-// (shared idempotent billed-task set in services/task-billing.ts).
+// (shared idempotent billed-task set in platform/services/task-billing.ts).
 //
 // Guarded by the same shared secret the Conversation Service already uses for
 // the orchestrate endpoints (X-Orchestrate-Token) — same trust boundary.
@@ -11,8 +11,8 @@
 import { Router, Request, Response } from 'express'
 import { config } from '../config'
 import { getPool } from '../lib/db'
-import { updateQuota } from '../middleware/rate-limiter'
-import { isTaskBilled, markTaskBilled } from '../services/task-billing'
+import { tokenBillingPort } from '../shared/contracts'
+import { isTaskBilled, markTaskBilled } from '../platform/services/task-billing'
 import { recordUsage } from '../services/usage'
 
 const router = Router()
@@ -82,7 +82,7 @@ router.post('/', async (req: Request, res: Response) => {
     // Best-effort quota meter — a transient Redis outage must not drop the
     // usage detail below nor lose the task forever (it stays claimed).
     try {
-      await updateQuota(tenantId, totalTokens)
+      await tokenBillingPort().billPlatformTokens(tenantId, totalTokens)
     } catch { /* non-critical */ }
     // Background-task usage detail (platform mode) — shared recordUsage mirrors
     // chat.ts so tasks completed without an SSE subscriber still appear in

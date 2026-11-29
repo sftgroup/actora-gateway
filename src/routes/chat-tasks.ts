@@ -6,18 +6,22 @@
 //   GET    /api/v1/tasks/:taskId               — task detail
 //   GET    /api/v1/tasks/:taskId/events        — SSE event stream
 //   DELETE /api/v1/tasks/:taskId               — cancel task
+//
+// P4-2：导出 sessionsRouter / tasksRouter 两个显式子路由，供 actora-u2 在
+//   /api/v1/sessions、/api/v1/tasks 全路径挂载（不再依赖根挂载 + 内部全路径）。
+//   default export 保留原「根挂载」形态，仅用于 U0 过渡期与既有单测。
 
 import { Router, type Request, type Response as ExpressResponse } from 'express'
 import { getConversationProxy } from '../services/conversation-proxy'
-import { authorizeAgentCall } from '../services/agent-authorization'
-import { resolveAccessSubject } from '../services/agent-access'
+import { resolveAccessSubject } from '../shared/access-subject'
 import { resolveTenantKey } from '../services/tenant-keys'
 import { pipeSSEWithUsage } from '../services/sse-usage'
-import { updateQuota } from '../middleware/rate-limiter'
-import { markTaskBilled } from '../services/task-billing'
+import { agentAuthorizationPort, tokenBillingPort } from '../shared/contracts'
+import { markTaskBilled } from '../platform/services/task-billing'
 import { recordUsage } from '../services/usage'
 
-const router = Router()
+const sessionsRouter = Router()
+const tasksRouter = Router()
 
 /**
  * P9 capability gate (2026-08-08): sessions / tasks are gated uniformly by
@@ -39,7 +43,9 @@ function parallelTaskGate(req: Request, res: ExpressResponse, next: () => void):
   next()
 }
 
-router.use(parallelTaskGate)
+// P9 capability gate 对 sessions 与 tasks 两个子路由分别生效（与拆分前等价）。
+sessionsRouter.use(parallelTaskGate)
+tasksRouter.use(parallelTaskGate)
 
 /**
  * Resolve stored BYOK (tenantKeyId) → plaintext key/endpoint/model.
@@ -80,10 +86,12 @@ async function pipeTaskSSE(
   }
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no',
   })
+  // 自控 flushHeaders：首字节立即下发，避免反代/网关等待缓冲把 SSE 压成一次性响应。
+  res.flushHeaders()
 
   let platformTokens = 0
   let promptTokens = 0
@@ -103,7 +111,7 @@ async function pipeTaskSSE(
   })
 
   if (platformTokens > 0 && tenantId && markTaskBilled(taskId)) {
-    updateQuota(tenantId, platformTokens).catch(() => {})
+    tokenBillingPort().billPlatformTokens(tenantId, platformTokens).catch(() => {})
     // Task-path usage detail (platform mode) — shared recordUsage mirrors
     // chat.ts so multi-task conversations show up in /tenant/usage.
     // Fire-and-forget: never blocks the (already-ended) SSE response.
@@ -121,7 +129,7 @@ async function pipeTaskSSE(
 }
 
 // POST /api/v1/sessions — create a session
-router.post('/sessions', async (req: Request, res: ExpressResponse) => {
+sessionsRouter.post('/', async (req: Request, res: ExpressResponse) => {
   try {
     const { sessionId, agentId, title } = req.body || {}
     const endUserId = (req.headers['x-end-user-id'] as string | undefined) || req.body?.endUserId
@@ -132,7 +140,7 @@ router.post('/sessions', async (req: Request, res: ExpressResponse) => {
     // 工单类路径不允许按次付费（allowPay=false）→ 未订阅直接 403。
     if (agentId !== undefined && agentId !== null && agentId !== '') {
       const subject = resolveAccessSubject(req.tenant?.walletAddress || 'unknown', req.tenant?.kind, endUserId)
-      const auth = await authorizeAgentCall(subject, Number(agentId), { allowPay: false })
+      const auth = await agentAuthorizationPort().authorize(subject, Number(agentId), { allowPay: false })
       if (!auth.allowed) {
         return res.status(auth.status ?? 403).json({
           error: auth.reason ?? 'No subscription access to this agent',
@@ -157,7 +165,7 @@ router.post('/sessions', async (req: Request, res: ExpressResponse) => {
 })
 
 // POST /api/v1/sessions/:sessionId/tasks — create a task (executes in background)
-router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressResponse) => {
+sessionsRouter.post('/:sessionId/tasks', async (req: Request, res: ExpressResponse) => {
   try {
     const { sessionId } = req.params
     const { agentId, message, enableMemory, history, prompt, skills, tenantKeyId } = req.body || {}
@@ -177,7 +185,7 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
     let chain: string | undefined
     if (hasAgentId) {
       const subject = resolveAccessSubject(req.tenant?.walletAddress || 'unknown', req.tenant?.kind, endUserId)
-      const auth = await authorizeAgentCall(subject, Number(agentId), { allowPay: false })
+      const auth = await agentAuthorizationPort().authorize(subject, Number(agentId), { allowPay: false })
       chain = auth.chain
       if (!hasInline && !auth.allowed) {
         return res.status(auth.status ?? 403).json({
@@ -198,6 +206,9 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
     // tasks and via the completion callback for background tasks (exact token
     // counts from the done event's usage + llmSource).
     const { key: headerApiKey, endpoint, model } = await resolveStoredKey(req, tenantKeyId)
+    // 平台 LLM 配额不在此处预检：resolver 在 conversation-service 侧确定
+    // llmSource 后才回调 /internal/quota-check（它能看见 tenant_llm_configs
+    // 持久 BYOK key），避免本层盲判误 429。
     const upstream = await getConversationProxy().createTask({
       sessionId,
       tenantAddress: req.tenant?.walletAddress || 'unknown',
@@ -222,7 +233,7 @@ router.post('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespo
 })
 
 // GET /api/v1/sessions/:sessionId/tasks — list tasks
-router.get('/sessions/:sessionId/tasks', async (req: Request, res: ExpressResponse) => {
+sessionsRouter.get('/:sessionId/tasks', async (req: Request, res: ExpressResponse) => {
   try {
     const upstream = await getConversationProxy().listTasks(req.params.sessionId)
     const body = await upstream.json()
@@ -233,7 +244,7 @@ router.get('/sessions/:sessionId/tasks', async (req: Request, res: ExpressRespon
 })
 
 // GET /api/v1/tasks/:taskId — task detail
-router.get('/tasks/:taskId', async (req: Request, res: ExpressResponse) => {
+tasksRouter.get('/:taskId', async (req: Request, res: ExpressResponse) => {
   try {
     const upstream = await getConversationProxy().getTask(req.params.taskId)
     const body = await upstream.json()
@@ -244,7 +255,7 @@ router.get('/tasks/:taskId', async (req: Request, res: ExpressResponse) => {
 })
 
 // GET /api/v1/tasks/:taskId/events — SSE stream (replay + live)
-router.get('/tasks/:taskId/events', async (req: Request, res: ExpressResponse) => {
+tasksRouter.get('/:taskId/events', async (req: Request, res: ExpressResponse) => {
   try {
     const upstream = await getConversationProxy().streamTaskEvents(req.params.taskId)
     await pipeTaskSSE(upstream, res, req.params.taskId, req.tenant?.id)
@@ -256,7 +267,7 @@ router.get('/tasks/:taskId/events', async (req: Request, res: ExpressResponse) =
 })
 
 // DELETE /api/v1/tasks/:taskId — cancel task
-router.delete('/tasks/:taskId', async (req: Request, res: ExpressResponse) => {
+tasksRouter.delete('/:taskId', async (req: Request, res: ExpressResponse) => {
   try {
     const upstream = await getConversationProxy().cancelTask(req.params.taskId)
     const body = await upstream.json()
@@ -266,4 +277,11 @@ router.delete('/tasks/:taskId', async (req: Request, res: ExpressResponse) => {
   }
 })
 
+// 过渡形态：U0 壳仍按根挂载使用（/api/v1/sessions...、/api/v1/tasks...）。
+// actora-u2 组合根改用上方导出的 sessionsRouter / tasksRouter 显式全路径挂载。
+const router = Router()
+router.use('/sessions', sessionsRouter)
+router.use('/tasks', tasksRouter)
+
+export { sessionsRouter, tasksRouter }
 export default router

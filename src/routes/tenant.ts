@@ -7,6 +7,10 @@ import { getPool } from '../lib/db'
 import { encryptApiKey, decryptApiKey } from '../lib/crypto'
 import { generateApiKey, hashApiKey } from '../middleware/auth'
 import { isUuid } from '../services/tenant-keys'
+import { setTenantApiKeyHash } from '../platform/services/tenant-store'
+// P4-1：4 组 G4 读/写（x402 额度、包额度、收款地址登记）随 U1 迁移。
+// 壳层不再 import G4 服务，改为经 U1 内部契约取权威结果并原样透传（契约见 INTERNAL_API §6）。
+import { callU1Tenant } from '../platform/services/u1-internal-client'
 import { config } from '../config'
 import { usdToWei } from '../lib/money'
 
@@ -71,7 +75,7 @@ router.get('/me', async (req: Request, res: Response) => {
     : Promise.resolve({ rows: [] })
   const [planRow, keysRow, usageRow, hostedRow] = await Promise.all([
     planPromise,
-    pool.query(`SELECT id, provider, model, label, endpoint, is_active, last_validated, created_at FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenant!.id]),
+    pool.query(`SELECT id, provider, model, label, endpoint, is_active, is_default, last_validated, created_at FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`, [tenant!.id]),
     pool.query(`SELECT COALESCE(SUM(tokens_total) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours'), 0) as total_tokens,
                        COALESCE(SUM(tool_calls) FILTER (WHERE created_at > NOW() - INTERVAL '24 hours'), 0) as total_tool_calls,
                        COALESCE(SUM(tokens_total) FILTER (WHERE created_at >= date_trunc('month', NOW())), 0) as month_tokens
@@ -94,6 +98,7 @@ router.get('/me', async (req: Request, res: Response) => {
     label: r.label,
     endpoint: r.endpoint,
     is_active: r.is_active,
+    is_default: r.is_default,
     last_validated: r.last_validated,
     created_at: r.created_at,
   }))
@@ -136,6 +141,67 @@ router.get('/me', async (req: Request, res: Response) => {
       plan: planRow.rows[0]?.slug ?? (tenant!.planSlug || 'free'),
     },
   })
+})
+
+/**
+ * P4-1：tenant 侧 G4 读/写跨单元转发。以 req.tenant.id 为主体调用 actora-u1
+ * 的 /internal/v1/tenant/*，把上游状态码与响应体原样透传（返回结构与错误码不变）。
+ * 仅传输失败回 500，与迁移前 DB/服务异常的对外口径一致。
+ */
+async function forwardToU1(
+  req: Request,
+  res: Response,
+  method: 'GET' | 'POST' | 'DELETE',
+  path: string,
+): Promise<void> {
+  try {
+    const body = (req.body ?? {}) as Record<string, unknown>
+    const result = await callU1Tenant(method, path, {
+      tenantId: req.tenant!.id,
+      body: method === 'GET' ? undefined : body,
+    })
+    res.status(result.status).json(result.body)
+  } catch (err) {
+    res.status(500).json({ error: (err as Error).message })
+  }
+}
+
+// GET /api/v1/tenant/x402-quota — 本月 x402 代播结算额度与最近结算
+// P4-1：G4 数据随 U1 迁移，壳层原样透传 /internal/v1/tenant/x402-settlement-quota。
+router.get('/x402-quota', async (req: Request, res: Response) => {
+  await forwardToU1(req, res, 'GET', '/x402-settlement-quota')
+})
+
+// GET /api/v1/tenant/credits — 包额度余额（结算次数 / token 分开）
+router.get('/credits', async (req: Request, res: Response) => {
+  await forwardToU1(req, res, 'GET', '/credits')
+})
+
+// ---------------------------------------------------------------------------
+// x402 收款地址（P4）：把开发者自己的 EVM 地址登记成 Keel approved listing
+// ---------------------------------------------------------------------------
+// P4-1：整组（读取 / 挑战 / 登记 / 撤回）随 G4 迁入 actora-u1，壳层按公共路径
+// 原样转发到 /internal/v1/tenant/x402-payee，状态码与响应体逐项一致。
+// 原有语义：默认免签名直接登记；需要锁定槽位时走「挑战 → 钱包签名 → 提交」加强路径。
+
+// GET /api/v1/tenant/x402/payee — 当前收款地址与登记状态
+router.get('/x402/payee', async (req: Request, res: Response) => {
+  await forwardToU1(req, res, 'GET', '/x402-payee')
+})
+
+// POST /api/v1/tenant/x402/payee/challenge — 取 EIP-712 所有权挑战（10 分钟有效）
+router.post('/x402/payee/challenge', async (req: Request, res: Response) => {
+  await forwardToU1(req, res, 'POST', '/x402-payee/challenge')
+})
+
+// POST /api/v1/tenant/x402/payee — 登记收款地址（默认免签名；可选带签名）
+router.post('/x402/payee', async (req: Request, res: Response) => {
+  await forwardToU1(req, res, 'POST', '/x402-payee')
+})
+
+// DELETE /api/v1/tenant/x402/payee — 撤回收款地址（该 agent 的 x402 停用）
+router.delete('/x402/payee', async (req: Request, res: Response) => {
+  await forwardToU1(req, res, 'DELETE', '/x402-payee')
 })
 
 // GET /api/v1/tenant/endpoints — T7 owner 维度端点健康度聚合
@@ -213,7 +279,7 @@ router.get('/endpoints', async (req: Request, res: Response) => {
 router.get('/keys', async (req: Request, res: Response) => {
   const pool = getPool()
   const result = await pool.query(
-    `SELECT id, provider, model, label, endpoint, is_active, last_validated, created_at FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`,
+    `SELECT id, provider, model, label, endpoint, is_active, is_default, last_validated, created_at FROM tenant_api_keys WHERE tenant_id = $1 ORDER BY created_at DESC`,
     [req.tenant!.id]
   )
   res.json({ keys: result.rows })
@@ -231,10 +297,12 @@ router.post('/keys', async (req: Request, res: Response) => {
   const encrypted = encryptApiKey(api_key, config.masterEncryptionKey)
 
   const pool = getPool()
+  // 第一个 Key 自动成为默认；后续新增不抢占已有默认。
   const result = await pool.query(
-    `INSERT INTO tenant_api_keys (tenant_id, provider, endpoint, api_key, model, label)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING id, provider, model, label, endpoint, is_active, created_at`,
+    `INSERT INTO tenant_api_keys (tenant_id, provider, endpoint, api_key, model, label, is_default)
+     VALUES ($1, $2, $3, $4, $5, $6,
+       NOT EXISTS (SELECT 1 FROM tenant_api_keys WHERE tenant_id = $1 AND is_default = true))
+     RETURNING id, provider, model, label, endpoint, is_active, is_default, created_at`,
     [req.tenant!.id, provider, endpoint, encrypted, model, label || null]
   )
 
@@ -253,14 +321,63 @@ router.delete('/keys/:keyId', async (req: Request, res: Response) => {
     return
   }
   const result = await pool.query(
-    `DELETE FROM tenant_api_keys WHERE id = $1 AND tenant_id = $2 RETURNING id`,
+    `DELETE FROM tenant_api_keys WHERE id = $1 AND tenant_id = $2 RETURNING id, is_default`,
     [keyId, req.tenant!.id]
   )
   if (result.rows.length === 0) {
     res.status(404).json({ error: 'Key not found' })
     return
   }
+  // 删除默认 Key 时自动把最新的 active Key 提升为默认，避免游客调用静默失效。
+  if (result.rows[0].is_default) {
+    await pool.query(
+      `UPDATE tenant_api_keys SET is_default = true
+        WHERE id = (
+          SELECT id FROM tenant_api_keys
+           WHERE tenant_id = $1 AND is_active = true
+           ORDER BY created_at DESC LIMIT 1
+        )`,
+      [req.tenant!.id]
+    )
+  }
   res.json({ deleted: true })
+})
+
+// POST /api/v1/tenant/keys/:keyId/default
+// 指定游客 / x402 调用使用的默认 Key（每租户最多一个）。
+router.post('/keys/:keyId/default', async (req: Request, res: Response) => {
+  const pool = getPool()
+  const keyId = String(req.params.keyId)
+  if (!isUuid(keyId)) {
+    res.status(404).json({ error: 'Key not found' })
+    return
+  }
+
+  const keyRow = await pool.query(
+    `SELECT id, is_active FROM tenant_api_keys WHERE id = $1 AND tenant_id = $2`,
+    [keyId, req.tenant!.id]
+  )
+  if (keyRow.rows.length === 0) {
+    res.status(404).json({ error: 'Key not found' })
+    return
+  }
+  if (!keyRow.rows[0].is_active) {
+    res.status(400).json({ error: 'Only active keys can be set as default' })
+    return
+  }
+
+  const updated = await pool.query(
+    `WITH cleared AS (
+       UPDATE tenant_api_keys SET is_default = false
+        WHERE tenant_id = $1 AND is_default = true AND id <> $2
+     )
+     UPDATE tenant_api_keys SET is_default = true
+      WHERE id = $2 AND tenant_id = $1 AND is_active = true
+      RETURNING id, provider, model, label, endpoint, is_active, is_default, last_validated, created_at`,
+    [req.tenant!.id, keyId]
+  )
+
+  res.json({ key: updated.rows[0] })
 })
 
 // POST /api/v1/tenant/keys/:keyId/validate
@@ -294,10 +411,23 @@ router.post('/keys/:keyId/validate', async (req: Request, res: Response) => {
       )
       res.json({ valid: true, provider: tk.provider, endpoint: tk.endpoint })
     } else {
+      // 校验失败：停用该 Key；若它原本是默认，自动把最新 active Key 提升为默认。
+      const wasDefault = tk.is_default === true
       await pool.query(
-        `UPDATE tenant_api_keys SET is_active = false WHERE id = $1`,
+        `UPDATE tenant_api_keys SET is_active = false, is_default = false WHERE id = $1`,
         [tk.id]
       )
+      if (wasDefault) {
+        await pool.query(
+          `UPDATE tenant_api_keys SET is_default = true
+            WHERE id = (
+              SELECT id FROM tenant_api_keys
+               WHERE tenant_id = $1 AND is_active = true
+               ORDER BY created_at DESC LIMIT 1
+            )`,
+          [req.tenant!.id]
+        )
+      }
       res.json({ valid: false, error: `HTTP ${testRes.status}` })
     }
   } catch (err) {
@@ -313,13 +443,8 @@ router.post('/keys/:keyId/validate', async (req: Request, res: Response) => {
 router.post('/rotate-key', async (req: Request, res: Response) => {
   try {
     const newKey = generateApiKey()
-    const pool = getPool()
-    const result = await pool.query(
-      `UPDATE tenants SET api_key_hash = $1, api_key = NULL, updated_at = NOW()
-       WHERE id = $2 RETURNING id`,
-      [hashApiKey(newKey), req.tenant!.id]
-    )
-    if (result.rows.length === 0) {
+    const result = await setTenantApiKeyHash(req.tenant!.id, hashApiKey(newKey), { touch: true })
+    if (!result) {
       res.status(404).json({ error: 'Tenant not found' })
       return
     }

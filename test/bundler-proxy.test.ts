@@ -13,10 +13,6 @@ vi.mock('../src/config', () => ({
   },
 }))
 
-vi.mock('../src/lib/aa-relay', () => ({
-  isAaChain: (v: unknown) => ['bsc', 'ethereum', 'base'].includes(String(v)),
-}))
-
 import bundlerRouter from '../src/routes/bundler'
 
 function app() {

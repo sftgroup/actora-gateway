@@ -15,22 +15,17 @@ const proxyMock = vi.hoisted(() => ({
   streamTaskEvents: vi.fn(),
 }))
 
-const accessMock = vi.hoisted(() => ({
-  canAccessAgent: vi.fn(async () => true),
-  resolveAgentAccess: vi.fn(async () => ({ chain: 'bsc', granted: true })),
-  filterAccessibleAgents: vi.fn(async (candidates: unknown[]) => candidates),
+vi.mock('../src/services/conversation-proxy', () => ({
+  getConversationProxy: () => proxyMock,
+}))
+
+vi.mock('../src/shared/access-subject', () => ({
   // Mirror the real pure function so the route's subject resolution is exercised
   resolveAccessSubject: (wallet: string, kind?: string, endUserId?: string) =>
     kind === 'partner' && endUserId && /^0x[0-9a-fA-F]{40}$/.test(endUserId)
       ? endUserId.toLowerCase()
       : wallet || 'unknown',
 }))
-
-vi.mock('../src/services/conversation-proxy', () => ({
-  getConversationProxy: () => proxyMock,
-}))
-
-vi.mock('../src/services/agent-access', () => accessMock)
 
 vi.mock('../src/lib/db', () => ({
   getPool: () => ({ query: vi.fn(async () => ({ rows: [{ api_key: 'enc:test', endpoint: null, model: null }] })) }),
@@ -40,7 +35,21 @@ vi.mock('../src/lib/crypto', () => ({
   decryptApiKey: (enc: string) => (enc ? 'decrypted-key' : ''),
 }))
 
+vi.mock('../src/middleware/rate-limiter', () => ({
+  updateQuota: vi.fn(async () => {}),
+  // 配额判定回落 DB 聚合（本测试的 tenant 无 quota 字段 → 不拦截）
+  getRedis: () => null,
+  quotaMonthKey: (id: string) => `quota:month:${id}`,
+}))
+
 import chatTasksRouter from '../src/routes/chat-tasks'
+import { entitlementPort } from '../src/services/entitlements'
+import { freeQuotaPort } from '../src/services/free-quota'
+import { bindAgentAuthorizationPort, bindEntitlementPort, bindFreeQuotaPort } from '../src/shared/contracts'
+
+// 路由层只断言端口契约（authorize 入参 + 状态码映射）；内部付费/403 推导
+// 已由 test/agent-authorization.test.ts 覆盖，此处不复刻。
+const authorizeMock = vi.fn(async () => ({ allowed: true, chain: 'bsc' }))
 
 interface TenantCtx {
   id: string
@@ -66,10 +75,11 @@ const ok = (body: unknown, status = 200) =>
 beforeEach(() => {
   currentTenant = { id: 't1', walletAddress: '0xTenant', allowParallelTasks: undefined, planFeatures: {} }
   for (const fn of Object.values(proxyMock)) fn.mockReset()
-  accessMock.canAccessAgent.mockReset()
-  accessMock.canAccessAgent.mockResolvedValue(true)
-  accessMock.resolveAgentAccess.mockReset()
-  accessMock.resolveAgentAccess.mockResolvedValue({ chain: 'bsc', granted: true })
+  authorizeMock.mockReset()
+  authorizeMock.mockResolvedValue({ allowed: true, chain: 'bsc' })
+  bindAgentAuthorizationPort({ authorize: authorizeMock })
+  bindEntitlementPort(entitlementPort)
+  bindFreeQuotaPort(freeQuotaPort)
 })
 
 // ── P9 capability gate ────────────────────────────────────────────────────
@@ -195,7 +205,7 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-End-User-Id', endUserWallet)
       .send({ agentId: 3 })
     expect(res.status).toBe(201)
-    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith(endUserWallet, 3)
+    expect(authorizeMock).toHaveBeenCalledWith(endUserWallet, 3, { allowPay: false })
   })
 
   it('also accepts the end-user wallet via body endUserId', async () => {
@@ -205,7 +215,7 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-Llm-Api-Key', 'sk-test') // BYOK header — task runs on partner's own key
       .send({ agentId: 2, message: 'hi', endUserId: endUserWallet })
     expect(res.status).toBe(201)
-    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith(endUserWallet, 2)
+    expect(authorizeMock).toHaveBeenCalledWith(endUserWallet, 2, { allowPay: false })
   })
 
   it('falls back to the partner tenant wallet when X-End-User-Id is not a 0x address', async () => {
@@ -215,11 +225,11 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-End-User-Id', 'user-abc') // opaque id — memory isolation only
       .send({ agentId: 3 })
     expect(res.status).toBe(201)
-    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith('partner-smoke-1', 3)
+    expect(authorizeMock).toHaveBeenCalledWith('partner-smoke-1', 3, { allowPay: false })
   })
 
   it('rejects when the proxied end-user has no access → 403 AGENT_ACCESS_DENIED', async () => {
-    accessMock.resolveAgentAccess.mockResolvedValue({ chain: 'bsc', granted: false })
+    authorizeMock.mockResolvedValue({ allowed: false, chain: 'bsc' })
     const res = await request(app)
       .post('/api/v1/sessions')
       .set('X-End-User-Id', endUserWallet)
@@ -237,7 +247,7 @@ describe('B-end end-user subscription proxy (X-End-User-Id: 0x wallet)', () => {
       .set('X-End-User-Id', endUserWallet)
       .send({ agentId: 3 })
     expect(res.status).toBe(201)
-    expect(accessMock.resolveAgentAccess).toHaveBeenCalledWith(endUserWallet, 3)
+    expect(authorizeMock).toHaveBeenCalledWith(endUserWallet, 3, { allowPay: false })
   })
 })
 

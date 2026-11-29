@@ -24,6 +24,7 @@ import type { AgentSummary, ActoraChainEvent, ActoraEventType, PlanDetail, Subsc
 import { CHAINS, rpcTransport, isCanonicalIdentity } from './chain-config'
 import type { ChainInfo, ChainKey } from './chain-config'
 import { ZERO_ADDRESS } from '../lib/constants'
+import { getSharedBlockNumber } from './block-head-cache'
 
 export type { ChainKey }
 
@@ -100,7 +101,8 @@ export class ChainDataReader {
 
   /** Current block number of a chain. */
   async getBlockNumber(chain: ChainKey): Promise<number> {
-    const bn = Number(await this.getPublicClient(chain).getBlockNumber())
+    // 走跨进程共享缓存（Redis），避免各单元重复请求 eth_blockNumber。
+    const bn = await getSharedBlockNumber(chain, async () => Number(await this.getPublicClient(chain).getBlockNumber()))
     log.info(`getBlockNumber(chain=${chain}) → ${bn}`)
     return bn
   }
@@ -204,6 +206,20 @@ export class ChainDataReader {
     return ok
   }
 
+  /**
+   * On-chain tokenURI for one agent.
+   * 与 listAgents 不同：canonical 链上 agentId 远大于白名单规模，listAgents 会按白名单
+   * 过滤 → 自发布 Agent 会被漏掉（tokenURI 读成 null）。这里直接读 NFT。
+   */
+  async getTokenURI(chain: ChainKey, agentId: number): Promise<string | null> {
+    try {
+      return await this.getRegistry(chain).tokenURI(agentId)
+    } catch (err) {
+      log.warn(`getTokenURI(chain=${chain}, agentId=${agentId}) failed: ${(err as Error).message}`)
+      return null
+    }
+  }
+
   /** All agent IDs owned by an address. */
   async getAgentsByOwner(chain: ChainKey, owner: Address): Promise<number[]> {
     const ids = await this.getRegistry(chain).getAgentsByOwner(owner)
@@ -287,6 +303,21 @@ export class ChainDataReader {
 
     log.info(`platformFeesCollected(chain=${chain}, token=${token}) → ${fees}`)
     return fees
+  }
+
+  /** 原生币余额（归集 worker / settler 水位检查）。 */
+  async getNativeBalance(chain: ChainKey, owner: string): Promise<bigint> {
+    return this.getPublicClient(chain).getBalance({ address: owner as Address })
+  }
+
+  /** ERC-20 余额（归集 worker / 存款对账脚本）。 */
+  async getErc20Balance(chain: ChainKey, token: string, owner: string): Promise<bigint> {
+    return await this.getPublicClient(chain).readContract({
+      address: token as Address,
+      abi: ERC20_BALANCE_ABI,
+      functionName: 'balanceOf',
+      args: [owner as Address],
+    }) as bigint
   }
 
   // ── Event stream ────────────────────────────────────────────────────────

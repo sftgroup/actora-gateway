@@ -2,7 +2,7 @@
 // Actora Gateway — Unified subscription access (chain OR fiat/x402)
 // ---------------------------------------------------------------------------
 // Subscription gateways sit on three rails:
-//   1. on-chain  — SubscriptionManager (native / ERC20, escrow)
+//   1. on-chain  — SubscriptionManager v3 (native / whitelisted ERC-20, no escrow)
 //   2. fiat      — Stripe billing mirrored into fiat_subscriptions (provider='stripe')
 //   3. x402      — period payment verified into fiat_subscriptions (provider='x402')
 // This helper is the single access check used by gateways (chain API, MCP tools).
@@ -10,11 +10,10 @@
 // default composer (accessComposer) — "off-chain fiat/x402 first, then on-chain".
 // ---------------------------------------------------------------------------
 
-import type { ChainKey as PaymentsChainKey } from '@keelcodes/payments'
 import type { ChainKey } from './chain-config'
-import { paymentsService } from './payments'
-import { accessComposer } from './payments-bridge'
 import { log } from './chain-data-reader'
+import { paymentAccessPort } from '../shared/contracts'
+import type { SubscriptionAccessPort } from '../shared/contracts'
 
 /**
  * Whether a wallet currently has subscription access to an agent.
@@ -61,12 +60,7 @@ export async function hasSubscriptionAccess(
 
   const task = (async () => {
     try {
-      // 引擎类型仅声明 内部测试链/sepolia；运行时 on-chain 兜底经 chain-config
-      // 读取（支持 bsc），故此处做类型收窄——bsc 订阅访问会正确读 BSC 合约。
-      const ok = await paymentsService.resolveAccess(subscriber, agentId, {
-        chain: chain as PaymentsChainKey,
-        composer: accessComposer(chain),
-      })
+      const ok = await paymentAccessPort().resolveAccess(subscriber, agentId, chain)
       remember(key, ok)
       return ok
     } catch (err) {
@@ -81,3 +75,7 @@ export async function hasSubscriptionAccess(
   accessInflight.set(key, task)
   return task
 }
+
+// ── P3-3b 序1：端口实现对象（仅供组合根装配） ─────────────────────────────
+// chain 缺省（?? 'bsc' 语义）与 30s/5s 缓存、in-flight 去重全留在实现侧。
+export const subscriptionAccessPort: SubscriptionAccessPort = { hasSubscriptionAccess }

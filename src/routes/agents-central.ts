@@ -22,6 +22,7 @@ import { Router, Request, Response } from 'express'
 import { getPool } from '../lib/db'
 import { config } from '../config'
 import { syncAgentSpecFromAgent } from '../services/agent-spec'
+import { insertCentralAgent, updateCentralAgent, deactivateCentralAgent } from '../domains/identity-market/services/agent-store'
 import { isValidUsdCents, MAX_USD_CENTS, setPlanUsdCents, usdCentsToWei } from '../services/plan-usd-prices'
 
 const router = Router()
@@ -180,14 +181,15 @@ router.post('/', async (req: Request, res: Response) => {
     // chain 必须显式写 'central'：035 起 central_plans 外键为 (chain, agent_id)
     // 且其 chain 默认 'central'；若此处落库成 agents.chain 的默认值（'bsc'），
     // 紧随其后的 central_plans INSERT 必因复合外键指向不存在的行而失败。
-    const { rows } = await getPool().query(
-      `INSERT INTO agents (chain, id, owner, name, description, tags, capabilities, skills, category, is_active, source, agent_created_at, created_at, updated_at)
-       VALUES ('central', -NEXTVAL('agents_id_seq'), $1, $2, $3, $4, $5, $6, $7, true, 'central',
-               EXTRACT(EPOCH FROM NOW())::bigint, NOW(), NOW())
-       RETURNING id, owner, name, description, tags, capabilities, skills, category, is_active, source, created_at`,
-      [tenant.walletAddress, input.name, input.description ?? '', input.tags ?? [], input.capabilities ?? [], input.skills ?? [], input.category ?? 'other']
-    )
-    const agent = rows[0]
+    const agent = await insertCentralAgent({
+      owner: tenant.walletAddress,
+      name: input.name,
+      description: input.description ?? '',
+      tags: input.tags ?? [],
+      capabilities: input.capabilities ?? [],
+      skills: input.skills ?? [],
+      category: input.category ?? 'other',
+    })
     // 默认提供一个周期订阅计划，作者可在管理页调整/停用。
     if (agent) {
       await getPool().query(
@@ -274,31 +276,18 @@ router.patch('/:id', async (req: Request, res: Response) => {
     const isActive = req.body?.isActive === undefined ? null : Boolean(req.body.isActive)
 
     // PATCH 语义：仅更新已提供的字段，未提供的保持原值。
-    const set: string[] = []
-    const params: unknown[] = [agentId]
-    const add = (col: string, value: unknown) => {
-      params.push(value)
-      set.push(`${col} = $${params.length}`)
-    }
-    if (input.name !== undefined) add('name', input.name)
-    if (input.description !== undefined) add('description', input.description)
-    if (input.tags !== undefined) add('tags', input.tags)
-    if (input.capabilities !== undefined) add('capabilities', input.capabilities)
-    if (input.skills !== undefined) add('skills', input.skills)
-    if (input.category !== undefined) add('category', input.category)
-    if (isActive !== null) add('is_active', isActive)
-    set.push('updated_at = NOW()')
-
-    const { rows } = await getPool().query(
-      `UPDATE agents
-       SET ${set.join(', ')}
-       WHERE id = $1
-       RETURNING id, owner, name, description, tags, capabilities, skills, category, is_active, source, created_at`,
-      params
-    )
+    const agent = await updateCentralAgent(agentId, {
+      name: input.name,
+      description: input.description,
+      tags: input.tags,
+      capabilities: input.capabilities,
+      skills: input.skills,
+      category: input.category,
+      isActive: isActive === null ? undefined : isActive,
+    })
     // 064：描述变更后同步 AgentSpec 快照（origin='declared' 的不被覆盖）。
     await syncAgentSpecFromAgent('central', agentId, req.tenant!.walletAddress)
-    res.json({ agent: rows[0] })
+    res.json({ agent })
   } catch (err: any) {
     res.status(500).json({ error: err.message })
   }
@@ -309,10 +298,7 @@ router.delete('/:id', async (req: Request, res: Response) => {
   try {
     const agentId = Number(req.params.id)
     if (!(await ensureOwnCentralAgent(req, res, agentId))) return
-    await getPool().query(
-      `UPDATE agents SET is_active = false, updated_at = NOW() WHERE id = $1`,
-      [agentId]
-    )
+    await deactivateCentralAgent(agentId)
     res.json({ success: true })
   } catch (err: any) {
     res.status(500).json({ error: err.message })

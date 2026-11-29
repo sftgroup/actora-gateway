@@ -8,8 +8,20 @@ import crypto from 'crypto'
 import { Request, Response, NextFunction } from 'express'
 import { ethers } from 'ethers'
 import jwt from 'jsonwebtoken'
+import {
+  AUTH_MESSAGE_VERSION,
+  AUTH_VERSION_HEADER,
+  buildLegacyAuthMessage,
+  buildSiweMessage,
+  validateSiweMessage,
+} from '@actora/sdk/auth'
 import { config } from '../config'
 import { getPool } from '../lib/db'
+import {
+  createPartnerTenantWithApiKey,
+  createUserTenantWithApiKey,
+  setTenantApiKeyHash,
+} from '../platform/services/tenant-store'
 import { getRedis } from './rate-limiter'
 
 export interface TenantContext {
@@ -19,7 +31,7 @@ export interface TenantContext {
   planSlug: string
   quotaDaily: number
   quotaUsed: number
-  /** 自然月 token 配额，来自 plans.quota_monthly（0 = 不限） */
+  /** 自然月 token 配额，来自 plans.quota_monthly（恒为正数，0 不再表示不限） */
   quotaMonthly: number
   /** 托管 Agent 数量上限，来自 plans.max_agents（0 = 未订阅，代码侧按 Free 档兜底） */
   maxAgents: number
@@ -46,6 +58,10 @@ interface Challenge {
   address: string
   timestamp: number
   nonce: string
+  /** SIWE-lite（v2）挑战：域 / 来源 / 签发时间；旧格式挑战无这些字段。 */
+  domain?: string
+  uri?: string
+  issuedAt?: string
 }
 
 // Challenge TTL in seconds (matches the 5-minute window)
@@ -61,6 +77,20 @@ export function hashApiKey(apiKey: string): string {
 
 export function generateApiKey(): string {
   return 'actora_' + crypto.randomBytes(16).toString('hex')
+}
+
+/**
+ * 统一会话令牌签发入口。
+ * 钱包登录与 OAuth 授权服务器共用同一函数：OAuth 通过 extraClaims 叠加
+ * `aud` / `scope` / `jti`，缺省时不加任何声明，行为与原有 jwt.sign 完全一致。
+ * 校验侧（authMiddleware）只读 tenantId，因此新增声明对老链路无影响。
+ */
+export function signSessionToken(
+  payload: { tenantId: string; walletAddress: string },
+  ttlSec: number = config.sessionTtlSec,
+  extraClaims: Record<string, unknown> = {}
+): string {
+  return jwt.sign({ ...payload, ...extraClaims }, config.jwtSecret, { expiresIn: ttlSec })
 }
 
 // ── Shared tenant loading (single source of truth for SQL + row mapping) ──
@@ -142,6 +172,40 @@ async function deleteChallenge(address: string): Promise<void> {
   }
 }
 
+/** 归一化请求来源：显式 ?origin= > Origin 头 > 服务端兜底（旧客户端不传）。 */
+function resolveRequestOrigin(req: Request): { origin: string; domain: string } | null {
+  const provided = typeof req.query.origin === 'string'
+    ? req.query.origin
+    : (typeof req.headers.origin === 'string' ? req.headers.origin : undefined)
+  const candidate = provided || config.siweFallbackOrigin
+  if (!candidate) return null
+  try {
+    const url = new URL(candidate)
+    return { origin: `${url.protocol}//${url.host}`, domain: url.host }
+  } catch {
+    return null
+  }
+}
+
+/** 允许的站点来源（未配置 = 开发环境，跳过白名单）。 */
+function isAllowedOrigin(origin: string): boolean {
+  const allowed = config.siweOrigins ?? []
+  return allowed.length === 0 || allowed.includes(origin)
+}
+
+/** 由允许来源派生 SIWE 域白名单（EIP-4361 的 domain = URI 主机）。 */
+function allowedSiweDomains(): string[] {
+  return (config.siweOrigins ?? [])
+    .map((origin) => {
+      try {
+        return new URL(origin).host
+      } catch {
+        return ''
+      }
+    })
+    .filter(Boolean)
+}
+
 export async function getChallenge(req: Request, res: Response): Promise<void> {
   const address = (req.query.address as string || '').toLowerCase()
   if (!address) {
@@ -149,17 +213,55 @@ export async function getChallenge(req: Request, res: Response): Promise<void> {
     return
   }
 
+  // 客户端显式声明的来源必须在白名单内；未声明时用服务端兜底来源（旧客户端）。
+  const declared = typeof req.query.origin === 'string' ? req.query.origin : undefined
+  const origin = resolveRequestOrigin(req)
+  if (!origin) {
+    res.status(400).json({ error: 'Missing or invalid origin' })
+    return
+  }
+  if (declared && !isAllowedOrigin(origin.origin)) {
+    res.status(400).json({ error: 'Origin not allowed' })
+    return
+  }
+
   const timestamp = Math.floor(Date.now() / 1000)
   const nonce = crypto.randomBytes(16).toString('hex')
-  const message = `actora:auth:${timestamp}:${nonce}`
+  const issuedAt = new Date().toISOString()
+  // 旧格式（兼容期）：老客户端仍旧签这个字段
+  const challenge = buildLegacyAuthMessage(timestamp, nonce)
+  // 新格式：SIWE-lite，客户端在请求头带 X-Auth-Version: 2
+  const message = buildSiweMessage({
+    domain: origin.domain,
+    address,
+    uri: origin.origin,
+    nonce,
+    issuedAt,
+  })
 
-  await saveChallenge(address, { address, timestamp, nonce })
+  await saveChallenge(address, {
+    address,
+    timestamp,
+    nonce,
+    domain: origin.domain,
+    uri: origin.origin,
+    issuedAt,
+  })
 
-  res.json({ challenge: message, timestamp, nonce })
+  res.json({
+    challenge,
+    message,
+    version: AUTH_MESSAGE_VERSION,
+    domain: origin.domain,
+    uri: origin.origin,
+    issued_at: issuedAt,
+    timestamp,
+    nonce,
+  })
 }
 
 export async function verifyChallenge(req: Request, res: Response): Promise<void> {
-  const { wallet_address, signature, timestamp, nonce, intent } = req.body
+  const { wallet_address, signature, nonce, intent } = req.body
   // R19.1: intent='partner' provisions a B-end tenant (kind='partner') on first
   // sign-in. Registered users (C-end) omit intent. Existing tenants keep their
   // original kind regardless of intent — one wallet maps to one tenant (T3).
@@ -178,10 +280,28 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     return
   }
 
-  // 使用服务端保存的 challenge timestamp（权威值）重建 message —— 不信任客户端
-  // 传入的 timestamp（前端若用自身 Date.now()/1000，跨秒时会重建出 +1 的 message，
-  // 导致签名校验失败 401 "Signature does not match wallet address"）。
-  const expectedMessage = `actora:auth:${challenge.timestamp}:${challenge.nonce}`
+  // 协议版本由客户端请求头声明：2 = SIWE-lite，缺省按旧格式验签（兼容期）。
+  const wantsSiwe = String(req.headers[AUTH_VERSION_HEADER.toLowerCase()] ?? '') === String(AUTH_MESSAGE_VERSION)
+  // 使用服务端保存的挑战参数（权威值）重建 message —— 不信任客户端传入的
+  // timestamp：前端若用自身 Date.now()/1000，跨秒时会重建出不同 message 导致 401。
+  let expectedMessage: string
+  if (wantsSiwe && challenge.issuedAt && challenge.domain && challenge.uri) {
+    expectedMessage = buildSiweMessage({
+      domain: challenge.domain,
+      address,
+      uri: challenge.uri,
+      nonce: challenge.nonce,
+      issuedAt: challenge.issuedAt,
+    })
+    // 纵深防御：域白名单 / 同源 / ±5 分钟时效
+    const invalid = validateSiweMessage(expectedMessage, { allowedDomains: allowedSiweDomains() })
+    if (invalid) {
+      res.status(401).json({ error: invalid })
+      return
+    }
+  } else {
+    expectedMessage = buildLegacyAuthMessage(challenge.timestamp, challenge.nonce)
+  }
   let recovered: string
   try {
     recovered = ethers.verifyMessage(expectedMessage, signature).toLowerCase()
@@ -213,10 +333,7 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     // Hashed-key tenants (api_key NULL, api_key_hash set) never receive a key again.
     if (!row.api_key && !row.api_key_hash) {
       apiKey = generateApiKey()
-      await pool.query(
-        `UPDATE tenants SET api_key_hash = $1, api_key = NULL WHERE id = $2`,
-        [hashApiKey(apiKey), row.id]
-      )
+      await setTenantApiKeyHash(row.id, hashApiKey(apiKey))
       isNew = true
     } else {
       apiKey = row.api_key || null
@@ -224,30 +341,38 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     tenant = rowToTenant(row)
     ;(tenant as any).apiKey = apiKey
   } else if (wantPartner) {
-    // R19.1 B-end self-service: no free plan (D10/T3) — plan_id NULL, quota 0.
-    // Platform LLM stays unusable until the tenant subscribes (R19.3).
+    // R19.1 B-end self-service: no dedicated partner tier — inherit the Free
+    // plan so every tenant carries a positive quota (0 is never "unlimited").
+    // Subscribing later overwrites plan_id / quota via applyPlanToTenant.
+    const freePlan = await pool.query(
+      `SELECT id, features, quota_daily, quota_monthly, max_agents FROM plans WHERE slug = 'free' LIMIT 1`
+    )
+    const planId = freePlan.rows[0]?.id || null
+    const freeQuotaDaily = Number(freePlan.rows[0]?.quota_daily ?? 5000)
+    const freeQuotaMonthly = Number(freePlan.rows[0]?.quota_monthly ?? 150000)
+    const freeMaxAgents = Number(freePlan.rows[0]?.max_agents ?? 1)
     apiKey = generateApiKey()
-    const inserted = await pool.query(
-      `INSERT INTO tenants (wallet_address, kind, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key_hash)
-       VALUES ($1, 'partner', NULL, 0, 5, 1, $2)
-       RETURNING id`,
-      [address, hashApiKey(apiKey)]
+    const inserted = await createPartnerTenantWithApiKey(
+      address,
+      planId,
+      freeQuotaDaily,
+      hashApiKey(apiKey)
     )
     tenant = {
-      id: inserted.rows[0].id,
+      id: inserted.id,
       walletAddress: address,
-      planId: '',
-      planSlug: '',
-      quotaDaily: 0,
+      planId: planId || '',
+      planSlug: 'free',
+      quotaDaily: freeQuotaDaily,
       quotaUsed: 0,
-      quotaMonthly: 0,
-      maxAgents: 0,
+      quotaMonthly: freeQuotaMonthly,
+      maxAgents: freeMaxAgents,
       rateLimitRpm: 5,
       maxConcurrent: 1,
       status: 'active',
       kind: 'partner',
       allowParallelTasks: null,
-      planFeatures: null,
+      planFeatures: freePlan.rows[0]?.features ?? null,
     }
     ;(tenant as any).apiKey = apiKey
     isNew = true
@@ -261,14 +386,14 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     const freeMaxAgents = freePlan.rows[0]?.max_agents ?? 1
     apiKey = generateApiKey()
 
-    const inserted = await pool.query(
-      `INSERT INTO tenants (wallet_address, kind, plan_id, quota_daily, rate_limit_rpm, max_concurrent, api_key_hash)
-       VALUES ($1, 'user', $2, $4, 5, 1, $3)
-       RETURNING id`,
-      [address, planId, hashApiKey(apiKey), freeQuotaDaily]
+    const inserted = await createUserTenantWithApiKey(
+      address,
+      planId,
+      freeQuotaDaily,
+      hashApiKey(apiKey)
     )
     tenant = {
-      id: inserted.rows[0].id,
+      id: inserted.id,
       walletAddress: address,
       planId: planId || '',
       planSlug: 'free',
@@ -288,11 +413,7 @@ export async function verifyChallenge(req: Request, res: Response): Promise<void
     isNew = true
   }
 
-  const token = jwt.sign(
-    { tenantId: tenant.id, walletAddress: tenant.walletAddress },
-    config.jwtSecret,
-    { expiresIn: config.sessionTtlSec }
-  )
+  const token = signSessionToken({ tenantId: tenant.id, walletAddress: tenant.walletAddress })
 
   res.json({
     access_token: token,
@@ -368,6 +489,36 @@ export async function getApiKey(req: Request, res: Response): Promise<void> {
 
 // ── X-Api-Key authentication (alternative to JWT) ──────────────────────
 
+/**
+ * 解析 API Key → 租户。
+ * 先匹配租户主 Key（新 Key 存 hash，存量回退明文），再匹配无钱包用户
+ * 领取时签发的 `tenant_access_keys`（可多把、可单独撤销）。
+ */
+async function lookupApiKey(apiKey: string): Promise<TenantContext | null> {
+  // R19.1: match the SHA-256 digest first (new keys), fall back to the legacy
+  // plaintext column (pre-migration tenants).
+  const direct = await queryTenant('t.api_key_hash = $1 OR t.api_key = $2', [hashApiKey(apiKey), apiKey])
+  if (direct) return rowToTenant(direct)
+
+  const { rows } = await getPool().query(
+    `SELECT t.id
+       FROM tenants t
+       JOIN tenant_access_keys k ON k.tenant_id = t.id
+      WHERE k.key_hash = $1 AND k.revoked_at IS NULL
+      LIMIT 1`,
+    [hashApiKey(apiKey)]
+  )
+  if (rows.length === 0) return null
+  const row = await queryTenant('t.id = $1', [rows[0].id])
+  return row ? rowToTenant(row) : null
+}
+
+/** 供 MCP 等非中间件入口复用：无效/不存在返回 null。 */
+export async function resolveTenantByApiKey(apiKey: string): Promise<TenantContext | null> {
+  if (!apiKey) return null
+  return lookupApiKey(apiKey)
+}
+
 export function apiKeyAuth(req: Request, res: Response, next: NextFunction): void {
   const apiKey = req.headers['x-api-key'] as string
   if (!apiKey) {
@@ -376,19 +527,17 @@ export function apiKeyAuth(req: Request, res: Response, next: NextFunction): voi
     return
   }
 
-  // R19.1: match the SHA-256 digest first (new keys), fall back to the legacy
-  // plaintext column (pre-migration tenants).
-  queryTenant('t.api_key_hash = $1 OR t.api_key = $2', [hashApiKey(apiKey), apiKey])
-    .then(row => {
-      if (!row) {
+  lookupApiKey(apiKey)
+    .then(tenant => {
+      if (!tenant) {
         res.status(401).json({ error: 'Invalid API key' })
         return
       }
-      if (row.status === 'suspended') {
+      if (tenant.status === 'suspended') {
         res.status(403).json({ error: 'Account suspended' })
         return
       }
-      req.tenant = rowToTenant(row)
+      req.tenant = tenant
       next()
     })
     .catch(err => {

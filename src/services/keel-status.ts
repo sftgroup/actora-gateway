@@ -11,7 +11,12 @@
 // ---------------------------------------------------------------------------
 
 import { config } from '../config'
+import { isPrimaryInstance } from '../lib/instance'
 import { rpcUrlFor } from './chain-config'
+import { sendAlert } from './alert-channel'
+
+/** 水位类告警去重窗口（同一链同一类型 15 分钟一次）。 */
+const ALERT_DEDUPE_MS = 15 * 60_000
 
 interface KeelEndpoint {
   key: string
@@ -65,11 +70,33 @@ export function getKeelStatusSnapshot(): KeelStatusSnapshot | null {
   return snapshot
 }
 
-/** Keel status 端点（由 CHAIN_RPC_URL 推导；非 Keel 入口返回 null）。 */
+/**
+ * 由 RPC 入口推导 Keel 池状态地址：
+ *   · 旧 B 端入口：`/v1/wallet/chain/rpc/<chain>` → `/v1/wallet/chain/status`
+ *   · 独立 HA 入口：`/v1/jsonrpc/<chain>` → `/v1/wallet/chain/status`
+ * `KEEL_STATUS_URL` 可显式覆盖（例如专线 / 代理）。
+ */
+export function deriveKeelStatusUrl(base: string, override = ''): string | null {
+  const explicit = override.trim()
+  if (explicit) return explicit
+  if (!base) return null
+  if (base.includes('/wallet/chain/rpc/')) {
+    return base.replace(/\/wallet\/chain\/rpc\/[^/]+$/, '/wallet/chain/status')
+  }
+  try {
+    const url = new URL(base)
+    if (url.hostname === 'rpc.keel.codes' && url.pathname.startsWith('/v1/jsonrpc/')) {
+      return `${url.origin}/v1/wallet/chain/status`
+    }
+  } catch {
+    // 非合法 URL：交由调用方按「未知入口」处理
+  }
+  return null
+}
+
+/** Keel status 端点（显式覆盖优先，否则由 CHAIN_RPC_URL 推导）。 */
 function statusUrl(): string | null {
-  const base = rpcUrlFor('bsc')
-  if (!base.includes('/wallet/chain/rpc/')) return null
-  return base.replace(/\/wallet\/chain\/rpc\/[^/]+$/, '/wallet/chain/status')
+  return deriveKeelStatusUrl(rpcUrlFor('bsc'), config.keelStatusUrl)
 }
 
 function walletKey(): string {
@@ -138,12 +165,48 @@ async function poll(url: string, key: string): Promise<void> {
       } else {
         console.log(line)
       }
+
+      // 仅主实例推送告警：每个 worker 都会轮询 /health 快照，但通道只应响一次。
+      if (isPrimaryInstance()) {
+        const emit = (type: string, payload: Record<string, unknown>) =>
+          void sendAlert(type, payload, {
+            dedupeKey: `${type}:${name}`,
+            dedupeMs: ALERT_DEDUPE_MS,
+          })
+        if (newExhausted > 0) {
+          emit('platform.keel_rpm_exhausted', {
+            chain: name,
+            newExhausted,
+            rpmExhausted: summary.rpmExhausted,
+          })
+        }
+        if (newRejected > 0) {
+          emit('platform.keel_getlogs_rejected', {
+            chain: name,
+            newRejected,
+            getLogsRejected: summary.getLogsRejected,
+          })
+        }
+        if (summary.active === 0) {
+          emit('platform.keel_chain_down', { chain: name, total: summary.total })
+        }
+        if ((summary.peak?.pct ?? 0) >= 0.9) {
+          emit('platform.keel_rpm_high', { chain: name, peak: summary.peak })
+        }
+      }
     }
     snapshot = { fetchedAt: new Date().toISOString(), ok: true, chains }
   } catch (err) {
     const message = (err as Error).message
     snapshot = { fetchedAt: new Date().toISOString(), ok: false, error: message }
     console.warn(`[keel-status] fetch failed: ${message}`)
+    if (isPrimaryInstance()) {
+      void sendAlert(
+        'platform.keel_status_failed',
+        { error: message },
+        { dedupeKey: 'platform.keel_status_failed', dedupeMs: ALERT_DEDUPE_MS },
+      )
+    }
   }
 }
 
@@ -159,7 +222,7 @@ export function startKeelStatusMonitor(): NodeJS.Timeout | null {
 
   const url = statusUrl()
   if (!url) {
-    console.log('[keel-status] CHAIN_RPC_URL is not Keel chain-rpc; monitor disabled')
+    console.log('[keel-status] CHAIN_RPC_URL is not Keel chain-rpc; monitor disabled (set KEEL_STATUS_URL to override)')
     return null
   }
   const key = walletKey()

@@ -15,7 +15,7 @@ vi.mock('../src/services/payments', () => ({ paymentsService: {} }))
 vi.mock('../src/services/payments-bridge', () => ({
   paymentsBridge: { buyTenantPlan: buyTenantPlanMock },
 }))
-vi.mock('../src/services/payments-a2a-period', () => ({ a2aPeriodService: {} }))
+vi.mock('../src/services/payments-a2a', () => ({ a2aService: {} }))
 vi.mock('../src/services/x402', () => ({ verifyAndCredit: vi.fn(), x402Available: () => false }))
 vi.mock('../src/services/stripe', () => ({ createCheckoutSession: vi.fn(), stripeConfigured: () => false }))
 

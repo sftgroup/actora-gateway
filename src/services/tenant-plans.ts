@@ -11,22 +11,18 @@
 //   · POST /api/v1/admin/plan-requests/:id/decide —— 链下开通审批通过
 //   · PATCH /api/v1/admin/tenants/:id —— 后台手工改档
 //   · PATCH /api/v1/admin/integrations/:id —— 合作方改档
+//
+// 实际写表收敛在 platform/services/tenant-store.ts（tenants 唯一写入口）。
 // ---------------------------------------------------------------------------
 
 import { getPool } from '../lib/db'
+import {
+  applyPlanToTenantRecord,
+  type AppliedPlan,
+  type SqlExecutor,
+} from '../platform/services/tenant-store'
 
-/** pg Pool / PoolClient 的最小公共接口，允许在事务里复用同一个 client。 */
-export interface SqlExecutor {
-  query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>
-}
-
-export interface AppliedPlan {
-  tenantId: string
-  planSlug: string
-  quotaDaily: string
-  rateLimitRpm: number
-  maxConcurrent: number
-}
+export type { AppliedPlan, SqlExecutor }
 
 /**
  * 把套餐写到租户上（plan_id + 三项限额）。
@@ -38,30 +34,7 @@ export async function applyPlanToTenant(
   planId: string,
   opts: { resetQuota?: boolean; executor?: SqlExecutor } = {},
 ): Promise<AppliedPlan | null> {
-  const exec = opts.executor ?? getPool()
-  const { rows } = await exec.query(
-    `UPDATE tenants t
-        SET plan_id = p.id,
-            quota_daily = p.quota_daily,
-            rate_limit_rpm = p.rate_limit_rpm,
-            max_concurrent = p.max_concurrent,
-            quota_used = CASE WHEN $3::boolean THEN 0 ELSE t.quota_used END,
-            updated_at = NOW()
-       FROM plans p
-      WHERE t.id = $1 AND p.id = $2 AND p.is_active = true
-      RETURNING t.id AS tenant_id, p.slug AS plan_slug, p.quota_daily,
-                p.rate_limit_rpm, p.max_concurrent`,
-    [tenantId, planId, Boolean(opts.resetQuota)],
-  )
-  const row = rows[0]
-  if (!row) return null
-  return {
-    tenantId: String(row.tenant_id),
-    planSlug: String(row.plan_slug),
-    quotaDaily: String(row.quota_daily),
-    rateLimitRpm: Number(row.rate_limit_rpm),
-    maxConcurrent: Number(row.max_concurrent),
-  }
+  return applyPlanToTenantRecord(tenantId, planId, opts)
 }
 
 /** 按钱包地址解析租户 id（支付回调只带 subscriber 钱包）。 */

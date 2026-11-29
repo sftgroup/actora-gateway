@@ -55,7 +55,9 @@ const MCP_TOOLS: MCPTool[] = [
   },
   {
     name: 'actora_identity_total_count',
-    description: 'Total number of agents registered.',
+    description:
+      'Total number of agents registered. On canonical registries this is the platform-indexed whitelist size ' +
+      '(`scope: "whitelist"`), not the chain-wide total; other registries return `scope: "registry"`.',
     inputSchema: { type: 'object', properties: { ...commonArgs() } },
   },
   {
@@ -90,7 +92,7 @@ const MCP_TOOLS: MCPTool[] = [
   },
   {
     name: 'actora_subscription_detail',
-    description: 'Full subscription detail including trial info, escrow status.',
+    description: 'Full subscription detail including trial info, plan, usage and billing dates.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), subscriptionId: { type: 'integer', description: 'Subscription ID' } }, required: ['subscriptionId'] },
   },
   {
@@ -100,10 +102,13 @@ const MCP_TOOLS: MCPTool[] = [
   },
   {
     name: 'actora_subscription_subscribe',
-    description: 'Subscribe to a plan. WRITE operation.',
+    description:
+      'Get the browser link to subscribe to a plan. The on-chain subscription is signed by the ' +
+      'subscriber wallet in the browser — this tool moves no funds and does not subscribe by itself, ' +
+      'so never report it as completed. Open authorizeUrl, then verify with actora_subscription_my_list.',
     inputSchema: {
       type: 'object',
-      properties: { ...commonArgs(), planId: { type: 'integer', description: 'Plan ID' }, valueWei: { type: 'string', description: 'ETH in wei' } },
+      properties: { ...commonArgs(), planId: { type: 'integer', description: 'Plan ID' } },
       required: ['planId'],
     },
   },
@@ -257,6 +262,34 @@ const MCP_TOOLS: MCPTool[] = [
     name: 'actora_a2a_agent_card',
     description: 'Get agent A2A card: name, capabilities, supported tasks.',
     inputSchema: { type: 'object', properties: { ...commonArgs(), agentId: { type: 'integer', description: 'Agent ID' } }, required: ['agentId'] },
+  },
+  {
+    name: 'actora_agent_call',
+    description:
+      'Call a published agent and return its reply. Free agents (no subscription plan and no ' +
+      'per-call price) can be called without access_token by guest callers (L0). ' +
+      'Platform-owned agents (negative agentId, chain=central) are included in Actora monthly plans: ' +
+      'pass X-Api-Key from a paid plan; otherwise the result is error="platform_plan_required" with ' +
+      'paymentPageUrl where you can buy a plan and get a key. ' +
+      'Paid third-party agents are paid per call in USDC direct to the publisher (no platform escrow). ' +
+      'Two ways to get access: (a) an active subscription for the agent allows calls with no ' +
+      'per-call payment; (b) external x402 clients get a 402 challenge with accepts[].payTo = the ' +
+      "publisher's payout address; transfer the USDC, then retry this tool with payment_tx=<txHash> " +
+      '(or the X-PAYMENT header) — one transaction covers exactly one call. ' +
+      'When payment is not authorized yet the result is error="payment_required" with payTo / token / amount — ' +
+      'pay, then retry this tool with the same refId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...commonArgs(),
+        agentId: { type: 'integer', description: 'Published agent ID (positive on-chain id; negative = platform-owned agent, requires a paid plan)' },
+        input: { type: 'string', description: 'Request or instruction sent to the agent' },
+        refId: { type: 'string', description: 'Idempotency key for this call; reuse it when retrying after payment' },
+        payment_tx: { type: 'string', description: 'x402 direct payment: txHash of the USDC transfer to accepts[].payTo (one tx per call)' },
+        access_token: { type: 'string', description: 'Gateway JWT — optional: free agents work as a guest, paid agents may pay via x402 instead' },
+      },
+      required: ['agentId', 'input'],
+    },
   },
 
   // ── ReputationRegistry ──────────────────────────────────────────────────
@@ -576,7 +609,7 @@ const TOOL_HINTS: Record<string, MCPToolHints> = {
   actora_subscription_check: { title: 'Check Subscription', readOnly: true, destructive: false },
   actora_subscription_detail: { title: 'Get Subscription Detail', readOnly: true, destructive: false },
   actora_subscription_my_list: { title: 'List My Subscriptions', readOnly: true, destructive: false },
-  actora_subscription_subscribe: { title: 'Subscribe to Plan', readOnly: false, destructive: true },
+  actora_subscription_subscribe: { title: 'Subscribe to Plan', readOnly: false, destructive: false },
   actora_subscription_cancel: { title: 'Cancel Subscription', readOnly: false, destructive: true },
   actora_subscription_release: { title: 'Release Subscription (Deprecated)', readOnly: false, destructive: false },
   actora_subscription_fee: { title: 'Get Platform Fee', readOnly: true, destructive: false },
@@ -593,6 +626,7 @@ const TOOL_HINTS: Record<string, MCPToolHints> = {
   actora_a2a_complete_task: { title: 'Complete A2A Task', readOnly: false, destructive: true },
   actora_a2a_my_tasks: { title: 'List My A2A Tasks', readOnly: true, destructive: false },
   actora_a2a_agent_card: { title: 'Get Agent A2A Card', readOnly: true, destructive: false },
+  actora_agent_call: { title: 'Call Agent (Pay Per Call)', readOnly: false, destructive: false },
   // Reputation
   actora_reputation_rate: { title: 'Rate Agent', readOnly: false, destructive: true },
   actora_reputation_get: { title: 'Get Agent Rating', readOnly: true, destructive: false },

@@ -1,8 +1,9 @@
 // Actora Gateway — R19.1 B-end wallet self-service auth unit tests.
 // Covers the intent='partner' sign-in path: auto tenant creation (kind=partner),
-// NO free plan (D10/T3 — plan_id NULL, quota 0), hashed API keys (D8/T2 —
-// sha256 stored, plaintext never persisted, legacy plaintext still verified),
-// plus getApiKey behavior for hashed-key tenants.
+// inheriting the Free plan limits (every tenant carries a positive quota — 0 is
+// never "unlimited"), hashed API keys (D8/T2 — sha256 stored, plaintext never
+// persisted, legacy plaintext still verified), plus getApiKey behavior for
+// hashed-key tenants.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import crypto from 'crypto'
 
@@ -23,7 +24,13 @@ vi.mock('../src/middleware/rate-limiter', async (importOriginal) => {
 })
 
 vi.mock('../src/config', () => ({
-  config: { jwtSecret: 'test-secret', sessionTtlSec: 3600 },
+  config: {
+    jwtSecret: 'test-secret',
+    sessionTtlSec: 3600,
+    // P3：challenge 需要站点来源构造 SIWE-lite 消息；留空白名单 + 本地兜底。
+    siweOrigins: [],
+    siweFallbackOrigin: 'http://localhost:3000',
+  },
 }))
 
 // verifyMessage returns the wallet under test so signatures "always validate"
@@ -102,14 +109,14 @@ beforeEach(() => {
 // ── R19.1 B-end self-registration ───────────────────────────────────────
 
 describe('R19.1 B-end partner sign-in (intent=partner)', () => {
-  it('creates a kind=partner tenant with NO free plan (plan_id NULL, quota 0)', async () => {
+  it('creates a kind=partner tenant inheriting the Free plan limits', async () => {
     const { res, body } = await signIn('partner')
     expect(res.status).not.toHaveBeenCalled()
     expect(body.is_new).toBe(true)
     expect(body.tenant.kind).toBe('partner')
-    expect(body.tenant.planId).toBe('')
-    expect(body.tenant.planSlug).toBe('')
-    expect(body.tenant.quotaDaily).toBe(0)
+    expect(body.tenant.planId).toBe('free-1')
+    expect(body.tenant.planSlug).toBe('free')
+    expect(body.tenant.quotaDaily).toBe(5000)
     expect(body.tenant.status).toBe('active')
   })
 
@@ -121,7 +128,8 @@ describe('R19.1 B-end partner sign-in (intent=partner)', () => {
     const [sql, params] = insertCall as [string, unknown[]]
     expect(sql).toContain('api_key_hash')
     expect(sql).toContain("'partner'")
-    expect(params).toEqual([WALLET, hash(body.api_key as string)])
+    // 参数顺序：wallet, free plan id, free quota, api key hash
+    expect(params).toEqual([WALLET, 'free-1', 5000, hash(body.api_key as string)])
     // plaintext must never appear in persisted params
     expect(JSON.stringify(params)).not.toContain(body.api_key)
   })

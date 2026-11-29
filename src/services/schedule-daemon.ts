@@ -9,7 +9,7 @@
 
 import { getPool } from '../lib/db'
 import { getConversationProxy } from './conversation-proxy'
-import { resolveAgentAccess } from './agent-access'
+import { agentAccessPort } from '../shared/contracts'
 
 const POLL_INTERVAL_MS = 30_000
 const MAX_DUE_PER_TICK = 20
@@ -73,7 +73,7 @@ async function processDue(s: any): Promise<void> {
     // without a subscription (C83), but the daemon must not fire for agents
     // the tenant no longer owns or subscribes to — record failed and skip.
     // 多链：判权返回所用链，随任务落库，取上下文时按同链精确命中。
-    const access = await resolveAgentAccess(s.tenant, s.agent_id)
+    const access = await agentAccessPort().resolve(s.tenant, s.agent_id)
     if (!access.granted) {
       await recordRun(s.id, null, 'failed', 'AGENT_ACCESS_DENIED')
       return

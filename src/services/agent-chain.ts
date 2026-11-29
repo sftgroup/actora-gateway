@@ -10,20 +10,11 @@ import { createPublicClient, parseAbiItem } from 'viem'
 import type { Address, PublicClient } from 'viem'
 import { CHAINS, rpcTransport } from './chain-config'
 import { ZERO_ADDRESS } from '../lib/constants'
-
-/** P2 只处理三条生产链（sepolia 测试网不进候选池 / 市场）。 */
-export type AgentChainKey = 'bsc' | 'ethereum' | 'base'
-
-export const AGENT_CHAIN_KEYS: readonly AgentChainKey[] = ['bsc', 'ethereum', 'base']
+import { AGENT_CHAIN_KEYS, parseAgentChain, type AgentChainKey } from '../platform/lib/agent-chain-key'
+import { getSharedBlockNumber } from './block-head-cache'
 
 /** 官方 ERC-8004 canonical IdentityRegistry（BSC / Ethereum / Base 三链同址）。 */
 const CANONICAL_IDENTITY_REGISTRY = '0x8004A169FB4a3325136EB29fA0CeB6D2e539a432'
-
-/** 链名归一化：非 bsc/ethereum/base 一律 null（调用方必须拒绝）。 */
-export function parseAgentChain(value: unknown): AgentChainKey | null {
-  const raw = String(value ?? '').trim().toLowerCase()
-  return (AGENT_CHAIN_KEYS as readonly string[]).includes(raw) ? (raw as AgentChainKey) : null
-}
 
 /**
  * agentId 校验：正整数，且不超过 PostgreSQL INTEGER 上限（列定义为 INTEGER）。
@@ -138,7 +129,8 @@ export async function readRegisteredEvents(
   return events
 }
 
-/** 该链最新区块号。 */
+/** 该链最新区块号。走跨进程共享缓存（Redis），避免各单元重复请求 eth_blockNumber。 */
 export async function latestBlockNumber(chain: AgentChainKey): Promise<bigint> {
-  return clientFor(chain).getBlockNumber()
+  const block = await getSharedBlockNumber(chain, async () => Number(await clientFor(chain).getBlockNumber()))
+  return BigInt(block)
 }

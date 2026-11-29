@@ -10,7 +10,7 @@ import { Router, Request, Response } from 'express'
 import { ZERO_ADDRESS } from '../lib/constants'
 import { getPool } from '../lib/db'
 import { getAgentSpec, listAgentEndpoints } from '../services/agent-spec'
-import { getAgentReputation, listAgentReputations } from '../services/reputation-buckets'
+import { agentOwnerLlmPort, agentReputationPort } from '../shared/contracts'
 import { listPlanUsdCents } from '../services/plan-usd-prices'
 
 const router = Router()
@@ -133,6 +133,19 @@ const MARKET_LIST_VISIBILITY_SQL = `(
   )
 )`
 
+/**
+ * Sandbox 分区可见性（D1）：只列「未上链、仍在工作台」的沙盒 Agent。
+ * 沙盒不写 platform_agents / agent_listings / agent_endpoints，也不参与主目录
+ * 的搜索与排名；上线（publish 置 is_active=false + superseded_by）后自动退出。
+ * 必须显式传 `?source=sandbox` 才会走到这里 —— 默认列表行为保持不变。
+ */
+const SANDBOX_LIST_SQL = `(
+  agents.chain = 'sandbox'
+  AND agents.source = 'sandbox'
+  AND agents.is_active
+  AND agents.superseded_by IS NULL
+)`
+
 // ── List agents (filter + pagination) ───────────────────────────────────────
 
 router.get('/', async (req: Request, res: Response) => {
@@ -154,19 +167,29 @@ router.get('/', async (req: Request, res: Response) => {
     const toId = parseIntOptional(req.query.toId)
     const page = Math.max(1, parseIntOptional(req.query.page) ?? 1)
     const pageSize = Math.min(100, Math.max(1, parseIntOptional(req.query.pageSize) ?? 50))
+    // 市场排序：默认按 id 倒序；`sort=reputation` 使用「成功率 × 样本置信度」
+    // 加权排序（声誉，而非补偿）。未观测的 Agent 排在已观测之后。
+    const sort = typeof req.query.sort === 'string' ? req.query.sort.trim().toLowerCase() : ''
+    // owner：按持有者过滤（大小写不敏感）。canonical IdentityRegistry 是标准 ERC-721
+    // （非 Enumerable），链上无法按 owner 枚举自有 Agent，前端的「我的 Agent」列表走这里。
+    const owner = typeof req.query.owner === 'string' ? req.query.owner.trim().toLowerCase() : ''
 
-    const where: string[] = [MARKET_LIST_VISIBILITY_SQL]
+    // D1：Sandbox 是独立分区（显式 source=sandbox），不复用主目录可见性，
+    // 也不接受 chain / excludeChain 过滤（沙盒只有一个虚拟链域）。
+    const sandboxOnly = source === 'sandbox'
+
+    const where: string[] = [sandboxOnly ? SANDBOX_LIST_SQL : MARKET_LIST_VISIBILITY_SQL]
     const params: unknown[] = []
 
     if (activeOnly) {
       params.push(true)
       where.push(`is_active = $${params.length}`)
     }
-    if (chain) {
+    if (chain && !sandboxOnly) {
       params.push(chain)
       where.push(`chain = $${params.length}`)
     }
-    if (excludeChain) {
+    if (excludeChain && !sandboxOnly) {
       params.push(excludeChain)
       where.push(`chain <> $${params.length}`)
     }
@@ -174,10 +197,15 @@ router.get('/', async (req: Request, res: Response) => {
       params.push(category)
       where.push(`category = $${params.length}`)
     }
+    if (owner) {
+      params.push(owner)
+      where.push(`LOWER(owner) = $${params.length}`)
+    }
     if (capabilities.length > 0) {
       params.push(capabilities)
       where.push(`capabilities && $${params.length}`)
     }
+    // sandbox 已在 SANDBOX_LIST_SQL 里限定 source，不再追加 source 过滤。
     if (source === 'chain' || source === 'central') {
       params.push(source)
       where.push(`source = $${params.length}`)
@@ -191,6 +219,17 @@ router.get('/', async (req: Request, res: Response) => {
       where.push(`id <= $${params.length}`)
     }
     const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''
+
+    // 沙盒分区固定按新建时间；主目录支持 sort=reputation。
+    const orderSql =
+      sandboxOnly ? 'created_at DESC'
+      : sort === 'reputation'
+        ? `(
+             SELECT COALESCE(b.success_rate, 0) * (LEAST(b.observation_count, 20)::numeric / 20)
+               FROM agent_reputation_buckets b
+              WHERE b.chain = agents.chain AND b.agent_id = agents.id
+           ) DESC NULLS LAST, id DESC`
+        : 'id DESC'
 
     const [{ rows }] = await Promise.all([
       pool.query(
@@ -206,7 +245,7 @@ router.get('/', async (req: Request, res: Response) => {
                   WHERE l.chain = agents.chain AND l.agent_id = agents.id) AS price_wei
          FROM agents
          ${whereSql}
-         ORDER BY id DESC
+         ORDER BY ${orderSql}
          LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
         [...params, pageSize, (page - 1) * pageSize]
       ),
@@ -216,7 +255,7 @@ router.get('/', async (req: Request, res: Response) => {
     const total = parseInt(count.rows[0]?.total ?? '0', 10)
 
     // 066：声誉三态（一次批量索引查询；无观测的 agent 为 unobserved，前端不显示 0 分）。
-    const reputations = await listAgentReputations(
+    const reputations = await agentReputationPort().listAgentReputations(
       rows.map((r: any) => ({ chain: String(r.chain), agentId: Number(r.id) }))
     )
 
@@ -337,14 +376,19 @@ router.get('/:id', async (req: Request, res: Response) => {
     // 不带 chain）时，其他链的 agent 一律 404。优先序把 central 放在最前，
     // 与旧行为一致 ⇒ 同 ID 冲突时 central 结果不变（向后兼容）。
     const chain = resolveChainParam(req.query.chain, '')
+    // 前端详情页显式请求游客可用性；conversation-service 取上下文时不带该参数，
+    // 避免每次 Agent 运行都多一次 BYOK 查询。
+    const withGuestCall = parseBool(req.query.with_guest_call)
     const { rows } = await pool.query(
       chain
         ? `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
-                  source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
+                  use_platform_llm, source, agent_created_at, token_uri, metadata_json, synced_at,
+                  created_at, updated_at
            FROM agents WHERE id = $1 AND chain = $2 AND ${MARKET_VISIBILITY_SQL}
            LIMIT 1`
         : `SELECT chain, id, owner, name, description, tags, capabilities, skills, is_active,
-                  source, agent_created_at, token_uri, metadata_json, synced_at, created_at, updated_at
+                  use_platform_llm, source, agent_created_at, token_uri, metadata_json, synced_at,
+                  created_at, updated_at
            FROM agents WHERE id = $1 AND ${MARKET_VISIBILITY_SQL}
            ORDER BY array_position($2::text[], chain) NULLS LAST, chain
            LIMIT 1`,
@@ -420,13 +464,20 @@ router.get('/:id', async (req: Request, res: Response) => {
     const [spec, endpoints, reputation, listing] = await Promise.all([
       getAgentSpec(agentChain, id),
       listAgentEndpoints(agentChain, id),
-      getAgentReputation(agentChain, id),
+      agentReputationPort().getAgentReputation(agentChain, id),
       pool.query(
         `SELECT pricing_type, price_usd_cents FROM agent_listings
           WHERE chain = $1 AND agent_id = $2 LIMIT 1`,
         [agentChain, id],
       ).then((r) => r.rows[0] ?? null),
     ])
+
+    // 游客可调用 = 开发者默认 BYOK 密钥，**或**已开启平台模型兜底（P6）。
+    // 后者同样能执行游客 / x402 调用（token 计入 owner 租户），因此不能只看 BYOK，
+    // 否则开了兜底的 Agent 详情页仍会误报「游客不可调用」。
+    const guestCallAvailable = withGuestCall
+      ? Boolean(rows[0].use_platform_llm) || (await agentOwnerLlmPort().hasDefaultLlmKey(rows[0].owner))
+      : undefined
 
     res.json({
       ...rows[0],
@@ -438,6 +489,7 @@ router.get('/:id', async (req: Request, res: Response) => {
       price_usd_cents: listing?.price_usd_cents === null || listing?.price_usd_cents === undefined
         ? null
         : Number(listing.price_usd_cents),
+      ...(guestCallAvailable === undefined ? {} : { guest_call_available: guestCallAvailable }),
     })
   } catch (err: any) {
     console.error('[agents] detail error:', err.message)

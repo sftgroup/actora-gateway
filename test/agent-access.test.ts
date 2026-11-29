@@ -1,13 +1,11 @@
 // Actora Gateway — 对话/A2A 访问边界（canAccessAgent）单元测试。
-// 覆盖：链上归属放行、central 归属放行、直接订阅放行，
-// 以及本轮新增的「EOA 未命中时按派生智能账户再查一次」
-// （App 内 escrow 付款的 Deposited.user = 智能账户，订阅记在智能账户名下）。
+// 覆盖：链上归属放行、central 归属放行、直接订阅放行。
+// （2026-11-08：AA 下线，派生智能账户兜底鉴权已移除。）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const getAgentsByOwnerMock = vi.hoisted(() => vi.fn())
 const queryMock = vi.hoisted(() => vi.fn())
 const hasSubscriptionAccessMock = vi.hoisted(() => vi.fn())
-const predictSmartAccountMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/services/chain-data-reader', () => ({
   chainDataReader: { getAgentsByOwner: getAgentsByOwnerMock },
@@ -22,10 +20,6 @@ vi.mock('../src/services/subscription-access', () => ({
   hasSubscriptionAccess: hasSubscriptionAccessMock,
 }))
 
-vi.mock('../src/services/aa-account', () => ({
-  predictSmartAccount: predictSmartAccountMock,
-}))
-
 // 这些用例覆盖 legacy 行为（链上枚举兜底）：显式关闭 canonical 分支。
 vi.mock('../src/services/chain-config', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/chain-config')>()
@@ -33,15 +27,15 @@ vi.mock('../src/services/chain-config', async (importOriginal) => {
 })
 
 import { canAccessAgent, resolveAgentAccess } from '../src/services/agent-access'
-
-const SA = '0x39d8a86772f6cd25526a0cc2e5a2971fdcdcf6d2'
+import { entitlementPort } from '../src/services/entitlements'
+import { bindEntitlementPort } from '../src/shared/contracts'
 
 beforeEach(() => {
   vi.clearAllMocks()
   getAgentsByOwnerMock.mockResolvedValue([])
   queryMock.mockResolvedValue({ rows: [] })
   hasSubscriptionAccessMock.mockResolvedValue(false)
-  predictSmartAccountMock.mockResolvedValue(SA)
+  bindEntitlementPort(entitlementPort)
 })
 
 afterEach(() => {
@@ -49,12 +43,11 @@ afterEach(() => {
 })
 
 describe('canAccessAgent', () => {
-  it('放行：链上归属（不再查订阅、不派生智能账户）', async () => {
+  it('放行：链上归属（不再查订阅）', async () => {
     getAgentsByOwnerMock.mockResolvedValue([7])
 
     expect(await canAccessAgent('0xAAA1', 7)).toBe(true)
     expect(hasSubscriptionAccessMock).not.toHaveBeenCalled()
-    expect(predictSmartAccountMock).not.toHaveBeenCalled()
   })
 
   it('放行：central Agent 归属（agents 表命中）', async () => {
@@ -64,42 +57,15 @@ describe('canAccessAgent', () => {
     expect(hasSubscriptionAccessMock).not.toHaveBeenCalled()
   })
 
-  it('放行：EOA 自身有订阅（无需派生）', async () => {
+  it('放行：EOA 自身有订阅', async () => {
     hasSubscriptionAccessMock.mockResolvedValue(true)
 
     expect(await canAccessAgent('0xAAA3', 65)).toBe(true)
     expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xaaa3', 65, 'bsc')
-    expect(predictSmartAccountMock).not.toHaveBeenCalled()
   })
 
-  it('放行：EOA 自身无订阅，但派生智能账户有订阅', async () => {
-    hasSubscriptionAccessMock.mockImplementation(async (sub: string) => sub === SA)
-
-    expect(await canAccessAgent('0xAAA4', 65)).toBe(true)
-    expect(predictSmartAccountMock).toHaveBeenCalledWith('0xaaa4')
-    expect(hasSubscriptionAccessMock).toHaveBeenCalledWith(SA, 65, 'bsc')
-  })
-
-  it('拒绝：EOA 与派生智能账户均无订阅', async () => {
+  it('拒绝：EOA 无订阅', async () => {
     expect(await canAccessAgent('0xAAA5', 65)).toBe(false)
-  })
-
-  it('拒绝且不抛：派生不可用（未装配 AA 配置 / SDK 不可用）', async () => {
-    predictSmartAccountMock.mockResolvedValue(null)
-
-    expect(await canAccessAgent('0xAAA6', 65)).toBe(false)
-    expect(hasSubscriptionAccessMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('非 AA 链（sepolia）不派生智能账户', async () => {
-    expect(await canAccessAgent('0xAAA7', 65, 'sepolia')).toBe(false)
-    expect(predictSmartAccountMock).not.toHaveBeenCalled()
-  })
-
-  it('派生结果按 owner 缓存（同 owner 的第二个 Agent 不再派生）', async () => {
-    expect(await canAccessAgent('0xAAA8', 65)).toBe(false)
-    expect(await canAccessAgent('0xAAA8', 66)).toBe(false)
-    expect(predictSmartAccountMock).toHaveBeenCalledTimes(1)
   })
 
   it('放行：agents 表归属（canonical 迁移后不依赖链上枚举）', async () => {
@@ -107,7 +73,6 @@ describe('canAccessAgent', () => {
 
     expect(await canAccessAgent('0xDDD1', 382277)).toBe(true)
     expect(hasSubscriptionAccessMock).not.toHaveBeenCalled()
-    expect(predictSmartAccountMock).not.toHaveBeenCalled()
   })
 
   it('拒绝：unknown / 空订阅者', async () => {
@@ -135,12 +100,11 @@ describe('canAccessAgent — 缺省链按 agents 表解析（多链）', () => {
     expect(hasSubscriptionAccessMock).toHaveBeenCalledWith('0xbbb1', 2, 'bsc')
   })
 
-  it('Base 的 agent 按 base 判权（AA 链 → 派生智能账户复核）', async () => {
+  it('Base 的 agent 按 base 判权', async () => {
     mockChain('base')
 
     expect(await canAccessAgent('0xBBB9', 1)).toBe(false)
     expect(getAgentsByOwnerMock).toHaveBeenCalledWith('base', '0xbbb9')
-    expect(predictSmartAccountMock).toHaveBeenCalledWith('0xbbb9')
   })
 
   it('链解析结果按 agentId 缓存（同 agentId 不同订阅者只查一次表）', async () => {

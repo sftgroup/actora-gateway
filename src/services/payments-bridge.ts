@@ -26,7 +26,8 @@ import { chainDataReader, log } from './chain-data-reader'
 import { PENDING_RAIL } from './a2a-pay-log'
 import { recordSettlement } from './payment-settlements'
 import { commitSettlementByReference } from './settlement-commit'
-import { applyPlanToTenant, findTenantIdByWallet } from './tenant-plans'
+import { applyPlanToTenantRecord } from '../platform/services/tenant-store'
+import { createPgReadPorts, type PaymentsBridgePort } from '../shared/contracts'
 // payments 0.2.2 起 `ChainKey` 放宽为 `string`（多链）；网关自己的读链层仍按
 // chain-config 的链联合收窄 —— 未知链会由 chainDataReader.resolve() 明确抛错。
 import { CHAINS, type ChainKey as LocalChainKey } from './chain-config'
@@ -57,7 +58,7 @@ async function hasOffchainSubscription(subscriber: string, resource: AccessResou
   }
 }
 
-/** chain 订阅来源：链上 SubscriptionManager（native / ERC-20，escrow）。 */
+/** chain 订阅来源：链上 SubscriptionManager v3（native / 白名单 ERC-20，无 escrow）。 */
 async function hasOnchainSubscription(chain: string, subscriber: string, resource: AccessResource): Promise<boolean> {
   const agentId = resourceAgentId(resource)
   if (!subscriber || !agentId) return false
@@ -341,11 +342,12 @@ export class PaymentsBridge {
     planId: string
     reference: string
   }): Promise<{ tenantId: string; planSlug: string; quotaDaily: string }> {
-    const tenantId = await findTenantIdByWallet(input.subscriber)
+    const tenantId =
+      (await createPgReadPorts(getPool()).tenants.findByWallet(input.subscriber))?.id ?? null
     if (!tenantId) throw new Error(`bindTenantPlan: tenant not found for ${input.subscriber}`)
     // 限额三项（日配额 / RPM / 并发）必须随套餐一起落到 tenants，否则
-    // auth 中间件读到的仍是旧档位 —— 统一走 applyPlanToTenant。
-    const applied = await applyPlanToTenant(tenantId, input.planId, { resetQuota: true })
+    // auth 中间件读到的仍是旧档位 —— 统一走 applyPlanToTenantRecord。
+    const applied = await applyPlanToTenantRecord(tenantId, input.planId, { resetQuota: true })
     if (!applied) throw new Error(`bindTenantPlan: plan ${input.planId} not found or inactive`)
     log.info(`bindTenantPlan(subscriber=${input.subscriber}, plan=${input.planId}, ref=${input.reference}) → tenant=${applied.tenantId}, slug=${applied.planSlug}`)
     return { tenantId: applied.tenantId, planSlug: applied.planSlug, quotaDaily: applied.quotaDaily }
@@ -380,3 +382,11 @@ export class PaymentsBridge {
 }
 
 export const paymentsBridge = new PaymentsBridge()
+
+// ── P3-3b 序2：G5 → G4 端口薄绑定 ──────────────────────────────────────────
+// bindTenantPlan 是 PaymentsBridge 的类方法：必须用箭头函数包裹以保留 this，
+// 直接赋值 `{ bindTenantPlan: paymentsBridge.bindTenantPlan }` 运行时丢 this。
+// 返回值 { tenantId, planSlug, quotaDaily } 与 BindTenantPlanResultLite 同构。
+export const paymentsBridgePort: PaymentsBridgePort = {
+  bindTenantPlan: (input) => paymentsBridge.bindTenantPlan(input),
+}

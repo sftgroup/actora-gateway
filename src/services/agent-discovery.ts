@@ -12,12 +12,12 @@
 
 import { getPool } from '../lib/db'
 import { isPrimaryInstance } from '../lib/instance'
+import { readIndexerCursor, advanceIndexerCursor } from '../shared/indexer-cursor'
 import { CHAINS, isCanonicalIdentity } from './chain-config'
+import { AGENT_CHAIN_KEYS, type AgentChainKey } from '../platform/lib/agent-chain-key'
 import {
-  AGENT_CHAIN_KEYS,
   latestBlockNumber,
   readRegisteredEvents,
-  type AgentChainKey,
 } from './agent-chain'
 
 export const DISCOVERY_CURSOR_NAME = 'agent-discovery'
@@ -39,16 +39,11 @@ export async function runAgentDiscoveryOnce(chain: AgentChainKey): Promise<numbe
   const pool = getPool()
   const latest = await latestBlockNumber(chain)
 
-  const { rows } = await pool.query(
-    `SELECT last_block FROM indexer_cursors WHERE name = $1 AND chain = $2`,
-    [DISCOVERY_CURSOR_NAME, chain],
-  )
-
-  const stored = rows[0]?.last_block
+  const stored = await readIndexerCursor(DISCOVERY_CURSOR_NAME, chain)
   // 首次运行从该链 IdentityRegistry 的同步起点开始；last_block 记录「已扫到的块」，
   // 因此下一轮从 last_block + 1 开始。
   const fromBlock =
-    stored === undefined || stored === null
+    stored === null
       ? BigInt(Math.max(0, Number(CHAINS[chain]?.identitySyncFromBlock ?? 0)))
       : BigInt(String(stored)) + 1n
 
@@ -80,13 +75,7 @@ export async function runAgentDiscoveryOnce(chain: AgentChainKey): Promise<numbe
     written += 1
   }
 
-  await pool.query(
-    `INSERT INTO indexer_cursors (name, chain, last_block, updated_at)
-     VALUES ($1, $2, $3, NOW())
-     ON CONFLICT (name, chain) DO UPDATE
-       SET last_block = EXCLUDED.last_block, updated_at = NOW()`,
-    [DISCOVERY_CURSOR_NAME, chain, toBlock.toString()],
-  )
+  await advanceIndexerCursor(DISCOVERY_CURSOR_NAME, chain, toBlock)
 
   log.info(`chain=${chain} blocks=${fromBlock}..${toBlock} events=${events.length} candidates=${written}`)
   return written

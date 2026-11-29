@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — 标准 ERC-4337 Bundler RPC 代理（App / 浏览器）
+// Actora Gateway — 标准 ERC-4337 Bundler RPC 代理（移动端智能账户）
 // ---------------------------------------------------------------------------
-// 客户端（移动端 APK / Web）**不能内置 `sk_wallet_*`** —— 打进包体即等于泄露。
-// 故凭据由网关代持，客户端只访问本代理：
+// 移动端 APK **不能内置 `sk_wallet_*`** —— 打进包体即等于泄露。
+// 故凭据由网关代持，客户端只访问本代理（Web 端已无 AA，仅移动端使用）：
 //   POST /bundler            默认链（AA_RELAY_CHAIN，缺省 bsc）
 //   POST /bundler/:chain     指定链（bsc / ethereum / base）
 // 网关原样转发到 Keel：POST {AA_BUNDLER_URL}/v1/bundler/{chain}（Bearer 鉴权）。
@@ -14,7 +14,13 @@
 import { Router } from 'express'
 import rateLimit from 'express-rate-limit'
 import { config } from '../config'
-import { isAaChain, type AaChain } from '../lib/aa-relay'
+
+/** 允许的 AA 结算链（与 x402 结算链一致）。 */
+const AA_CHAINS = ['bsc', 'ethereum', 'base'] as const
+type AaChain = (typeof AA_CHAINS)[number]
+function isAaChain(chain: string): chain is AaChain {
+  return (AA_CHAINS as readonly string[]).includes(chain)
+}
 
 /** Keel 标准 Bundler RPC 方法白名单 */
 const ALLOWED_METHODS = new Set([

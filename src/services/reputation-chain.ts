@@ -18,7 +18,9 @@ import { createPublicClient, parseAbi } from 'viem'
 import type { Address, PublicClient } from 'viem'
 import { CHAINS, rpcTransport } from './chain-config'
 import type { ChainKey } from './chain-config'
+import type { ReputationChainPort } from '../shared/contracts'
 import { CANONICAL_REPUTATION_ABI, CANONICAL_REPUTATION_REGISTRY } from './reputation-abi'
+import { getSharedBlockNumber } from './block-head-cache'
 
 /** PaymentReputationOracle V1/V2（V2 为 V1 超集，见 contracts/src/erc8004-extensions/）。 */
 export const PAYMENT_REPUTATION_ORACLE_ABI = parseAbi([
@@ -127,6 +129,147 @@ export interface FeedbackRevokedLog {
   blockNumber: number
   txHash: string
   logIndex: number
+}
+
+// ── 严格读取（/internal/v1 契约用）───────────────────────────────────────────
+// 既有 read* 函数把失败归一为 null / []（供索引器、透镜「暂无数据」使用）；
+// 内部端点需要区分「无数据」与「未部署 / 超时 / RPC 失败」，因此另开严格版本，
+// 共同点：都只读链上状态，不改变任何声誉计算口径。
+
+export type ReputationReadFailure = 'not_deployed' | 'timeout' | 'rpc_error'
+
+/** 严格读取失败原因；由路由层映射为 503 / 504 / 502 明确错误码。 */
+export class ReputationReadError extends Error {
+  constructor(
+    readonly reason: ReputationReadFailure,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ReputationReadError'
+  }
+}
+
+const DEFAULT_READ_TIMEOUT_MS = 3000
+
+function isTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const e = err as { name?: unknown; code?: unknown; message?: unknown }
+  const name = typeof e.name === 'string' ? e.name : ''
+  const code = typeof e.code === 'string' ? e.code : ''
+  const message = typeof e.message === 'string' ? e.message : ''
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  if (code === 'TIMEOUT' || code === 'ETIMEDOUT') return true
+  return /timed?\s*out|timeout/i.test(message)
+}
+
+/** 给 viem 读调用加超时；超时抛 ReputationReadError('timeout')。 */
+async function withReadTimeout<T>(work: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  // 超时后原 promise 仍可能 reject；提前挂 catch，避免 unhandledRejection。
+  void work.catch(() => {})
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new ReputationReadError('timeout', `${label} timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+async function strictRead<T>(label: string, timeoutMs: number, run: () => Promise<T>): Promise<T> {
+  try {
+    return await withReadTimeout(run(), timeoutMs, label)
+  } catch (err) {
+    if (err instanceof ReputationReadError) throw err
+    const message = err instanceof Error ? err.message : String(err)
+    throw new ReputationReadError(
+      isTimeoutError(err) ? 'timeout' : 'rpc_error',
+      `${label} failed: ${message}`,
+    )
+  }
+}
+
+/** 严格版 Oracle 读取：未部署 → not_deployed；超时 / RPC 失败 → 对应原因。 */
+export async function readOracleReputationStrict(
+  chain: ChainKey,
+  agentId: number,
+  timeoutMs = DEFAULT_READ_TIMEOUT_MS,
+): Promise<OracleReputation> {
+  const oracle = oracleAddressFor(chain)
+  if (!isAddress(oracle)) {
+    throw new ReputationReadError(
+      'not_deployed',
+      `PaymentReputationOracle not configured for chain ${chain}`,
+    )
+  }
+  return strictRead(`getPaymentReputation(${chain}#${agentId})`, timeoutMs, async () => {
+    const r = (await clientFor(chain).readContract({
+      address: oracle,
+      abi: PAYMENT_REPUTATION_ORACLE_ABI,
+      functionName: 'getPaymentReputation',
+      args: [BigInt(agentId)],
+    })) as readonly [bigint, bigint]
+    return { weight: r[0], settledCount: r[1] }
+  })
+}
+
+/**
+ * 严格版 getSummary：空 clientAddresses 直接返回 null（合约会 revert，不发无意义 RPC）；
+ * 其余失败抛 ReputationReadError。
+ */
+export async function readCanonicalSummaryStrict(
+  chain: ChainKey,
+  agentId: number,
+  clientAddresses: Address[],
+  tag1 = '',
+  tag2 = '',
+  timeoutMs = DEFAULT_READ_TIMEOUT_MS,
+): Promise<CanonicalSummary | null> {
+  if (clientAddresses.length === 0) return null
+  const registry = reputationAddressFor(chain)
+  if (!isAddress(registry)) {
+    throw new ReputationReadError(
+      'not_deployed',
+      `ReputationRegistry not configured for chain ${chain}`,
+    )
+  }
+  return strictRead(`getSummary(${chain}#${agentId})`, timeoutMs, async () => {
+    const r = (await clientFor(chain).readContract({
+      address: reputationAddressFor(chain) as Address,
+      abi: CANONICAL_REPUTATION_ABI,
+      functionName: 'getSummary',
+      args: [BigInt(agentId), clientAddresses, tag1, tag2],
+    })) as readonly [bigint, bigint, number]
+    return { count: Number(r[0]), value: r[1], valueDecimals: Number(r[2]) }
+  })
+}
+
+/** 严格版 getClients：超时 / RPC 失败抛 ReputationReadError（空列表是合法结果）。 */
+export async function readCanonicalClientsStrict(
+  chain: ChainKey,
+  agentId: number,
+  timeoutMs = DEFAULT_READ_TIMEOUT_MS,
+): Promise<Address[]> {
+  const registry = reputationAddressFor(chain)
+  if (!isAddress(registry)) {
+    throw new ReputationReadError(
+      'not_deployed',
+      `ReputationRegistry not configured for chain ${chain}`,
+    )
+  }
+  return strictRead(`getClients(${chain}#${agentId})`, timeoutMs, async () => {
+    const r = (await clientFor(chain).readContract({
+      address: reputationAddressFor(chain) as Address,
+      abi: CANONICAL_REPUTATION_ABI,
+      functionName: 'getClients',
+      args: [BigInt(agentId)],
+    })) as readonly Address[]
+    return [...r]
+  })
 }
 
 // ── Oracle 客观分读取 ───────────────────────────────────────────────────────
@@ -242,7 +385,8 @@ export async function readCanonicalFeedback(
 // ── 索引器链上扫描 ─────────────────────────────────────────────────────────
 
 export async function getLatestReputationBlock(chain: ChainKey): Promise<number> {
-  return Number(await clientFor(chain).getBlockNumber())
+  // 与 g3 A2A worker 共享短缓存，避免两进程重复打 eth_blockNumber 配额。
+  return getSharedBlockNumber(chain, async () => Number(await clientFor(chain).getBlockNumber()))
 }
 
 /** 扫描区间内的 NewFeedback 事件（已解码为扁平结构）。 */
@@ -302,4 +446,20 @@ export async function getFeedbackRevokedLogs(
       logIndex: Number(log.logIndex),
     }
   })
+}
+
+// ── P3-3a A 段：端口实现对象（仅供组合根装配） ─────────────────────────────
+// 契约侧 chain 用 string（§7.8.1），这里单点收窄为内部 ChainKey / Address；
+// 只做类型断言，不加 try/catch、不改默认值与返回语义（失败仍返回 null / []）。
+export const reputationChainPort: ReputationChainPort = {
+  readOracleReputation: (chain, agentId) => readOracleReputation(chain as ChainKey, agentId),
+  oracleAddressFor: (chain) => oracleAddressFor(chain as ChainKey),
+  reputationAddressFor: (chain) => reputationAddressFor(chain as ChainKey),
+  readCanonicalClients: (chain, agentId) => readCanonicalClients(chain as ChainKey, agentId),
+  readCanonicalFeedback: (chain, agentId, clientAddress, feedbackIndex) =>
+    readCanonicalFeedback(chain as ChainKey, agentId, clientAddress as Address, feedbackIndex),
+  readCanonicalLastIndex: (chain, agentId, clientAddress) =>
+    readCanonicalLastIndex(chain as ChainKey, agentId, clientAddress as Address),
+  readCanonicalSummary: (chain, agentId, clientAddresses, tag1, tag2) =>
+    readCanonicalSummary(chain as ChainKey, agentId, clientAddresses as Address[], tag1, tag2),
 }

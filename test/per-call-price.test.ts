@@ -1,6 +1,7 @@
 // Actora Gateway — 按次单价解析单测（082：美元美分为权威值）
 // 覆盖：per_call + 正数价 → 返回美分；无记录 / 非按次 / 价格为 0 / 非整数 / 读失败 → null；
-//       中心化（负 ID）取 chain='central' 的上架行；美分 → USDC 最小单位折算。
+//       中心化（负 ID）取 chain='central' 的上架行。美分 → 代币最小单位的用例已移至
+//       test/platform-money.test.ts（G1 共享内核）。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 
 const queryMock = vi.hoisted(() => vi.fn())
@@ -17,7 +18,6 @@ import {
   MAX_PER_CALL_USD_CENTS,
   isValidPerCallUsdCents,
   resolvePerCallUsdCents,
-  usdCentsToTokenUnits,
 } from '../src/services/per-call-price'
 
 beforeEach(() => {
@@ -85,20 +85,5 @@ describe('isValidPerCallUsdCents', () => {
     expect(isValidPerCallUsdCents(1.5)).toBe(false)
     expect(isValidPerCallUsdCents('25')).toBe(false)
     expect(isValidPerCallUsdCents(MAX_PER_CALL_USD_CENTS + 1)).toBe(false)
-  })
-})
-
-describe('usdCentsToTokenUnits', () => {
-  it('USDC 6 位链：$0.25 → 250000', () => {
-    expect(usdCentsToTokenUnits(25, 6)).toBe(250_000n)
-  })
-
-  it('USDC 18 位链（BSC）：$0.25 → 25e16', () => {
-    expect(usdCentsToTokenUnits(25, 18)).toBe(250_000_000_000_000_000n)
-  })
-
-  it('非法美分 → 0；不支持的精度 → 抛错', () => {
-    expect(usdCentsToTokenUnits(0, 6)).toBe(0n)
-    expect(() => usdCentsToTokenUnits(25, 1)).toThrow(/decimals/)
   })
 })

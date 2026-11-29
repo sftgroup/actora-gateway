@@ -7,21 +7,6 @@ import { ZERO_ADDRESS } from './lib/constants'
 dotenv.config()
 
 /**
- * 按链前缀读取 AA 栈（`AA_<PREFIX>_*`）。
- * 四项全非空才算该链「具备 AA 能力」——判定见 lib/aa-relay 的 aaStackFor /
- * aaChainSupported。留空的链一律拒绝自动续订，绝不回退到其他链。
- * 2026-10-23：Keel v1 已不使用旧 session module，`AA_<CHAIN>_SESSION_MODULE` 退役。
- */
-function aaStackFromEnv(prefix: string) {
-  return {
-    entryPoint: process.env[`AA_${prefix}_ENTRYPOINT_V07`] || '',
-    kernelFactory: process.env[`AA_${prefix}_FACTORY`] || '',
-    kernelImplementation: process.env[`AA_${prefix}_IMPLEMENTATION`] || '',
-    ecdsaValidator: process.env[`AA_${prefix}_ECDSA_VALIDATOR`] || '',
-  }
-}
-
-/**
  * 解析 canonical 身份白名单：`bsc:382297,382298;base:1123065`。
  *
  * canonical IdentityRegistry 是跨项目共享单例（BSC 已有 38 万+ agent），无法全量枚举；
@@ -65,6 +50,15 @@ export const config = {
   payloadKeyKekPrevious: process.env.PAYLOAD_KEY_KEK_PREVIOUS || '',
 
   sessionTtlSec: parseInt(process.env.SESSION_TTL_SEC || '86400', 10),
+
+  // SIWE-lite（P3）：允许的站点来源（完整 origin，逗号分隔）。留空回退 CORS_ORIGIN；
+  // 两者都为空（开发环境）时跳过域白名单。旧客户端不传 ?origin= 时用 fallback 兜底，
+  // 其挑战消息仍为旧格式，不受 SIWE 校验影响。
+  siweOrigins: (process.env.SIWE_ORIGINS || process.env.CORS_ORIGIN || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter((s) => s && s !== '*'),
+  siweFallbackOrigin: process.env.SIWE_FALLBACK_ORIGIN || 'http://localhost:3000',
 
   // 平台 LLM 默认模型——BYOK / 平台 key 未显式指定 model 时的统一兜底
   // （chat.ts / a2a-worker.ts / admin 平台 key 默认列表共用，避免分散硬编码）。
@@ -110,20 +104,84 @@ export const config = {
   // call gateway internal endpoints (list/check) for sub-agent delegation.
   orchestrateToken: process.env.ORCHESTRATE_TOKEN || '',
 
+  // /internal/v1 内部契约令牌（docs/INTERNAL_API.md）。按「调用方→被调用方」成对签发；
+  // 未配置时回退 ORCHESTRATE_TOKEN，兼容存量调用方。
+  internalApiToken: process.env.INTERNAL_API_TOKEN || '',
+
+  // G4 支付契约的慢调用预算：settle 走链上 RPC / Keel gate ≥30s；
+  // keel-authorize 内部 gate 预算 60s，外层取 90s。
+  internalX402SettleTimeoutMs: Number(process.env.INTERNAL_X402_SETTLE_TIMEOUT_MS ?? 30_000),
+  internalKeelAuthorizeTimeoutMs: Number(process.env.INTERNAL_KEEL_AUTHORIZE_TIMEOUT_MS ?? 90_000),
+  // 写端点的幂等预占：Redis 不可用时默认 fail-closed（多 worker 下内存兜底会
+  // 重复扣款）；仅单实例部署 / 测试环境显式允许退化为进程内存。
+  internalIdemAllowMemory:
+    process.env.NODE_ENV === 'test' || process.env.INTERNAL_IDEM_ALLOW_MEMORY === '1',
+
   // Public-facing Gateway URL — recorded on auto-approved developer integrations
   // so callers know which ACTORA_GATEWAY_URL to configure.
   publicGatewayUrl: process.env.PUBLIC_GATEWAY_URL || `http://127.0.0.1:${process.env.PORT || '3090'}`,
 
+  // 进程内回环 API 地址。主站默认指向自身端口；actora-u3 以 PORT=3093 运行时
+  // 必须显式设置 GATEWAY_INTERNAL_URL=http://127.0.0.1:3090，否则 MCP 工具
+  // 回环调用（tenant / listing 等）会打到 U3 自身（未挂载这些路由）。
+  internalGatewayUrl: (
+    process.env.GATEWAY_INTERNAL_URL || `http://127.0.0.1:${process.env.PORT || '3090'}`
+  ).replace(/\/+$/, ''),
+
+  // ── U3 代理（/mcp、/api/v1/chain → actora-u3 :3093）──────────────────────
+  // P1 阶段三起固定启用（无开关）；回滚 = 回退网关版本。
+  u3ProxyUrl: (process.env.U3_PROXY_URL || 'http://127.0.0.1:3093').replace(/\/+$/, ''),
+  // 首字节等待超时（socket 空闲语义）；流式响应开始后不再计时。
+  // 与 MCP 工具执行上限（65s）对齐，可用 U3_PROXY_TIMEOUT_MS 覆盖。
+  u3ProxyTimeoutMs:
+    Number(process.env.U3_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.U3_PROXY_TIMEOUT_MS) : 65_000,
+
+  // ── U1 代理（G2+G4 前缀 → actora-u1 :3091）───────────────────────────────
+  // P4-1 起启用（无开关）；回滚 = 回退网关版本 + 切回 actora-u1 的 current。
+  u1ProxyUrl: (process.env.U1_PROXY_URL || 'http://127.0.0.1:3091').replace(/\/+$/, ''),
+  // 首字节等待超时（socket 空闲语义）；SSE 响应开始后不再计时。
+  u1ProxyTimeoutMs:
+    Number(process.env.U1_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.U1_PROXY_TIMEOUT_MS) : 65_000,
+  // P6-1c：壳层拆分开关（默认关）。=1 时 G4 前缀与 tenant 内部契约改代理到
+  // actora-g4 (:3094)，G2 前缀仍走 :3091（此时为 actora-g2）；未拆分时全部
+  // 与历史一致落 actora-u1(:3091)，零行为变更。
+  u1Split: process.env.U1_SPLIT === '1',
+  // P6-2c：壳层 U2 拆分开关（默认关）。=1 时 G3 前缀与 G3 内部契约改代理到
+  // actora-g3 (:3092)、G5 前缀与 G5 内部契约改代理到 actora-g5 (:3095)；
+  // 未拆分时全部与历史一致落 actora-u2(:3092)，零行为变更。回滚 = U2_SPLIT=0。
+  u2Split: process.env.U2_SPLIT === '1',
+
+  // ── U2 代理（G3+G5 前缀 → actora-u2 :3092）───────────────────────────────
+  // P4-2 起启用（无开关）；回滚 = 回退网关版本 + 切回 actora-u2 的 current。
+  u2ProxyUrl: (process.env.U2_PROXY_URL || 'http://127.0.0.1:3092').replace(/\/+$/, ''),
+  // 首字节等待超时（socket 空闲语义）；SSE 响应开始后不再计时。
+  u2ProxyTimeoutMs:
+    Number(process.env.U2_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.U2_PROXY_TIMEOUT_MS) : 65_000,
+
+  // ── P6-0 骨架：组级代理（G2/G4/G3/G5）───────────────────────────────────
+  // 仅提供配置与组件；本序不新增挂载点，实际接管在 P6-1/P6-2。
+  // 端口分配：G2 :3091（承接 U1）、G4 :3094、G3 :3092（承接 U2）、G5 :3095。
+  g2ProxyUrl: (process.env.G2_PROXY_URL || 'http://127.0.0.1:3091').replace(/\/+$/, ''),
+  g2ProxyTimeoutMs:
+    Number(process.env.G2_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.G2_PROXY_TIMEOUT_MS) : 65_000,
+  g4ProxyUrl: (process.env.G4_PROXY_URL || 'http://127.0.0.1:3094').replace(/\/+$/, ''),
+  g4ProxyTimeoutMs:
+    Number(process.env.G4_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.G4_PROXY_TIMEOUT_MS) : 65_000,
+  g3ProxyUrl: (process.env.G3_PROXY_URL || 'http://127.0.0.1:3092').replace(/\/+$/, ''),
+  g3ProxyTimeoutMs:
+    Number(process.env.G3_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.G3_PROXY_TIMEOUT_MS) : 65_000,
+  g5ProxyUrl: (process.env.G5_PROXY_URL || 'http://127.0.0.1:3095').replace(/\/+$/, ''),
+  g5ProxyTimeoutMs:
+    Number(process.env.G5_PROXY_TIMEOUT_MS) > 0 ? Number(process.env.G5_PROXY_TIMEOUT_MS) : 65_000,
+
+  // ── 可观测性 P1（issue #87）：[metrics] 周期汇总窗口（秒）─────────────────
+  // 0 / 负值关闭 reporter；默认 60s。汇总行写 stdout，与 access log 同层。
+  metricsIntervalSec:
+    Number(process.env.METRICS_INTERVAL_SEC) >= 0 ? Number(process.env.METRICS_INTERVAL_SEC) : 60,
+
   a2aProtocol: process.env.A2A_PROTOCOL || '0x309C7447d89f3087A9924BB686d88df020F7e9cB',
 
   reputationRegistry: process.env.REPUTATION_REGISTRY || '0xeb6B410ea71b8d9dA0c96f6A91d35027CE143DC9',
-
-  // ConfigurationRegistry / MultiEndpointRegistry 默认不再部署（见
-  // contracts/script/DeployCanonicalExtensions.s.sol 的 DEPLOY_CONFIG / DEPLOY_ENDPOINTS）。
-  // 默认零地址 = 该能力未启用；不得回退到旧版（legacy）合约地址，否则会读到陈旧数据。
-  configurationRegistry: process.env.CONFIGURATION_REGISTRY || ZERO_ADDRESS,
-
-  multiEndpoint: process.env.MULTI_ENDPOINT || ZERO_ADDRESS,
 
   // BSC Mainnet (chain 56) — Agent 市场开通（2026-09-17 部署 DeployBsc.s.sol）
   rpcUrlBsc: process.env.RPC_URL_BSC || 'https://bsc-rpc.publicnode.com',
@@ -137,8 +195,6 @@ export const config = {
   subscriptionManagerBsc: process.env.SUBSCRIPTION_MANAGER_BSC || '0x5a36150C5865B4dA16218724a1c5668561E4d981',
   a2aProtocolBsc: process.env.A2A_PROTOCOL_BSC || '0x97cad48D250C00A394449A5E613773e82b20089D',
   reputationRegistryBsc: process.env.REPUTATION_REGISTRY_BSC || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
-  configurationRegistryBsc: process.env.CONFIGURATION_REGISTRY_BSC || ZERO_ADDRESS,
-  multiEndpointBsc: process.env.MULTI_ENDPOINT_BSC || ZERO_ADDRESS,
 
   // ── Ethereum Mainnet / Base — 合约已部署（真实地址由 env 注入）──
   // chainConfigured() 会跳过未配置链（地址缺省为 ZERO_ADDRESS 时不启动 watcher）。
@@ -152,8 +208,6 @@ export const config = {
   subscriptionManagerEthereum: process.env.SUBSCRIPTION_MANAGER_ETHEREUM || '0xF3D14ac4D51BC4B7354838af3137248476D540BD',
   a2aProtocolEthereum: process.env.A2A_PROTOCOL_ETHEREUM || '0x5a36150C5865B4dA16218724a1c5668561E4d981',
   reputationRegistryEthereum: process.env.REPUTATION_REGISTRY_ETHEREUM || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
-  configurationRegistryEthereum: process.env.CONFIGURATION_REGISTRY_ETHEREUM || ZERO_ADDRESS,
-  multiEndpointEthereum: process.env.MULTI_ENDPOINT_ETHEREUM || ZERO_ADDRESS,
   rpcUrlBase: process.env.RPC_URL_BASE || 'https://base-rpc.publicnode.com',
   chainIdBase: parseInt(process.env.CHAIN_ID_BASE || '8453', 10),
   plansSyncFromBlockBase: parseInt(process.env.PLANS_SYNC_FROM_BLOCK_BASE || '53011518', 10),
@@ -163,8 +217,6 @@ export const config = {
   subscriptionManagerBase: process.env.SUBSCRIPTION_MANAGER_BASE || '0x41A42cDe1bd7AA39a9beB3745Ae08f50e8656B36',
   a2aProtocolBase: process.env.A2A_PROTOCOL_BASE || '0x88cce24854505e2d3DC8625a0Bf27Cca10f901C1',
   reputationRegistryBase: process.env.REPUTATION_REGISTRY_BASE || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
-  configurationRegistryBase: process.env.CONFIGURATION_REGISTRY_BASE || ZERO_ADDRESS,
-  multiEndpointBase: process.env.MULTI_ENDPOINT_BASE || ZERO_ADDRESS,
 
   // ── ERC-8004 官方 canonical 单例（BSC / ETH / Base 三链同址）─────────────
   // 身份层唯一来源；扩展合约（Oracle / Validation / Settlement）以它为构造依赖。
@@ -172,6 +224,13 @@ export const config = {
     process.env.CANONICAL_IDENTITY_REGISTRY || '0x8004A169FB4a3325136EB29fA0ceB6D2e539a432',
   /** canonical 身份索引白名单（`bsc:1,2;base:3`）；空 = 该链不再索引，禁止全量扫描。 */
   canonicalAgentWhitelist: parseAgentWhitelist(process.env.CANONICAL_AGENT_WHITELIST || ''),
+  /**
+   * 认领是否仍要求「已在候选池 / platform_agents」。
+   * canonical 链的自动发现被关闭（共享单例，全量扫描不可行），自发布的新 Agent 永远
+   * 进不了候选池。默认关闭该要求，仅凭「签名 + 链上 ownerOf 复核」认领（与 claim
+   * 既有校验等价）；设 AGENT_CLAIM_REQUIRE_CANDIDATE=1 可恢复旧行为。
+   */
+  agentClaimRequireCandidate: (process.env.AGENT_CLAIM_REQUIRE_CANDIDATE ?? '0') === '1',
   canonicalReputationRegistry:
     process.env.CANONICAL_REPUTATION_REGISTRY || '0x8004BAa17C55a88189AE136b182e5fdA19dE9b63',
 
@@ -227,6 +286,22 @@ export const config = {
   chainRpcKeyEthereum: process.env.CHAIN_RPC_KEY_ETHEREUM || '',
   chainRpcKeyBase: process.env.CHAIN_RPC_KEY_BASE || '',
 
+  // ── RPC 降载开关（2026-11-07）────────────────────────────────────────────
+  // P0-1：后台链轮询只在 0 号实例运行（lib/instance.ts）。下面两个开关是独立
+  // 回滚入口：false 时对应 job 完全不启动，不会产生任何链读。
+  a2aWorkerEnabled: process.env.A2A_WORKER_ENABLED !== 'false',
+  agentIndexerEnabled: process.env.AGENT_INDEXER_ENABLED !== 'false',
+  // P0-2：任务发现模式。
+  //   targeted（默认）：只读「DB 里有未完成任务」+「本轮新增 TaskCreated 事件」的 agent；
+  //   legacy：旧行为（全表遍历 bsc agents 后逐个 getAgentTasks），仅作回滚。
+  a2aDiscoveryMode: (process.env.A2A_DISCOVERY_MODE === 'legacy' ? 'legacy' : 'targeted') as 'legacy' | 'targeted',
+  // 单轮最多扫多少块 TaskCreated 日志（追赶积压时分多轮）。
+  a2aTaskScanBlocks: parseInt(process.env.A2A_TASK_SCAN_BLOCKS || '2000', 10),
+  // 首次运行（无游标）回看的块数：覆盖部署瞬间仍在等待处理的存量任务。
+  a2aTaskLookbackBlocks: parseInt(process.env.A2A_TASK_LOOKBACK_BLOCKS || '7200', 10),
+  // P1-2：indexer 单轮最多拉几个分块（积压时分多轮，避免一轮打满上游 RPM）。
+  indexerMaxChunksPerTick: parseInt(process.env.INDEXER_MAX_CHUNKS_PER_TICK || '3', 10),
+
   // ── 公开只读 RPC 代理（POST /rpc/:chain）────────────────────────────────
   // 前端 / App 不带 key，经网关转发。按链限流：Keel 的 ETH/Base 上游目前只有
   // publicnode 60 rpm 可用，网关留出余量给 indexer；BSC 有多个 Infura 槽位，可放宽。
@@ -270,15 +345,114 @@ export const config = {
   x402PayToBase: process.env.X402_BASE_PAY_TO || '',
   x402PriceWeiBase: process.env.X402_BASE_PRICE_WEI || '',
   x402MaxAmountWeiBase: process.env.X402_BASE_MAX_AMOUNT_WEI || '',
-  // 逐链 escrow 金库（多链）。**键名对齐 infraX 口径 `X402_<CHAIN>_ESCROW_ADDRESS`**
-  // （infraX 回执 §4.2；旧写法 `X402_ESCROW_ADDRESS_<CHAIN>` 已废弃，勿再使用 ——
-  // 该地址必须与 payments 引擎做 `tx.to == escrow` 判定时用的地址**同值**）。
-  // 未配置的链不能用 x402 escrow 轨道（判定见 services/x402 的 escrowFor）。
-  // sepolia 沿用历史键 `X402_ESCROW_ADDRESS`（测试网单金库，保持旧行为）。
-  x402EscrowAddressSepolia: process.env.X402_ESCROW_ADDRESS || '',
-  x402EscrowAddressBsc: process.env.X402_BSC_ESCROW_ADDRESS || '',
-  x402EscrowAddressEthereum: process.env.X402_ETHEREUM_ESCROW_ADDRESS || '',
-  x402EscrowAddressBase: process.env.X402_BASE_ESCROW_ADDRESS || '',
+
+  // ── Keel 托管 x402 gate（标准 EIP-3009 / Permit2 / Solana SVM 轨）─────────
+  // 与上面的 collector 轨独立：这里由 Keel 验签、代付 gas、扣次并回执，资金
+  // 直达 `keelX402PayTo`（必须在 Keel 侧登记 approved）。挑战同时下发
+  // Base USDC（eip3009）与 Solana USDC（svm）；Solana 收款地址未配置时只下发 Base。
+  keelX402Enabled: process.env.KEEL_X402_ENABLED === 'true',
+  keelX402PaymentsUrl: process.env.KEEL_X402_PAYMENTS_URL || 'https://keel.codes/v1/payment',
+  keelX402PaymentsKey: process.env.KEEL_X402_PAYMENTS_KEY || '',
+  keelX402PayTo:
+    process.env.KEEL_X402_PAY_TO || '0x1663ed8ebd398aead19fea2ee676fad4bfffbdcb',
+  keelX402ServiceName: process.env.KEEL_X402_SERVICE_NAME || 'actora-agent-call',
+  // Solana 收款地址（空 = 不下发 Solana accept）。必须是 keel facilitator 侧
+  // 已登记 approved 的地址。
+  keelX402SolanaPayTo: process.env.KEEL_X402_SOLANA_PAY_TO || '',
+  keelX402SolanaNetwork:
+    process.env.KEEL_X402_SOLANA_NETWORK || 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+  keelX402SolanaUsdcMint:
+    process.env.KEEL_X402_SOLANA_USDC_MINT || 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  // facilitator 垫 gas 公钥（`/x402/supported` 的 `extra.feePayer`）。
+  keelX402SolanaFeePayer:
+    process.env.KEEL_X402_SOLANA_FEE_PAYER || 'GmLPf8FZxR7LY4UAoZer3jk1pFdonL8rdZ8MaBgnxPCu',
+
+  // ── 订单专属收款地址（Keel WaaS）─────────────────────────────────────────
+  // 仅邮箱订单建一次性地址（docs/DEPOSIT_ADDRESS_DESIGN.md §12）。关闭时
+  // 下单回落平台共享地址 + 手工 txHash 核销；钱包订单永远不建址。
+  depositAddressesEnabled: process.env.DEPOSIT_ADDRESSES_ENABLED === 'true',
+  /** 灰度链列表（逗号分隔），默认仅 bsc。 */
+  depositAddressChains: (process.env.DEPOSIT_ADDRESS_CHAINS || 'bsc')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean),
+  /** 地址 / 订单有效期（分钟），默认 60。 */
+  depositAddressTtlMinutes: Number(process.env.DEPOSIT_ADDRESS_TTL_MINUTES ?? 60),
+  /** 扫链间隔（毫秒），默认 20s。 */
+  depositScanIntervalMs: Number(process.env.DEPOSIT_SCAN_INTERVAL_MS ?? 20_000),
+  /** 只剩过期订单时的降频间隔（毫秒），默认 5min。 */
+  depositScanSlowIntervalMs: Number(process.env.DEPOSIT_SCAN_SLOW_INTERVAL_MS ?? 300_000),
+  /** 过期后继续扫链的宽限窗口（小时），默认 24；超出不再扫。 */
+  depositScanGraceHours: Number(process.env.DEPOSIT_GRACE_HOURS ?? 24),
+  /** 核销所需确认数（未达标只等下一轮，不落库）。 */
+  depositConfirmationsBsc: Number(process.env.DEPOSIT_CONFIRMATIONS_BSC ?? 15),
+  depositConfirmationsEthereum: Number(process.env.DEPOSIT_CONFIRMATIONS_ETHEREUM ?? 12),
+  depositConfirmationsBase: Number(process.env.DEPOSIT_CONFIRMATIONS_BASE ?? 15),
+  /** 归集间隔（毫秒），默认 1h；<=0 关闭。 */
+  depositSweepIntervalMs: Number(process.env.DEPOSIT_SWEEP_INTERVAL_MS ?? 3_600_000),
+  /** 归集阈值（折合美元），默认 $20。 */
+  depositSweepMinUnitsUsd: Number(process.env.DEPOSIT_SWEEP_MIN_UNITS_USD ?? 20),
+  /** 归集金库地址；可按链覆盖，缺省用 DEPOSIT_SWEEP_TREASURY_ADDRESS。 */
+  depositSweepTreasuryAddress: process.env.DEPOSIT_SWEEP_TREASURY_ADDRESS || '',
+  depositSweepTreasuryBsc: process.env.DEPOSIT_SWEEP_TREASURY_BSC || '',
+  depositSweepTreasuryEthereum: process.env.DEPOSIT_SWEEP_TREASURY_ETHEREUM || '',
+  depositSweepTreasuryBase: process.env.DEPOSIT_SWEEP_TREASURY_BASE || '',
+  /** Keel WaaS 建址 / 流水 / 归集所用 API Key（`sk_wallet_*`）。 */
+  keelWalletApiKey: process.env.KEEL_WALLET_API_KEY || '',
+  keelBaseUrl: process.env.KEEL_BASE_URL || 'https://keel.codes',
+  keelRpcBaseUrl: process.env.KEEL_RPC_BASE_URL || 'https://rpc.keel.codes',
+  /** Keel chain-rpc 池状态接口覆盖；为空时按 CHAIN_RPC_URL 推导（兼容 rpc.keel.codes）。 */
+  keelStatusUrl: process.env.KEEL_STATUS_URL || '',
+
+  // ── x402 防滥用与容量告警 ────────────────────────────────────────────────
+  /** 单 Agent 每分钟最多发起多少次结算尝试（含挑战）。0 = 关闭。 */
+  x402AgentRpmLimit: Number(process.env.X402_AGENT_RPM_LIMIT ?? 10),
+  /** 单租户每个 UTC 自然日最多成功结算次数。0 = 关闭。 */
+  x402TenantDailyLimit: Number(process.env.X402_TENANT_DAILY_LIMIT ?? 200),
+  /** 异常循环检测窗口（分钟）与同一 payer→agent 的最大次数。 */
+  x402LoopWindowMinutes: Number(process.env.X402_LOOP_WINDOW_MINUTES ?? 10),
+  x402LoopMaxSettles: Number(process.env.X402_LOOP_MAX_SETTLES ?? 30),
+  /** Keel 次数包余量告警阈值（次）。生产当前余量约 490，阈值留足补包时间。 */
+  x402PackMinCalls: Number(process.env.X402_PACK_MIN_CALLS ?? 300),
+  /** settler 水位告警阈值（wei）。 */
+  x402SettlerMinBalanceWei:
+    process.env.X402_SETTLER_MIN_BALANCE_WEI || '400000000000000',
+  /** settler 水位状态接口；为空时回落到链上地址余额检查。 */
+  x402SettlerStatusUrl: process.env.X402_SETTLER_STATUS_URL || '',
+  /** settler 地址：无状态接口时读该地址原生币余额兜底。 */
+  x402SettlerAddress: process.env.X402_SETTLER_ADDRESS || '',
+  /** settler 地址所在链（bsc / ethereum / base，默认 base）。 */
+  x402SettlerChain: process.env.X402_SETTLER_CHAIN || 'base',
+  /** 告警 Webhook（JSON POST）；为空时只写结构化日志。 */
+  x402AlertWebhookUrl: process.env.X402_ALERT_WEBHOOK_URL || '',
+  /** 容量巡检间隔（毫秒），默认 15 分钟。 */
+  x402MonitorIntervalMs: Number(process.env.X402_MONITOR_INTERVAL_MS ?? 900_000),
+  /** Keel listing 增量对账间隔（毫秒），默认 1 小时；<=0 关闭。 */
+  x402ListingReconcileIntervalMs: Number(
+    process.env.X402_LISTING_RECONCILE_INTERVAL_MS ?? 3_600_000,
+  ),
+
+  // ── 统一告警通道（飞书 / 通用 Webhook）──────────────────────────────────
+  /** 飞书自定义机器人 Webhook；配置后所有平台告警同时推送到飞书。 */
+  alertFeishuWebhookUrl: process.env.ALERT_FEISHU_WEBHOOK_URL || '',
+  /** 飞书机器人开启「签名校验」时的密钥。 */
+  alertFeishuSecret: process.env.ALERT_FEISHU_SECRET || '',
+  /** 通用 JSON Webhook（与飞书可同时配置）。 */
+  alertWebhookUrl: process.env.ALERT_WEBHOOK_URL || '',
+  /** 统一去重窗口（毫秒），默认 5 分钟。 */
+  alertDedupeMs: Number(process.env.ALERT_DEDUPE_MS ?? 300_000),
+  /** 入金指标巡检间隔（毫秒），默认 10 分钟；<=0 关闭。 */
+  depositAlertIntervalMs: Number(process.env.DEPOSIT_ALERT_INTERVAL_MS ?? 600_000),
+  /** 入金指标去重窗口（毫秒），默认 30 分钟。 */
+  depositAlertDedupeMs: Number(process.env.DEPOSIT_ALERT_DEDUPE_MS ?? 1_800_000),
+
+  // ── 平台订单对账（P9）────────────────────────────────────────────────────
+  /** 对账间隔（毫秒），默认 1 小时；<=0 关闭。 */
+  orderReconcileIntervalMs: Number(process.env.ORDER_RECONCILE_INTERVAL_MS ?? 3_600_000),
+  /** paid 后多少分钟仍未授予才告警，默认 10 分钟。 */
+  orderReconcileGraceMinutes: Number(process.env.ORDER_RECONCILE_GRACE_MINUTES ?? 10),
+  /** 同一差异类型的去重窗口（毫秒），默认 6 小时。 */
+  orderReconcileDedupeMs: Number(process.env.ORDER_RECONCILE_DEDUPE_MS ?? 21_600_000),
 
   // ── WS9 结算承诺中继（Option A：SettlementRegistry）───────────────────────
   // 默认关闭。开启后把 PC-4 `getSettlement(reference)` 的记录写入链上
@@ -289,17 +463,23 @@ export const config = {
   settlementWriterPrivateKey: process.env.SETTLEMENT_WRITER_PRIVATE_KEY || '',
   settlementCommitChain: process.env.SETTLEMENT_COMMIT_CHAIN || 'bsc',
 
-  // ── 按次付费结算链（session key）──────────────────────────────────────────
-  // infraX session-key 引擎已下线，配置项随之移除；授权 / 撤销统一走 Keel v1
-  // （spend-policy 端点 + owner 两阶段 revoke）。此处只保留结算链选择。
-  sessionKeyChain: process.env.SESSION_KEY_CHAIN || 'bsc',
-  /** 生产链 ID。 */
-  sessionKeyChainId: Number(process.env.SESSION_KEY_CHAIN_ID || 56),
+  // ── 按次付费结算链 ───────────────────────────────────────────────────────
+  // 未订阅时返回 402 载荷所用的结算链（USDC 单价 / 开发者 payout_address）。
+  // 按次自动代扣（session key）已随 AA 下线，网关不再代付。
+  perCallChain: process.env.PER_CALL_CHAIN || 'bsc',
 
-  // ── P6.2 花费策略（WS8）──────────────────────────────────────────────────
-  // 开启后在 A2A 委派自动代付前强制校验用户花费策略（超限拒绝 / 超额进审批队列）。
-  // 默认关，保持既有「无策略即放行」行为。策略与 caveat 映射见 services/spend-policy.ts。
-  spendPolicyEnabled: process.env.SPEND_POLICY_ENABLED === 'true',
+  // ── MCP OAuth 2.0（Claude Connectors 目录前置）────────────────────────────
+  // 默认关闭：关闭时 /oauth/* 与 /.well-known/oauth-* 返回 404、/mcp/oauth 未启用，
+  // 现有 Bearer JWT 链路不受影响。设计见 docs/OAUTH_DESIGN.md。
+  oauthEnabled: process.env.OAUTH_ENABLED === 'true',
+  oauthIssuer: (process.env.OAUTH_ISSUER || 'https://actora.codes').replace(/\/+$/, ''),
+  oauthConsentUrl:
+    process.env.OAUTH_CONSENT_URL ||
+    `${(process.env.FRONTEND_URL || 'https://actora.codes').replace(/\/+$/, '')}/oauth/consent`,
+  /** access token（HS256 JWT）有效期 */
+  oauthAccessTtlSec: parseInt(process.env.OAUTH_ACCESS_TTL_SEC || '3600', 10),
+  /** refresh token 有效期（默认 30 天） */
+  oauthRefreshTtlSec: parseInt(process.env.OAUTH_REFRESH_TTL_SEC || '2592000', 10),
 
   // ── Stablecoin accept/verify (P3, x402 rail) ─────────────────────────────
   // When configured, the x402 v2 challenge also advertises an `exact` accept
@@ -312,90 +492,22 @@ export const config = {
   stablecoinDomainName: process.env.STABLECOIN_DOMAIN_NAME || '',
   stablecoinPermit2: process.env.STABLECOIN_PERMIT2 || '',
 
-  // ── Period scheme (P4, x402 rail) ────────────────────────────────────────
-  // One authorization funds n periods; each period boundary charges without
-  // re-signing (payment_authorizations).
-  periodEnabled: process.env.PERIOD_ENABLED === 'true',
-  periodPriceWei: process.env.PERIOD_PRICE_WEI || '2000000000000000',
-  periodMaxPeriods: parseInt(process.env.PERIOD_MAX_PERIODS || '12', 10),
+  // ── Period scheme（已下线，2026-11-10）────────────────────────────────────
+  // 预付周期授权（/payments/period/*、payment_authorizations 逐期扣款）与现行
+  // 「订阅直付 + 按次直付」口径不一致，已删除；PERIOD_* 环境变量不再读取。
 
   // ── MPP payment channels（已退役）────────────────────────────────────────
   // payments 0.3.0 移除 MPP rail；这些键仅保留给历史部署脚本兼容，代码不再读取。
 
-  // ── ERC-4337 auto-renew（t9）─────────────────────────────────────────────
-  // 自动续订 = 用户 EOA 一次授权（Kernel v3 智能账户 + session key）后，服务端
-  // 在订阅到期前用 session key 签发 UserOp 调 subscribe(planId) 续订，用户自付
-  // gas（智能账户需预存原生币）。依赖 Keel 托管的 AA 广播（标准 Bundler RPC）；
-  // AA_AUTO_RENEW_ENABLED=true 且 AA_RELAY_URL/AA_RELAY_API_KEY（标准模式还需
-  // AA_BUNDLER_API_KEY）配置后能力启用。
-  aaAutoRenewEnabled: process.env.AA_AUTO_RENEW_ENABLED === 'true',
-  aaRelayUrl: process.env.AA_RELAY_URL || '',
-  aaRelayApiKey: process.env.AA_RELAY_API_KEY || '',
+  // ── AA（ERC-4337 智能账户）已下线（2026-11-08）───────────────────────────
+  // 自动续订 daemon、session key 按次代扣、spend-policy 全部移除。订阅改为门市价
+  // 直付（x402 / Stripe），平台不经手资金、不代签、不代付。
+  //
+  // 例外：/bundler 仍保留 —— 移动端钱包（pocketx）用自有智能账户转账，需要网关
+  // 代持 sk_wallet_* 广播 UserOp；这与平台自动续订/按次代扣无关。
   aaRelayChain: process.env.AA_RELAY_CHAIN || 'bsc',
-  // AA 广播通道（Keel 2026-10-20）：
-  //   standard = 标准 ERC-4337 Bundler RPC（POST {AA_BUNDLER_URL}/v1/bundler/{chain}，
-  //              Authorization: Bearer sk_wallet_*；余额不足为 HTTP 200 + error.data.httpStatus=402）
-  //   legacy   = 私有 /v1/wallet/session/userops（X-API-Key，402 可退避重试）
-  aaBundlerMode: (process.env.AA_BUNDLER_MODE || 'standard') as 'standard' | 'legacy',
   aaBundlerUrl: process.env.AA_BUNDLER_URL || 'https://keel.codes',
   aaBundlerApiKey: process.env.AA_BUNDLER_API_KEY || '',
-  // gas 代付：true = 走 KeelTokenPaymaster（稳定币扣 gas，账户无需预存原生币）；
-  // false = 智能账户自付（EP deposit / native）。默认 false —— 需账户先对
-  // paymaster 完成稳定币授信后才可开启，否则每笔都会在 postOp 失败。
-  aaTokenPaymaster: process.env.AA_TOKEN_PAYMASTER === 'true',
-  // 结算币种（缺省用 SDK 内置的该链 USDC；BSC 为 18 位 Binance-Peg USDC）
-  aaTokenPaymasterToken: process.env.AA_TOKEN_PAYMASTER_TOKEN || '',
-  // 多链 AA 栈（EntryPoint v0.7 + Kernel v3 三件套）。只有**配齐**的链才允许
-  // 自动续订：地址为空 → 该链不可用（明确 422，绝不回退到其他链，否则会在
-  // 错误的链上发 UserOp）。BSC / Ethereum / Base 均走缺省 0.3.1。
-  aaStackBsc: aaStackFromEnv('BSC'),
-  aaStackEthereum: aaStackFromEnv('ETHEREUM'),
-  aaStackBase: aaStackFromEnv('BASE'),
-  // 扫描间隔 / 续订窗口（到期前 24h 内触发）/ 会话授权时长 / 单会话最大续订次数
-  aaAutoRenewIntervalSec: parseInt(process.env.AA_AUTO_RENEW_INTERVAL_SEC || '3600', 10),
-  aaAutoRenewWindowSec: parseInt(process.env.AA_AUTO_RENEW_WINDOW_SEC || '86400', 10),
-  aaAutoRenewSessionDays: parseInt(process.env.AA_AUTO_RENEW_SESSION_DAYS || '730', 10),
-  aaAutoRenewMaxCount: parseInt(process.env.AA_AUTO_RENEW_MAX_COUNT || '366', 10),
-  // 失败护栏：续订失败累计超过上限自动暂停（充值后 resume 恢复）；可选告警 webhook
-  aaRenewMaxFailCount: parseInt(process.env.AA_RENEW_MAX_FAIL_COUNT || '3', 10),
-  aaAlertWebhookUrl: process.env.AA_ALERT_WEBHOOK_URL || '',
-  // 资金巡检（e4 余额不足主动告警）：到期前 AA_ALERT_AHEAD_SEC 秒进入提前告警窗口，
-  // 资金不足时向 webhook 告警；同一登记两次告警最小间隔 AA_ALERT_MIN_INTERVAL_SEC。
-  aaAlertAheadSec: parseInt(process.env.AA_ALERT_AHEAD_SEC || '259200', 10), // 3 天
-  aaAlertMinIntervalSec: parseInt(process.env.AA_ALERT_MIN_INTERVAL_SEC || '86400', 10), // 1 天
-  // escrow 计费对账（e5）：事件同步每轮最大区块跨度（防单次 getLogs 超 RPC 上限）
-  aaEscrowReconcileIntervalSec: parseInt(process.env.AA_ESCROW_RECONCILE_INTERVAL_SEC || '3600', 10),
-  aaEscrowSyncBlockSpan: parseInt(process.env.AA_ESCROW_SYNC_BLOCK_SPAN || '5000', 10),
-  // 对账健全性容差：净扣费 < 期望×下限 → 漏计费告警；> 期望×上限 → 重复/多扣告警
-  aaEscrowReconcileMinRatio: parseFloat(process.env.AA_ESCROW_RECONCILE_MIN_RATIO || '0.5'),
-  aaEscrowReconcileMaxRatio: parseFloat(process.env.AA_ESCROW_RECONCILE_MAX_RATIO || '3'),
-  // 智能账户资金：native 余额付订阅费（execute value）+ EntryPoint deposit 付 UserOp gas。
-  // 续订前逐项预检；余额不足挂起为 awaiting_gas。
-  // 逐链 AA 服务费金库（relay A-10 计费）。**键名对齐 infraX 口径 `ESCROW_<CHAIN>_ADDRESS`**
-  // （infraX 回执 §4.3；旧写法 `AA_RELAY_ESCROW_<CHAIN>` 已废弃）。
-  aaRelayEscrowBsc: process.env.ESCROW_BSC_ADDRESS || '',
-  aaRelayEscrowEthereum: process.env.ESCROW_ETHEREUM_ADDRESS || '',
-  aaRelayEscrowBase: process.env.ESCROW_BASE_ADDRESS || '',
-  aaRelayServiceFeeWei: process.env.AA_RELAY_SERVICE_FEE_WEI || '2460000000000000',
-  // 逐链预检阈值（留空 → 回退上面的全局值）。必须能按链覆盖：全局值来自旧链实测，
-  // 直接套到 ETH 主网会低估 gas。
-  // 口径：取该链 PER_TX_LIMIT（BSC 0.1 / ETH 0.2 / BASE 0.01）；AA-MC-6 已按 reply2 §4.3 关单。
-  aaRelayServiceFeeBscWei: process.env.AA_RELAY_SERVICE_FEE_BSC_WEI || '',
-  aaRelayServiceFeeEthereumWei: process.env.AA_RELAY_SERVICE_FEE_ETHEREUM_WEI || '',
-  aaRelayServiceFeeBaseWei: process.env.AA_RELAY_SERVICE_FEE_BASE_WEI || '',
-  // ETH 主网触顶护栏（infraX reply2 §3.7）：relay 预扣 = 固定费 + 预估 gas×maxFeePerGas，
-  // gas ≥ ~14 gwei 时即触 escrow 的 perTx 0.05 ETH → 402。逐链收敛 maxFeePerGas（单位 gwei，
-  // 留空 = 不设上限），把预扣压回限额内；代价是 gas 高涨期 UserOp 可能不被打包，
-  // 由下面的 402 退避重试兜底。取值建议留余量（如 12 = 单次预扣 ~0.04 ETH 以内）。
-  aaMaxFeePerGasGweiBsc: process.env.AA_MAX_FEE_PER_GAS_BSC_GWEI || '',
-  aaMaxFeePerGasGweiEthereum: process.env.AA_MAX_FEE_PER_GAS_ETHEREUM_GWEI || '',
-  aaMaxFeePerGasGweiBase: process.env.AA_MAX_FEE_PER_GAS_BASE_GWEI || '',
-  // relay 402（预扣失败且**未广播**，幂等安全）的退避重试：次数 + 首次退避秒数
-  // （指数 1×→2×→4×）。退避后 relay 按当时 gas 重算预扣，回落即可通过。
-  aaRelay402Retries: parseInt(process.env.AA_RELAY_402_RETRIES || '2', 10),
-  aaRelay402BackoffSec: parseInt(process.env.AA_RELAY_402_BACKOFF_SEC || '30', 10),
-  // Kernel 账户部署 gas（平台代付一次性；未配置且账户未部署时 enable 报错）
-  aaDeployerPrivateKey: process.env.AA_DEPLOYER_PRIVATE_KEY || '',
 
   // ── 已接入伙伴 API Key（登记于生产网关 .env）─────────────────────────────
   // 供网关内部按调用方 slug 读取伙伴 Key（代跑 / 归属校验等）。调用方侧仍用
@@ -409,15 +521,26 @@ export const config = {
 // Placeholder defaults above exist only so `npm run dev` works without .env;
 // a weak/missing secret in production silently breaks auth (or worse).
 // ---------------------------------------------------------------------------
+// 双端共用弱 token 名单：Gateway 与 Conversation Service 必须保持一致；
+// 任一值出现在生产环境即视为未配置，拒绝启动。
+const WEAK_INTERNAL_TOKEN_VALUES = new Set([
+  'change-me-in-production',
+  'change-me-match-gateway',
+  'change-me-match-conversation-service',
+  'actora-conv-internal-token-2026',
+])
 const PLACEHOLDER_SECRETS: Record<string, string> = {
   JWT_SECRET: 'dev-secret-change-me',
-  CONVERSATION_SERVICE_TOKEN: 'change-me-in-production',
 }
 
 if (config.nodeEnv === 'production') {
   const missing: string[] = []
   for (const [name, placeholder] of Object.entries(PLACEHOLDER_SECRETS)) {
     if (!process.env[name] || process.env[name] === placeholder) missing.push(name)
+  }
+  for (const name of ['CONVERSATION_SERVICE_TOKEN', 'ORCHESTRATE_TOKEN']) {
+    const value = process.env[name]
+    if (!value || WEAK_INTERNAL_TOKEN_VALUES.has(value)) missing.push(name)
   }
   if (missing.length > 0) {
     throw new Error(

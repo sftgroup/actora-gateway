@@ -10,11 +10,14 @@ import request from 'supertest'
 const queryMock = vi.hoisted(() => vi.fn())
 const ownerMock = vi.hoisted(() => vi.fn())
 const chainGetPlanMock = vi.hoisted(() => vi.fn())
+const assetsMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: queryMock }) }))
 vi.mock('../src/config', () => ({ config: { fiatTokenUsdPrice: 1 } }))
 // 链上兜底读：默认「读不到」，需要时在用例里给值（避免单测触网）。
 vi.mock('../src/services/chain-data-reader', () => ({ chainDataReader: { getPlan: chainGetPlanMock } }))
+// 订阅可付款资产（accepts[]）：注册表 mock，避免单测触库。
+vi.mock('../src/services/settlement-assets', () => ({ listSettlementAssets: assetsMock }))
 
 // 鉴权：带 Authorization 视为已登录（钱包固定 0xowner）。
 vi.mock('../src/middleware/auth', () => ({
@@ -44,6 +47,8 @@ vi.mock('../src/routes/agent-listings', () => ({
 }))
 
 import planPricesRouter from '../src/routes/plan-prices'
+import { subscriptionQuotePort } from '../src/services/x402-subscription'
+import { bindSubscriptionQuotePort } from '../src/shared/contracts'
 
 const app = express()
 app.use(express.json())
@@ -52,9 +57,28 @@ app.use('/api/v1/agents', planPricesRouter)
 const URL = '/api/v1/agents/bsc/42/plans/7/price'
 
 beforeEach(() => {
+  bindSubscriptionQuotePort(subscriptionQuotePort)
   queryMock.mockReset()
   ownerMock.mockReset().mockResolvedValue({ ok: true, address: '0xowner', central: false })
   chainGetPlanMock.mockReset().mockRejectedValue(new Error('plan not found'))
+  assetsMock.mockReset().mockResolvedValue([
+    {
+      chain: 'bsc',
+      symbol: 'USDC',
+      address: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d',
+      decimals: 18,
+      minUnits: 0n,
+      roles: ['direct'],
+    },
+    {
+      chain: 'bsc',
+      symbol: 'USDT',
+      address: '0x55d398326f99059ff775485246999027b3197955',
+      decimals: 18,
+      minUnits: 0n,
+      roles: ['direct'],
+    },
+  ])
 })
 
 describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
@@ -94,6 +118,23 @@ describe('GET /api/v1/agents/:chain/:agentId/plans/:planId/price', () => {
     const res = await request(app).get(URL)
     expect(res.status).toBe(200)
     expect(res.body).toMatchObject({ priceUsdCents: 1500, effectiveUsdCents: 1500, source: 'usd' })
+    // 稳定币订阅：同一美元价按各资产精度折算（BSC 18 位 → 1500 × 10^16）
+    expect(res.body.accepts).toEqual([
+      {
+        asset: 'usdc',
+        token: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d',
+        decimals: 18,
+        amount: '15000000000000000000',
+        amountDisplay: '$15.00 USDC',
+      },
+      {
+        asset: 'usdt',
+        token: '0x55d398326f99059ff775485246999027b3197955',
+        decimals: 18,
+        amount: '15000000000000000000',
+        amountDisplay: '$15.00 USDT',
+      },
+    ])
   })
 
   it('未定价 → source=unpriced（不再按汇率兜底）', async () => {

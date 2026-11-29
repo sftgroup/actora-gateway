@@ -64,22 +64,6 @@ export function x402ChainKey(): ChainKey {
   return 'bsc'
 }
 
-/** x402 escrow 金库地址（按链；未配置返回空串，表示该链只走 EOA 直转）。 */
-export function x402EscrowFor(chain: ChainKey): string {
-  switch (chain) {
-    case 'sepolia':
-      return config.x402EscrowAddressSepolia
-    case 'bsc':
-      return config.x402EscrowAddressBsc
-    case 'ethereum':
-      return config.x402EscrowAddressEthereum
-    case 'base':
-      return config.x402EscrowAddressBase
-    default:
-      return ''
-  }
-}
-
 /**
  * 该链的 x402 收款配置（P6.1）。
  *
@@ -131,8 +115,6 @@ export interface ChainInfo {
   subscriptionManager: string
   a2aProtocol: string
   reputationRegistry: string
-  configurationRegistry: string
-  multiEndpoint: string
   /** PaymentReputationOracle（P4；空 = 该链未部署，能力关闭）。 */
   paymentReputationOracle: string
   /** PaymentReputationOracleV2（ERC-1271 + 订阅结算；空 = 该链未部署，读/写优先走它）。 */
@@ -213,16 +195,124 @@ export function rpcHeadersFor(chain: ChainKey): Record<string, string> {
   return key ? { Authorization: `Bearer ${key}` } : {}
 }
 
+// ── 429 退避重试（RPC 配额耗尽）────────────────────────────────────────────
+// Keel chain-rpc 在共享配额打满时会对 eth_blockNumber 等高频读返回 HTTP 429。
+// viem 内建重试虽然也覆盖 429，但 base 仅 150ms、无抖动，g3/g5 会同步重试再次撞车。
+// 这里在 transport 层接管 429：指数退避 + equal jitter，并尊重 Retry-After。
+// 仅重试 429；其余状态码与网络错误原样透传（不改变资金/结算路径语义）。
+
+export interface Rpc429RetryPolicy {
+  /** 最多重试次数（不含首次请求）。 */
+  maxRetries: number
+  /** 指数退避基数（ms）。 */
+  baseDelayMs: number
+  /** 单次等待上限（ms）。 */
+  maxDelayMs: number
+}
+
+function envInt(env: NodeJS.ProcessEnv, name: string, def: number): number {
+  const raw = env[name]
+  const n = Number(raw)
+  return raw !== undefined && raw.trim() !== '' && Number.isFinite(n) && n >= 0 ? Math.trunc(n) : def
+}
+
+/**
+ * 从 env 解析 429 重试策略：
+ *   RPC_429_MAX_RETRIES（默认 3）、RPC_429_BASE_DELAY_MS（默认 500）、
+ *   RPC_429_MAX_DELAY_MS（默认 2000）。
+ * 注意：viem http() 默认 10s 超时覆盖整次 fetch（含 sleep），默认预算约 3.5s；
+ * 调大重试次数/上限时需同时调大调用方 timeout，否则会被超时中止。
+ */
+export function rpc429PolicyFromEnv(env: NodeJS.ProcessEnv = process.env): Rpc429RetryPolicy {
+  return {
+    maxRetries: envInt(env, 'RPC_429_MAX_RETRIES', 3),
+    baseDelayMs: envInt(env, 'RPC_429_BASE_DELAY_MS', 500),
+    maxDelayMs: envInt(env, 'RPC_429_MAX_DELAY_MS', 2_000),
+  }
+}
+
+/** 解析 `Retry-After`（秒数或 HTTP-date）；无法解析返回 null。 */
+export function parseRetryAfterMs(value: string | null, now: number = Date.now()): number | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1000
+  const at = Date.parse(trimmed)
+  return Number.isNaN(at) ? null : Math.max(0, at - now)
+}
+
+/**
+ * 第 `attempt` 次（0 起）重试前的等待时长：
+ *   - 有 Retry-After → 采用（封顶 maxDelayMs）；
+ *   - 否则 baseDelay * 2^attempt，封顶后做 equal jitter（一半固定 + 一半随机）。
+ */
+export function compute429DelayMs(
+  attempt: number,
+  policy: Rpc429RetryPolicy,
+  retryAfter: string | null,
+  rand: () => number = Math.random,
+): number {
+  const fromHeader = parseRetryAfterMs(retryAfter)
+  if (fromHeader !== null) return Math.min(policy.maxDelayMs, Math.max(0, fromHeader))
+  const capped = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** Math.max(0, attempt))
+  if (capped <= 0) return 0
+  return Math.round(capped / 2 + rand() * (capped / 2))
+}
+
+export interface RpcFetch429Options {
+  policy?: Rpc429RetryPolicy
+  rand?: () => number
+  sleep?: (ms: number) => Promise<void>
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    timer.unref?.()
+  })
+}
+
+/**
+ * 构造带 429 退避的 fetch。请求体通过 `Request.clone()` 复用，POST body 不会被读空。
+ * 导出供单测注入 `policy` / `rand` / `sleep`（不触网、不真实等待）。
+ */
+export function createRpcFetch429(opts: RpcFetch429Options = {}) {
+  const policy = opts.policy ?? rpc429PolicyFromEnv()
+  const rand = opts.rand ?? Math.random
+  const sleep = opts.sleep ?? defaultSleep
+  return async function rpcFetch429(
+    input: string | URL | Request,
+    init?: RequestInit,
+  ): Promise<Response> {
+    const request = new Request(input, init)
+    for (let attempt = 0; ; attempt++) {
+      const response = await fetch(request.clone())
+      if (response.status !== 429 || attempt >= policy.maxRetries) return response
+      const delay = compute429DelayMs(attempt, policy, response.headers.get('retry-after'), rand)
+      // 丢弃 429 响应体，释放连接；失败忽略。
+      try { await response.body?.cancel() } catch { /* ignore */ }
+      console.warn(`[chain-config] RPC 429 — ${delay}ms 后重试 (${attempt + 1}/${policy.maxRetries})`)
+      await sleep(delay)
+    }
+  }
+}
+
+const rpcFetch429 = createRpcFetch429()
+
 /**
  * 构建带鉴权头的 viem transport —— 所有 viem 客户端（public / wallet / AA SDK 注入）
  * 都应经此创建，避免下沉到 Keel 后因缺 `Authorization: Bearer` 收到 401。
+ *
+ * 429 退避由 `rpcFetch429` 统一处理；`retryCount: 0` 关闭 viem 内建重试，
+ * 避免两层重试在配额耗尽时叠加放大请求量。
  */
 export function rpcTransport(chain: ChainKey): Transport {
   const headers = rpcHeadersFor(chain)
-  return http(
-    rpcUrlFor(chain),
-    Object.keys(headers).length > 0 ? { fetchOptions: { headers } } : undefined,
-  )
+  return http(rpcUrlFor(chain), {
+    fetchFn: rpcFetch429,
+    retryCount: 0,
+    ...(Object.keys(headers).length > 0 ? { fetchOptions: { headers } } : {}),
+  })
 }
 
 /**
@@ -238,6 +328,16 @@ export function rpcFetchRequestFor(chain: ChainKey): FetchRequest {
 const providerCache = new Map<ChainKey, JsonRpcProvider>()
 
 /**
+ * 单次 HTTP 请求里最多合并几个 JSON-RPC 调用。
+ *
+ * Keel chain-rpc 自 2026-11-07 起限制 `batch ≤ 20`，超限直接返回 `400 / -32600
+ * batch size exceeds 20`。ethers v6 的 `JsonRpcProvider` 默认 `batchMaxCount = 100`，
+ * 并发的读调用会被合并成一个大 batch（实测出现过 batch=80），因此必须显式压到 20；
+ * 设为 1 会关闭 batching（每个调用一个请求，RPM 会翻几倍），不采用。
+ */
+export const MAX_RPC_BATCH = 20
+
+/**
  * 进程内单例 ethers provider（每链一个）。
  *
  * **必须复用，不要每次 `new`**：ethers v6 在启动探测 `getNetwork()` 失败后会每秒
@@ -250,6 +350,7 @@ export function getProvider(chain: ChainKey): JsonRpcProvider {
   if (!provider) {
     provider = new JsonRpcProvider(rpcFetchRequestFor(chain), CHAINS[chain].chainId, {
       staticNetwork: true,
+      batchMaxCount: MAX_RPC_BATCH,
     })
     providerCache.set(chain, provider)
   }
@@ -265,8 +366,6 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionManager: config.subscriptionManager,
     a2aProtocol: config.a2aProtocol,
     reputationRegistry: config.reputationRegistry,
-    configurationRegistry: config.configurationRegistry,
-    multiEndpoint: config.multiEndpoint,
     paymentReputationOracle: '',
     paymentReputationOracleV2: '',
     validationRegistry: '',
@@ -285,8 +384,6 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionManager: config.subscriptionManagerBsc,
     a2aProtocol: config.a2aProtocolBsc,
     reputationRegistry: config.reputationRegistryBsc,
-    configurationRegistry: config.configurationRegistryBsc,
-    multiEndpoint: config.multiEndpointBsc,
     paymentReputationOracle: config.paymentReputationOracleBsc,
     paymentReputationOracleV2: config.paymentReputationOracleV2Bsc,
     validationRegistry: config.validationRegistryBsc,
@@ -306,8 +403,6 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionManager: config.subscriptionManagerEthereum,
     a2aProtocol: config.a2aProtocolEthereum,
     reputationRegistry: config.reputationRegistryEthereum,
-    configurationRegistry: config.configurationRegistryEthereum,
-    multiEndpoint: config.multiEndpointEthereum,
     paymentReputationOracle: config.paymentReputationOracleEthereum,
     paymentReputationOracleV2: config.paymentReputationOracleV2Ethereum,
     validationRegistry: config.validationRegistryEthereum,
@@ -326,8 +421,6 @@ export const CHAINS: Record<ChainKey, ChainInfo> = {
     subscriptionManager: config.subscriptionManagerBase,
     a2aProtocol: config.a2aProtocolBase,
     reputationRegistry: config.reputationRegistryBase,
-    configurationRegistry: config.configurationRegistryBase,
-    multiEndpoint: config.multiEndpointBase,
     paymentReputationOracle: config.paymentReputationOracleBase,
     paymentReputationOracleV2: config.paymentReputationOracleV2Base,
     validationRegistry: config.validationRegistryBase,
@@ -358,6 +451,46 @@ export function isCanonicalIdentity(chain: ChainKey): boolean {
 
 /** 已注册链名的运行时集合（normalizeChain 的白名单来源，即 CHAINS 的键）。 */
 const CHAIN_KEYS = Object.keys(CHAINS) as ChainKey[]
+
+/**
+ * P0-3：读链入口应走内网（同 VPC），避免绕 Cloudflare 多跳往返。
+ *
+ * 2026-11-08 起 Keel 收敛入口：`rpc-gw.0xainet.top` 是官方推荐的专线入口，**不再告警**；
+ * 2026-11-12 起新增的独立 RPC 入口 `rpc.keel.codes`（HA）同样**不再告警**；
+ * `keel.codes`（公网 CF 路径，仍可用但多跳）与 `infrax.0xainet.top`（旧域名，已下线
+ * Chain-RPC 路由）仍需提示。地址由 InfraX 提供（放行安全组），这里只告警不拒绝启动：
+ * 地址切换属于 .env 变更，改完重启即生效。
+ */
+const ALLOWED_GATEWAY_RPC_HOSTS = ['rpc.keel.codes']
+const PUBLIC_GATEWAY_RPC_HOSTS = ['keel.codes', 'infrax.0xainet.top']
+
+export function warnIfPublicGatewayRpc(): void {
+  const entries: Array<[string, string]> = [
+    ['CHAIN_RPC_URL', config.chainRpcUrl],
+    ['CHAIN_RPC_URL_SEPOLIA', config.chainRpcUrlSepolia],
+    ['CHAIN_RPC_URL_BSC', config.chainRpcUrlBsc],
+    ['CHAIN_RPC_URL_ETHEREUM', config.chainRpcUrlEthereum],
+    ['CHAIN_RPC_URL_BASE', config.chainRpcUrlBase],
+  ]
+  for (const [name, url] of entries) {
+    if (!url) continue
+    const host = (() => {
+      try {
+        return new URL(url).hostname.toLowerCase()
+      } catch {
+        return ''
+      }
+    })()
+    if (ALLOWED_GATEWAY_RPC_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) continue
+    if (!PUBLIC_GATEWAY_RPC_HOSTS.some((h) => host === h || host.endsWith(`.${h}`))) continue
+    console.warn(
+      `[chain-config] ${name} 指向公网网关 ${host} —— 请改用 Keel 独立 RPC 入口` +
+        '（https://rpc.keel.codes/v1/jsonrpc/<chain>，读写）、专线入口' +
+        '（https://rpc-gw.0xainet.top/v1/jsonrpc/<chain>）或同 VPC 内网入口' +
+        '（http://10.x.x.x:9130/v1/wallet/chain/rpc/<chain>），否则会多跳公网往返并挤占上游 RPM 配额。'
+    )
+  }
+}
 
 /**
  * 启动期链槽校验（P1.3 遗留项）。

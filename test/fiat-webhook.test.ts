@@ -6,14 +6,11 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 
 const bindTenantPlanMock = vi.hoisted(() => vi.fn())
 
-vi.mock('../src/services/payments-bridge', () => ({
-  paymentsBridge: { bindTenantPlan: bindTenantPlanMock },
-}))
-
 vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
 }))
 
+import { bindPaymentsBridgePort } from '../src/shared/contracts'
 import { handleStripeEvent } from '../src/services/fiat-webhook'
 
 function event(type: string, object: Record<string, unknown>) {
@@ -28,6 +25,7 @@ const TENANT_META = {
 
 beforeEach(() => {
   bindTenantPlanMock.mockReset().mockResolvedValue(undefined)
+  bindPaymentsBridgePort({ bindTenantPlan: bindTenantPlanMock })
 })
 
 describe('checkout.session.completed — tenant-plan', () => {

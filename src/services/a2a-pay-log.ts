@@ -10,24 +10,12 @@
 
 import { getPool } from '../lib/db'
 import type { A2APaymentLogInfo } from './a2a-events'
+import { a2aTaskRef, PENDING_RAIL, type PaymentRail } from '../shared/a2a-ref'
+import type { A2APaymentLogPort } from '../shared/contracts'
 
-/** A2A 按次付费的实际支付方式（a2a_pay_log.rail）。历史记录为 null。 */
-export type PaymentRail = 'x402' | 'sessionKey'
-
-/**
- * PC-2 审计占位标记：`ActoraPaymentStore.recordAccessDeduction` 先写入该值占位
- * （ref_id 幂等短路），扣费成功后由调用方回填真实 rail，扣费失败由
- * `deleteAccessDeduction` 据此回滚。绝不会与真实 rail / 历史 null 混淆。
- */
-export const PENDING_RAIL = '__pending__'
-
-/** 任务 ref 前缀约定（见文件头说明）。 */
-export const TASK_REF_PREFIX = 'task:'
-
-/** 由任务 id 构造统一 ref_id：`task:<id>`。 */
-export function a2aTaskRef(taskId: number): string {
-  return `${TASK_REF_PREFIX}${taskId}`
-}
+// P3-2a 纯逻辑下沉：PaymentRail / PENDING_RAIL / TASK_REF_PREFIX / a2aTaskRef
+// 已迁至 shared/a2a-ref.ts，本文件保留 loadTaskPayments 并 re-export 原符号。
+export * from '../shared/a2a-ref'
 
 /** 按任务 ref 从审计表加载实际扣费明细（AItrader REQ-4）。 */
 export async function loadTaskPayments(taskId: number): Promise<A2APaymentLogInfo[]> {
@@ -48,3 +36,6 @@ export async function loadTaskPayments(taskId: number): Promise<A2APaymentLogInf
     createdAt: r.created_at.toISOString(),
   }))
 }
+
+/** P3-2c：G3 → G4 端口薄绑定（loadPayments 直连 loadTaskPayments；rail 结构与契约等价，无需断言）。 */
+export const a2aPaymentLogPort: A2APaymentLogPort = { loadPayments: loadTaskPayments }

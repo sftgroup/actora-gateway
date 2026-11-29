@@ -1,8 +1,8 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — A2A Task Event Hub
 // ---------------------------------------------------------------------------
-// In-process pub/sub for A2A task status transitions (awaiting_payment /
-// completed / failed / resumed). The a2a-worker emits events; the SSE route
+// In-process pub/sub for A2A task status transitions (pending / processing /
+// completed / failed). The a2a-worker emits events; the SSE route
 // (GET /api/v1/a2a/tasks/:id/events) subscribes and forwards them to the
 // client. `latest` keeps the most recent event per task so a late subscriber
 // can replay the current state immediately.
@@ -23,13 +23,6 @@ export interface A2ATaskPaymentInfo {
   priceUsdCents?: number
   targetAgentId: number
   ref: string
-  /** AItrader REQ-2：任务挂起时可用的付款选项，供前端渲染支付引导。 */
-  payOptions?: {
-    prepay: boolean
-    sessionKey: boolean
-    /** P6.2：花费策略拦截信息（超限 / 待审批 / 已拒绝）。 */
-    spendPolicy?: { code: string; reason: string; approvalId?: number }
-  }
 }
 
 /** AItrader REQ-4：单笔实际扣费明细（源自 a2a_pay_log 审计表）。 */
@@ -40,7 +33,7 @@ export interface A2APaymentLogInfo {
   /** 结算代币合约地址；null = 原生币（历史记录）。 */
   token?: string | null
   refId: string
-  /** 实际支付方式：'x402'（预存 ledger）| 'sessionKey'；历史记录为 null。 */
+  /** 实际支付方式：现行仅 'x402'（直付 USDC）；'sessionKey' 为 2026-11-08 前的历史行。 */
   rail?: PaymentRail | null
   createdAt: string
 }

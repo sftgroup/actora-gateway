@@ -8,13 +8,13 @@
 // 业务分支从路由层下沉到服务层，路由只负责参数解析与 HTTP 响应映射。业务编排涉及：
 //   - paymentsService   （chain 通用引擎调用）
 //   - paymentsBridge    （x402 订阅注册、平台套餐绑定）
-//   - a2aPeriodService  （a2a intent）
+//   - a2aService  （a2a intent）
 // ---------------------------------------------------------------------------
 
 import type { ChainKey, PaymentPeriod } from '@keelcodes/payments'
 import { paymentsService } from './payments'
 import { paymentsBridge } from './payments-bridge'
-import { a2aPeriodService } from './payments-a2a-period'
+import { a2aService } from './payments-a2a'
 import { verifyAndCredit, x402Available } from './x402'
 import { prepareSubscriptionPayment } from './x402-subscription'
 import type { ChainKey as GatewayChainKey } from './chain-config'
@@ -229,9 +229,8 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       if (!subscriber || !agentId || planId === undefined || !txHash) {
         throw new PaymentIntentError(400, 'x402: subscriber, agentId, planId and txHash are required')
       }
-      // 收款通道与结算资产：
-      //   rail=escrow → 付进 x402 托管金库；asset=USDC → ERC-20 直付。
-      //   默认 direct + 原生币：钱直达开发者的 payout_address。
+      // 结算资产：asset=USDC → ERC-20 直付；缺省 direct + 原生币，
+      // 钱直达开发者的 payout_address（escrow 已下线）。
       const isNativeAsset = !asset || /^0x0{40}$/i.test(asset)
       const prepared = await prepareSubscriptionPayment({
         agentId,
@@ -254,7 +253,7 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
         jobId,
         milestoneId,
         expectedUnits: payment.expectedUnits,
-        // 校验绑定收款方（payout / escrow）与金额下限；chain 已解析。
+        // 校验绑定收款方（开发者 payout_address）与金额下限；chain 已解析。
         verify: (tx, ch) => payment.verify(tx, ch as unknown as Parameters<typeof payment.verify>[1]),
       })
       if (!registered) {
@@ -279,7 +278,7 @@ export async function createPaymentIntent(p: CreatePaymentIntentParams): Promise
       if (!subscriber || !a2aAmount) {
         throw new PaymentIntentError(400, 'a2a: subscriber and valueWei are required')
       }
-      const result = await a2aPeriodService.createA2AIntent({
+      const result = await a2aService.createA2AIntent({
         payer: subscriber,
         amountWei: String(a2aAmount),
         payee,

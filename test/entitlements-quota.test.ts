@@ -5,7 +5,7 @@
 //   · 发放落 quota；判权要求 used < quota；
 //   · 消耗是原子自增，未设配额 / 已用尽时不扣减（返回 false）；
 //   · 免费额度只发一次（ON CONFLICT DO NOTHING）；
-//   · 自动发放读 `agent_specs.card.freeQuota`，未声明时完全无副作用；
+//   · 自动发放读 G4 只读副本 `rm_agent_specs.card.freeQuota`，副本缺失 / 非法时完全无副作用；
 //   · Admin 发放接受 quota，非法值 400。
 // ---------------------------------------------------------------------------
 import { describe, it, expect, vi, beforeEach } from 'vitest'
@@ -21,7 +21,7 @@ vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }))
 
-vi.mock('../src/services/agent-spec', () => ({ getAgentSpec: specMock }))
+vi.mock('../src/services/free-quota-rm', () => ({ getSpecCardForQuota: specMock }))
 
 import {
   clearEntitlementCache,
@@ -30,7 +30,11 @@ import {
   grantFreeQuotaOnce,
   hasActiveEntitlement,
 } from '../src/services/entitlements'
-import { tryAutoGrantFreeQuota, AUTO_FREE_QUOTA_REFERENCE } from '../src/services/free-quota'
+import {
+  tryAutoGrantFreeQuota,
+  declaredFreeQuota,
+  AUTO_FREE_QUOTA_REFERENCE,
+} from '../src/services/free-quota'
 import { adminAuth } from '../src/middleware/adminAuth'
 import entitlementsRouter from '../src/routes/admin-entitlements'
 
@@ -120,15 +124,38 @@ describe('grantFreeQuotaOnce — 只发一次', () => {
   })
 })
 
-describe('tryAutoGrantFreeQuota — 读描述源', () => {
-  it('未声明 freeQuota → false 且不写库', async () => {
-    specMock.mockResolvedValue({ card: {} })
+describe('declaredFreeQuota — 读 G4 只读副本 rm_agent_specs', () => {
+  it('副本行 freeQuota=3 → 3', async () => {
+    specMock.mockResolvedValue({ card: { freeQuota: 3 }, specVersion: '1.0' })
+    expect(await declaredFreeQuota('bsc', 7)).toBe(3)
+    expect(specMock).toHaveBeenCalledWith('bsc', 7)
+  })
+
+  it('freeQuota=0 / 字符串 / 缺失 → null', async () => {
+    for (const card of [{ freeQuota: 0 }, { freeQuota: 'abc' }, {}]) {
+      specMock.mockResolvedValue({ card, specVersion: '1.0' })
+      expect(await declaredFreeQuota('bsc', 7)).toBeNull()
+    }
+  })
+
+  it('无副本行 → null（fail-closed，不回源）', async () => {
+    specMock.mockResolvedValue(null)
+    expect(await declaredFreeQuota('bsc', 7)).toBeNull()
+  })
+})
+
+describe('tryAutoGrantFreeQuota — 读 G4 只读副本', () => {
+  it('未声明 / 无副本 → false 且不写库', async () => {
+    specMock.mockResolvedValue({ card: {}, specVersion: '1.0' })
+    expect(await tryAutoGrantFreeQuota('0xabc', 7, 'bsc')).toBe(false)
+
+    specMock.mockResolvedValue(null)
     expect(await tryAutoGrantFreeQuota('0xabc', 7, 'bsc')).toBe(false)
     expect(queryMock).not.toHaveBeenCalled()
   })
 
   it('声明 freeQuota → 用固定 reference 发放', async () => {
-    specMock.mockResolvedValue({ card: { freeQuota: 3 } })
+    specMock.mockResolvedValue({ card: { freeQuota: 3 }, specVersion: '1.0' })
     queryMock.mockResolvedValue({ rows: [{ id: 'e1' }] })
 
     expect(await tryAutoGrantFreeQuota('0xABC', 7, 'bsc')).toBe(true)
@@ -140,7 +167,7 @@ describe('tryAutoGrantFreeQuota — 读描述源', () => {
 
   it('非法值（0 / 负数 / 字符串）不触发发放', async () => {
     for (const v of [0, -1, 'many']) {
-      specMock.mockResolvedValue({ card: { freeQuota: v } })
+      specMock.mockResolvedValue({ card: { freeQuota: v }, specVersion: '1.0' })
       expect(await tryAutoGrantFreeQuota('0xabc', 7, 'bsc')).toBe(false)
     }
     expect(queryMock).not.toHaveBeenCalled()

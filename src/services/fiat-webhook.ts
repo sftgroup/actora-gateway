@@ -12,8 +12,9 @@
 // ---------------------------------------------------------------------------
 
 import type { StripeEvent } from './stripe'
-import { paymentsBridge } from './payments-bridge'
+import { findTenantIdByAddress, normalizeEmail } from './walletless-identity'
 import { log } from './chain-data-reader'
+import { claimCodesPort, paymentsBridgePort, type FiatWebhookPort } from '../shared/contracts'
 
 export async function handleStripeEvent(event: StripeEvent): Promise<void> {
   switch (event.type) {
@@ -39,7 +40,25 @@ export async function handleStripeEvent(event: StripeEvent): Promise<void> {
         log.warn(`stripe ${event.type}: tenant-plan missing tenant_plan_id (subscriber=${subscriber})`)
         return
       }
-      await paymentsBridge.bindTenantPlan({ subscriber, planId: tenantPlanId, reference: providerSubId })
+      // 端口在使用点取：调用方 routes/payments/webhook.ts 的 try/catch 只记日志并
+      // next(err)（回 500 让 Stripe 重投），不吞「未绑定」，故无需提前到 try 外。
+      await paymentsBridgePort().bindTenantPlan({ subscriber, planId: tenantPlanId, reference: providerSubId })
+
+      // 无钱包用户：支付成功后发一次性领取码，/claim 用 session_id 换 API Key。
+      const email = normalizeEmail(meta.email)
+      if (email) {
+        const tenantId = await findTenantIdByAddress(subscriber)
+        if (tenantId) {
+          await claimCodesPort().createClaim({
+            tenantId,
+            email,
+            purpose: 'tenant-plan',
+            sessionId: String(session.id ?? ''),
+          })
+        } else {
+          log.warn(`stripe ${event.type}: tenant-plan paid but tenant missing (subscriber=${subscriber})`)
+        }
+      }
       return
     }
 
@@ -47,4 +66,11 @@ export async function handleStripeEvent(event: StripeEvent): Promise<void> {
       // 平台套餐不设到期时间，invoice.* / subscription.* 无需落账。
       log.info(`stripe webhook ignored: ${event.type}`)
   }
+}
+
+// ── P3-3a A 段：端口实现对象（仅供组合根装配） ─────────────────────────────
+// 契约用 StripeEventLike（object: Record<string, unknown>），实现按 StripeEvent 收窄；
+// 单点断言，不加 try/catch、不改返回语义（仍 Promise<void>）。
+export const fiatWebhookPort: FiatWebhookPort = {
+  handleStripeEvent: (event) => handleStripeEvent(event as StripeEvent),
 }

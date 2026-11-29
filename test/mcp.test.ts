@@ -52,10 +52,10 @@ const textOf = (body: any): string => body?.result?.content?.[0]?.text ?? ''
 // ── tools/list ────────────────────────────────────────────────────────────
 
 describe('MCP tools/list — marketplace & tenant tools', () => {
-  it('registers the 9 marketplace / tenant tools (52 total)', async () => {
+  it('registers the 9 marketplace / tenant tools (53 total)', async () => {
     const res = await request(app).post('/mcp').send({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     const names: string[] = res.body.result.tools.map((t: any) => t.name)
-    expect(names).toHaveLength(52)
+    expect(names).toHaveLength(53)
     for (const n of [
       'actora_listing_get',
       'actora_listing_set',
@@ -142,7 +142,7 @@ describe('MCP scopes — /mcp/platform and /mcp/tenant', () => {
 
   it('platform scope exposes developer tools only', async () => {
     const names = await listAt('/mcp/platform')
-    expect(names).toHaveLength(43)
+    expect(names).toHaveLength(44)
     expect(names).toContain('actora_identity_list')
     expect(names).toContain('actora_listing_set')
     expect(names).not.toContain('actora_gateway_chat')
@@ -163,9 +163,9 @@ describe('MCP scopes — /mcp/platform and /mcp/tenant', () => {
     expect(res.body.error.code).toBe(-32601)
   })
 
-  it('keeps /mcp as the aggregate surface (52)', async () => {
+  it('keeps /mcp as the aggregate surface (53)', async () => {
     const names = await listAt('/mcp')
-    expect(names).toHaveLength(52)
+    expect(names).toHaveLength(53)
   })
 })
 

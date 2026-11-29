@@ -9,13 +9,25 @@ import request from 'supertest'
 
 const queryMock = vi.hoisted(() => vi.fn())
 const getPlanMock = vi.hoisted(() => vi.fn())
+const ensureTenantMock = vi.hoisted(() => vi.fn())
+const findTenantMock = vi.hoisted(() => vi.fn())
+const createClaimMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: queryMock }) }))
 vi.mock('../src/services/chain-data-reader', () => ({
   log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
   chainDataReader: { getPlan: getPlanMock },
 }))
+vi.mock('../src/services/walletless-identity', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/walletless-identity')>()
+  return {
+    ...actual,
+    ensureWalletlessTenant: ensureTenantMock,
+    findTenantIdByAddress: findTenantMock,
+  }
+})
 
+import { bindClaimCodesPort } from '../src/shared/contracts'
 import fiatRouter from '../src/routes/fiat'
 
 const app = express()
@@ -64,6 +76,23 @@ function post(path: string, body: string, signature: string, header = 'Stripe-Si
 beforeEach(() => {
   queryMock.mockReset()
   getPlanMock.mockReset()
+  ensureTenantMock.mockReset()
+  findTenantMock.mockReset()
+  createClaimMock.mockReset()
+  ensureTenantMock.mockImplementation(async (email: string) => ({
+    tenantId: 'tenant-walletless',
+    address: `stripe:${email}`,
+  }))
+  findTenantMock.mockResolvedValue('tenant-walletless')
+  createClaimMock.mockResolvedValue({
+    code: `claim_${'ab'.repeat(24)}`,
+    claimUrl: 'https://actora.codes/claim?code=claim_abab',
+  })
+  bindClaimCodesPort({
+    createClaim: createClaimMock,
+    consumeBySession: vi.fn(),
+    consumeByCode: vi.fn(),
+  })
 })
 
 describe('POST /api/v1/fiat/publisher-webhook/:chain/:agentId', () => {
@@ -213,5 +242,117 @@ describe('POST /api/v1/fiat/publisher-webhook/:chain/:agentId', () => {
     expect(res.status).toBe(200)
     expect(res.body.received).toBe(true)
     expect(res.body.ignored).toMatch(/unsupported event type/)
+  })
+})
+
+describe('POST /api/v1/fiat/publisher-webhook — 无钱包订阅者（邮箱）', () => {
+  function emailPaidEvent(): string {
+    return stripeEvent(
+      'checkout.session.completed',
+      {
+        id: 'cs_email_1',
+        subscription: 'sub_email_1',
+        metadata: {
+          subscriber_email: 'Buyer@Example.com',
+          plan_id: String(PLAN_ID),
+          amount_cents: '1900',
+        },
+      },
+      'evt_email_1',
+    )
+  }
+
+  it('邮箱订阅首次开通 → 派生身份、落库并返回一次性领取码', async () => {
+    queue(
+      { rows: [{ payment_webhook_secret: SECRET }] }, // 1) 读密钥
+      { rows: [{}] }, // 2) central_plans 校验
+      { rows: [] }, // 3) 首次开通判断（无历史）
+      { rows: [{ id: 11, expires_at: '2026-12-02T00:00:00.000Z' }] }, // 4) INSERT
+      { rows: [] }, // 5) 补写 subscriber_email
+    )
+    const body = emailPaidEvent()
+
+    const res = await post(`/api/v1/fiat/publisher-webhook/central/${AGENT_ID}`, body, sign(body))
+
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({
+      received: true,
+      subscriptionId: 11,
+      claimCode: `claim_${'ab'.repeat(24)}`,
+      claimUrl: expect.stringContaining('/claim?code='),
+    })
+    expect(ensureTenantMock).toHaveBeenCalledWith('buyer@example.com')
+    expect(findTenantMock).toHaveBeenCalledWith('stripe:buyer@example.com')
+    expect(createClaimMock).toHaveBeenCalledWith({
+      tenantId: 'tenant-walletless',
+      email: 'buyer@example.com',
+      purpose: 'agent-subscription',
+      agentId: AGENT_ID,
+      chain: 'central',
+    })
+    const insert = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('INSERT INTO fiat_subscriptions'),
+    )
+    expect(insert![1][0]).toBe('stripe:buyer@example.com')
+    const emailUpdate = queryMock.mock.calls.find(([sql]) =>
+      String(sql).includes('UPDATE fiat_subscriptions SET subscriber_email'),
+    )
+    expect(emailUpdate![1]).toEqual(['sub_email_1', 'buyer@example.com'])
+  })
+
+  it('非 EVM subscriber 且没有邮箱 → 400，不落库', async () => {
+    queue({ rows: [{ payment_webhook_secret: SECRET }] })
+    const body = stripeEvent(
+      'checkout.session.completed',
+      { id: 'cs_2', subscription: 'sub_2', metadata: { subscriber: 'not-a-wallet', plan_id: String(PLAN_ID) } },
+      'evt_email_2',
+    )
+
+    const res = await post(`/api/v1/fiat/publisher-webhook/central/${AGENT_ID}`, body, sign(body))
+
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/subscriber_email/)
+    expect(ensureTenantMock).not.toHaveBeenCalled()
+    expect(
+      queryMock.mock.calls.some(([sql]) => String(sql).includes('INSERT INTO fiat_subscriptions')),
+    ).toBe(false)
+  })
+
+  it('非首次开通（重复事件）→ 不发新的领取码', async () => {
+    queue(
+      { rows: [{ payment_webhook_secret: SECRET }] },
+      { rows: [{}] },
+      { rows: [{}] }, // 已有订阅历史
+      { rows: [{ id: 11, expires_at: '2026-12-02T00:00:00.000Z' }] },
+      { rows: [] },
+    )
+    const body = emailPaidEvent()
+
+    const res = await post(`/api/v1/fiat/publisher-webhook/central/${AGENT_ID}`, body, sign(body))
+
+    expect(res.status).toBe(200)
+    expect(res.body.claimCode).toBeUndefined()
+    expect(createClaimMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('GET /api/v1/fiat/status — subscriber 归一化', () => {
+  it('校验和大小写地址 → 按小写查询并返回 active', async () => {
+    queue({ rows: [{ id: 9, subscriber: SUBSCRIBER.toLowerCase() }] })
+
+    const res = await request(app)
+      .get('/api/v1/fiat/status')
+      .query({ subscriber: SUBSCRIBER, agentId: AGENT_ID })
+
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({ subscriber: SUBSCRIBER.toLowerCase(), active: true })
+    expect(queryMock.mock.calls[0][1]).toEqual([SUBSCRIBER.toLowerCase(), AGENT_ID])
+  })
+
+  it('缺参 → 400', async () => {
+    const res = await request(app).get('/api/v1/fiat/status').query({ subscriber: SUBSCRIBER })
+
+    expect(res.status).toBe(400)
+    expect(queryMock).not.toHaveBeenCalled()
   })
 })

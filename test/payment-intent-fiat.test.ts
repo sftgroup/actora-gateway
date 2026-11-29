@@ -22,10 +22,14 @@ vi.mock('../src/services/payments', () => ({ paymentsService: {} }))
 vi.mock('../src/services/payments-bridge', () => ({
   paymentsBridge: { resolveTenantPlanFiatCents: resolveTenantPlanFiatCentsMock },
 }))
-vi.mock('../src/services/payments-a2a-period', () => ({ a2aPeriodService: {} }))
+vi.mock('../src/services/payments-a2a', () => ({ a2aService: {} }))
 vi.mock('../src/services/x402', () => ({ verifyAndCredit: vi.fn(), x402Available: () => false }))
-vi.mock('../src/services/agent-payout', () => ({ resolveAgentPayee: vi.fn() }))
 vi.mock('../src/services/x402-direct', () => ({ verifyNativePaymentTo: vi.fn() }))
+
+// 本文件不绑定 AgentPayeePort：agent-subscription 的 fiat 分支在
+// prepareSubscriptionPayment（唯一 payee 调用点）之前就恒 409（平台不代收），
+// 链路触达不到端口。若将来有用例让 fiat 走到 x402-subscription，需在此
+// bindAgentPayeePort({ payee: ... }) 后再断言。
 
 import { createPaymentIntent, PaymentIntentError } from '../src/services/payment-intents'
 

@@ -7,7 +7,9 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 const MANAGED = [
   'RPC_URL_BSC',
   'CHAIN_RPC_URL',
+  'CHAIN_RPC_URL_SEPOLIA',
   'CHAIN_RPC_URL_BSC',
+  'CHAIN_RPC_URL_ETHEREUM',
   'CHAIN_RPC_URL_BASE',
   'CHAIN_RPC_KEY',
   'CHAIN_RPC_KEY_BSC',
@@ -109,5 +111,79 @@ describe('rpcHeadersFor — Keel Chain RPC 鉴权头', () => {
     const request = rpcFetchRequestFor('bsc')
     expect(request.url).toBe('https://keel.codes/v1/wallet/chain/rpc/bsc')
     expect(request.getHeader('authorization')).toBe('Bearer sk_wallet_bsc')
+  })
+})
+
+describe('warnIfPublicGatewayRpc — 同机读链绕公网告警（P0-3）', () => {
+  it('公网网关域名 → 打 WARN 并点名变量', async () => {
+    const { warnIfPublicGatewayRpc } = await loadChainConfig({
+      CHAIN_RPC_URL: undefined,
+      CHAIN_RPC_URL_SEPOLIA: undefined,
+      CHAIN_RPC_URL_ETHEREUM: undefined,
+      CHAIN_RPC_URL_BASE: undefined,
+      CHAIN_RPC_URL_BSC: 'https://keel.codes/v1/wallet/chain/rpc/bsc',
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warnIfPublicGatewayRpc()
+    const output = warn.mock.calls.map((c) => String(c[0])).join('\n')
+    expect(output).toContain('CHAIN_RPC_URL_BSC')
+    expect(output).toContain('keel.codes')
+    warn.mockRestore()
+  })
+
+  it('infrax.0xainet.top（无 RPC location 的旧域名）→ 告警', async () => {
+    const { warnIfPublicGatewayRpc } = await loadChainConfig({
+      CHAIN_RPC_URL: undefined,
+      CHAIN_RPC_URL_SEPOLIA: undefined,
+      CHAIN_RPC_URL_ETHEREUM: undefined,
+      CHAIN_RPC_URL_BASE: undefined,
+      CHAIN_RPC_URL_BSC: 'https://infrax.0xainet.top/v1/wallet/chain/rpc/bsc',
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warnIfPublicGatewayRpc()
+    expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).toContain('infrax.0xainet.top')
+    warn.mockRestore()
+  })
+
+  it('rpc-gw.0xainet.top（2026-11-08 起的官方专线入口）→ 不告警', async () => {
+    const { warnIfPublicGatewayRpc } = await loadChainConfig({
+      CHAIN_RPC_URL: undefined,
+      CHAIN_RPC_URL_SEPOLIA: undefined,
+      CHAIN_RPC_URL_ETHEREUM: undefined,
+      CHAIN_RPC_URL_BASE: undefined,
+      CHAIN_RPC_URL_BSC: 'https://rpc-gw.0xainet.top/v1/jsonrpc/bsc',
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warnIfPublicGatewayRpc()
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('rpc.keel.codes（2026-11-12 起的独立 RPC 入口）→ 不告警', async () => {
+    const { warnIfPublicGatewayRpc } = await loadChainConfig({
+      CHAIN_RPC_URL: undefined,
+      CHAIN_RPC_URL_SEPOLIA: undefined,
+      CHAIN_RPC_URL_ETHEREUM: undefined,
+      CHAIN_RPC_URL_BASE: undefined,
+      CHAIN_RPC_URL_BSC: 'https://rpc.keel.codes/v1/rpc/bsc',
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warnIfPublicGatewayRpc()
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
+  })
+
+  it('内网入口 → 不告警', async () => {
+    const { warnIfPublicGatewayRpc } = await loadChainConfig({
+      CHAIN_RPC_URL: undefined,
+      CHAIN_RPC_URL_SEPOLIA: undefined,
+      CHAIN_RPC_URL_ETHEREUM: undefined,
+      CHAIN_RPC_URL_BASE: undefined,
+      CHAIN_RPC_URL_BSC: 'http://10.0.0.8:9130/v1/wallet/chain/rpc/bsc',
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    warnIfPublicGatewayRpc()
+    expect(warn).not.toHaveBeenCalled()
+    warn.mockRestore()
   })
 })

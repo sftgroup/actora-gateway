@@ -19,16 +19,19 @@ vi.mock('../src/services/agent-access', () => ({
   resolveAgentAccess: resolveAgentAccessMock,
 }))
 
-vi.mock('../src/services/agent-access-pay', () => ({
-  canAccessAgentOrPay: canAccessAgentOrPayMock,
-}))
-
 import {
   hasActiveEntitlement,
   grantEntitlement,
   revokeEntitlement,
   clearEntitlementCache,
+  entitlementPort,
 } from '../src/services/entitlements'
+import { freeQuotaPort } from '../src/services/free-quota'
+import {
+  bindAgentPayGatePort,
+  bindEntitlementPort,
+  bindFreeQuotaPort,
+} from '../src/shared/contracts'
 import { authorizeAgentCall } from '../src/services/agent-authorization'
 
 const SUB = '0xabc'
@@ -41,6 +44,9 @@ beforeEach(() => {
   queryMock.mockResolvedValue({ rows: [], rowCount: 0 })
   resolveAgentAccessMock.mockResolvedValue({ chain: 'bsc', granted: false })
   canAccessAgentOrPayMock.mockResolvedValue({ allowed: false, mode: 'denied', amountWei: '0' })
+  bindAgentPayGatePort({ canAccessOrPay: canAccessAgentOrPayMock })
+  bindEntitlementPort(entitlementPort)
+  bindFreeQuotaPort(freeQuotaPort)
 })
 
 describe('entitlements', () => {
@@ -104,6 +110,33 @@ describe('authorizeAgentCall', () => {
     expect(canAccessAgentOrPayMock).not.toHaveBeenCalled()
   })
 
+  it('免费 Agent（无订阅计划 / 无按次价）→ 放行，不触发付费判定', async () => {
+    queryMock.mockImplementation(async (sql: string) => {
+      const text = String(sql)
+      if (text.includes('FROM agents')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    })
+
+    const auth = await authorizeAgentCall(SUB, AGENT, { allowPay: true })
+
+    expect(auth).toEqual({ allowed: true, chain: 'bsc' })
+    expect(canAccessAgentOrPayMock).not.toHaveBeenCalled()
+  })
+
+  it('有活跃订阅计划 → 不按免费放行，继续原判定', async () => {
+    queryMock.mockImplementation(async (sql: string) => {
+      const text = String(sql)
+      if (text.includes('FROM agents')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
+      if (text.includes('FROM subscription_plans')) return { rows: [{ '?column?': 1 }], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    })
+
+    const auth = await authorizeAgentCall(SUB, AGENT, { allowPay: true })
+
+    expect(auth.allowed).toBe(false)
+    expect(canAccessAgentOrPayMock).toHaveBeenCalled()
+  })
+
   it('不允许按次付费（工单路径）→ 403 AGENT_ACCESS_DENIED', async () => {
     const auth = await authorizeAgentCall(SUB, AGENT, { allowPay: false })
 
@@ -113,25 +146,23 @@ describe('authorizeAgentCall', () => {
     expect(canAccessAgentOrPayMock).not.toHaveBeenCalled()
   })
 
-  it('未订阅 + 需要付款 → 402（透传 payment / spendCode / approvalId）', async () => {
+  it('未订阅 + 需要付款 → 402（透传 payment / spendCode）', async () => {
     canAccessAgentOrPayMock.mockResolvedValue({
       allowed: false,
       mode: 'denied',
       amountWei: '0',
       insufficient: true,
       payment: PAYMENT,
-      spendCode: 'APPROVAL_REQUIRED',
-      reason: '超过审批阈值',
-      approvalId: 12,
+      spendCode: 'SUBSCRIPTION_REQUIRED',
+      reason: 'Agent #7 需要订阅后才能调用',
     })
 
     const auth = await authorizeAgentCall(SUB, AGENT, { allowPay: true })
 
     expect(auth.allowed).toBe(false)
     expect(auth.status).toBe(402)
-    expect(auth.code).toBe('APPROVAL_REQUIRED')
+    expect(auth.code).toBe('SUBSCRIPTION_REQUIRED')
     expect(auth.payment).toEqual(PAYMENT)
-    expect(auth.approvalId).toBe(12)
   })
 
   it('收款地址未配置 → 409，且不得退化为 402', async () => {

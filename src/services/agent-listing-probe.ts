@@ -10,6 +10,8 @@
 // 回环 / link-local 地址。
 // ---------------------------------------------------------------------------
 
+import { checkEndpointSafety } from '../shared/url-safety'
+
 export type ProbeProtocol = 'a2a' | 'mcp'
 
 export interface ProbeResult {
@@ -30,46 +32,6 @@ export interface ProbeOptions {
 
 const DEFAULT_TIMEOUT_A2A_MS = 3000
 const DEFAULT_TIMEOUT_MCP_MS = 5000
-
-/** 私网 / 回环 / link-local 字面量 IP（主机名解析后的 IP 无法在此校验，见注释）。 */
-const PRIVATE_HOST_PATTERNS: RegExp[] = [
-  /^127\./,
-  /^10\./,
-  /^192\.168\./,
-  /^172\.(1[6-9]|2\d|3[01])\./,
-  /^169\.254\./,
-  /^0\.0\.0\.0$/,
-  /^\[?::1\]?$/,
-  /^\[?::$/,
-]
-
-/**
- * 校验 endpoint 是否允许探活。返回错误信息，合法则返回 null。
- * - 只允许 https://；http:// 仅允许 hostname === 'localhost'（本地测试）；
- * - 拒绝 IP 字面量形式的私网 / 回环 / link-local 地址。
- */
-export function checkEndpointSafety(endpoint: unknown): string | null {
-  const raw = typeof endpoint === 'string' ? endpoint.trim() : ''
-  if (!raw) return 'endpoint 不能为空'
-  if (raw.length > 2048) return 'endpoint 过长'
-
-  let url: URL
-  try {
-    url = new URL(raw)
-  } catch {
-    return 'endpoint 不是合法 URL'
-  }
-
-  const host = url.hostname.toLowerCase()
-  const isLocalhost = host === 'localhost'
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalhost)) {
-    return 'endpoint 必须使用 https://（http://localhost 仅供本地测试）'
-  }
-  if (PRIVATE_HOST_PATTERNS.some((re) => re.test(host))) {
-    return 'endpoint 不允许指向私网 / 回环地址'
-  }
-  return null
-}
 
 function sleep(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve()
@@ -149,11 +111,14 @@ function parseJsonRpcBody(text: string): any | undefined {
  * 读取第一条 JSON-RPC 响应。MCP Streamable HTTP 的官方传输是 SSE，
  * 且服务器可能在返回 initialize 结果后保持连接不断开 —— 所以必须边读边解析，
  * 拿到第一条消息就取消读取，不能等整个响应体结束。
+ * `maxBytes > 0` 时限制响应体大小，超限抛 `RESPONSE_TOO_LARGE`（沙盒探测用）。
  */
-export async function readFirstJsonRpc(res: Response): Promise<any | undefined> {
+export async function readFirstJsonRpc(res: Response, maxBytes = 0): Promise<any | undefined> {
   const contentType = res.headers.get('content-type') ?? ''
   if (!res.body || !contentType.includes('text/event-stream')) {
-    return parseJsonRpcBody(await res.text())
+    const text = await res.text()
+    if (maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('RESPONSE_TOO_LARGE')
+    return parseJsonRpcBody(text)
   }
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
@@ -163,6 +128,7 @@ export async function readFirstJsonRpc(res: Response): Promise<any | undefined> 
       const { value, done } = await reader.read()
       if (done) break
       buffer += decoder.decode(value, { stream: true })
+      if (maxBytes > 0 && Buffer.byteLength(buffer, 'utf8') > maxBytes) throw new Error('RESPONSE_TOO_LARGE')
       const events = buffer.split(/\r?\n\r?\n/)
       buffer = events.pop() ?? ''
       for (const event of events) {

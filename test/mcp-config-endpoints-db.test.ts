@@ -11,7 +11,7 @@ const queryMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: queryMock }) }))
 
-import { executeToolCall } from '../src/routes/mcp-executor'
+import { executeToolCall } from '../src/domains/dev-ecosystem/services/mcp-executor'
 
 const SPEC_ROW = {
   name: 'Research Agent',

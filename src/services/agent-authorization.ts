@@ -6,7 +6,7 @@
 // 路由只负责把结果映射成 HTTP：
 //
 //   ① 平台侧调用权 / owner / 订阅（resolveAgentAccess，内部含 entitlements）
-//   ② 未命中且允许按次付费 → canAccessAgentOrPay（402 载荷 / 自动签付）
+//   ② 未命中 → canAccessAgentOrPay 给出 402 付款要求（不代付）
 //   ③ 收款地址未配置（payout_address）→ 409，且**不生成 402**
 //
 // 返回结构带 `status`，调用方直接 `res.status(auth.status).json(...)`。
@@ -14,9 +14,10 @@
 
 import type { ChainKey } from './chain-config'
 import { resolveAgentAccess } from './agent-access'
-import { canAccessAgentOrPay, type PerCallPayment } from './agent-access-pay'
-import { hasActiveEntitlement } from './entitlements'
-import { tryAutoGrantFreeQuota } from './free-quota'
+import type { PerCallPayment } from './agent-access-pay'
+import { isFreeAgent } from './free-agent'
+import { agentPayGatePort, entitlementPort, freeQuotaPort } from '../shared/contracts'
+import type { AgentAuthorizationPort } from '../shared/contracts'
 
 export type AgentCallStatus = 402 | 403 | 409
 
@@ -30,8 +31,6 @@ export interface AgentCallAuthorization {
   reason?: string
   /** 402：付款要求（USDC 收款方 / 金额 / 代币信息，见 PerCallPayment）。 */
   payment?: PerCallPayment
-  /** 402：待人工审批时的队列 id。 */
-  approvalId?: number
 }
 
 export interface AuthorizeAgentCallOptions {
@@ -63,10 +62,16 @@ export async function authorizeAgentCall(
     : await resolveAgentAccess(subject, agentId)
   if (access.granted) return { allowed: true, chain: access.chain }
 
+  // L0 免费口径：没有活跃订阅计划、也没有按次价的 Agent，登录与否都应放行。
+  // 付费 Agent 不受影响（有任一付费口径 → isFreeAgent=false，继续走后面的判定）。
+  if (await isFreeAgent(agentId, access.chain)) {
+    return { allowed: true, chain: access.chain }
+  }
+
   // 078：首次访问且 agent 声明了免费额度 → 自动发放（每主体仅一次），再判定一次。
   const quotaChain = agentId < 0 ? 'central' : access.chain
-  if (await tryAutoGrantFreeQuota(subject, agentId, quotaChain)) {
-    if (await hasActiveEntitlement(subject, agentId, quotaChain)) {
+  if (await freeQuotaPort().tryAutoGrant(subject, agentId, quotaChain)) {
+    if (await entitlementPort().hasActive(subject, agentId, quotaChain)) {
       return { allowed: true, chain: access.chain }
     }
   }
@@ -76,7 +81,7 @@ export async function authorizeAgentCall(
     return { allowed: false, chain: access.chain, status: 403, code: 'AGENT_ACCESS_DENIED', reason: NO_ACCESS }
   }
 
-  const pay = await canAccessAgentOrPay(subject, agentId, { chain: access.chain, refId: opts.refId })
+  const pay = await agentPayGatePort().canAccessOrPay(subject, agentId, { chain: access.chain, refId: opts.refId })
   if (pay.allowed) return { allowed: true, chain: access.chain }
 
   // 收款地址未配置：明确 409，**不得**退化成 402（否则等于引导用户往平台账户打钱）。
@@ -98,7 +103,6 @@ export async function authorizeAgentCall(
       code: pay.spendCode ?? 'PAYMENT_REQUIRED',
       reason: pay.reason ?? 'Payment required',
       payment: pay.payment,
-      ...(pay.approvalId ? { approvalId: pay.approvalId } : {}),
     }
   }
 
@@ -110,3 +114,6 @@ export async function authorizeAgentCall(
     reason: pay.reason ?? NO_ACCESS,
   }
 }
+
+/** G3 → G2：统一判权入口（路由只负责把结果映射成 HTTP）。 */
+export const agentAuthorizationPort: AgentAuthorizationPort = { authorize: authorizeAgentCall }

@@ -13,7 +13,7 @@ const createIntentMock = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/lib/db', () => ({ getPool: () => ({ query: vi.fn() }) }))
 vi.mock('../src/services/payments', () => ({ paymentsService: {} }))
-vi.mock('../src/services/payments-a2a-period', () => ({ a2aPeriodService: {} }))
+vi.mock('../src/services/payments-a2a', () => ({ a2aService: {} }))
 vi.mock('../src/services/x402', () => ({ x402Available: () => false, verifyAndCredit: vi.fn() }))
 vi.mock('../src/services/payments-bridge', () => ({ accessComposer: () => ({ order: [] }) }))
 vi.mock('../src/services/chain-data-reader', () => ({
@@ -48,9 +48,13 @@ vi.mock('../src/services/stripe', () => ({
     return { id: String(parsed.id ?? ''), type: String(parsed.type ?? ''), object: parsed.data?.object ?? {} }
   },
 }))
-vi.mock('../src/services/fiat-webhook', () => ({ handleStripeEvent: handleEventMock }))
+vi.mock('../src/services/fiat-webhook', () => ({
+  fiatWebhookPort: { handleStripeEvent: handleEventMock },
+}))
 
 import paymentsRouter from '../src/routes/payments'
+import { fiatWebhookPort } from '../src/services/fiat-webhook'
+import { bindFiatWebhookPort } from '../src/shared/contracts'
 
 // express.json 的 verify 钩子把原始字节挂到 req.rawBody（生产见 src/index.ts）
 const app = express()
@@ -67,6 +71,8 @@ beforeEach(() => {
   webhookConfiguredMock.mockReset().mockReturnValue(true)
   verifyMock.mockReset().mockReturnValue(true)
   handleEventMock.mockReset().mockResolvedValue(undefined)
+  // 序3c 切端口后路由经 fiatWebhookPort() 取实现；未绑定即 fail-closed。
+  bindFiatWebhookPort(fiatWebhookPort)
 })
 
 describe('POST /api/v1/payments/webhook', () => {

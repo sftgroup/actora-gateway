@@ -1,17 +1,21 @@
 // ---------------------------------------------------------------------------
 // Actora Gateway — Rate Limiter Middleware
 // ---------------------------------------------------------------------------
-// Three-layer rate limiting:
-//   1. Global IP-level (express-rate-limit)
-//   2. Per-tenant RPM (Redis sliding window)
-//   3. Per-tenant daily quota (Redis counter + DB fallback)
-//   4. Per-tenant concurrency control (Redis)
+// Two-layer rate limiting (per tenant):
+//   1. Per-tenant RPM (Redis sliding window)
+//   2. Per-tenant concurrency control (Redis)
+//
+// Token quota (daily / monthly) is enforced ONLY on platform-LLM paths
+// (chat.ts, agent-runs.ts, chat-tasks.ts, agent-mcp-test.ts) via
+// checkTenantQuota(). It deliberately does not run here: the global middleware
+// cannot tell platform-LLM traffic from BYOK / agent-proxy traffic, and
+// blocking the latter would break the documented "switch to BYOK" fallback.
 // ---------------------------------------------------------------------------
 
 import { Request, Response, NextFunction } from 'express'
 import Redis from 'ioredis'
 import { config } from '../config'
-import { getPool } from '../lib/db'
+import { incrementTenantQuotaUsed } from '../platform/services/tenant-store'
 
 let redis: Redis | null = null
 
@@ -59,38 +63,7 @@ export async function tenantRateLimiter(
       return
     }
 
-    // 2. Daily quota check (only for platform mode)
-    if (tenant.quotaDaily > 0) {
-      const quotaKey = `quota:${tenant.id}`
-      const used = await r.get(quotaKey)
-      const current = used ? parseInt(used, 10) : tenant.quotaUsed
-      if (current >= tenant.quotaDaily) {
-        res.status(429).json({
-          error: 'Daily quota exceeded. Upgrade your plan or switch to BYOK mode.',
-          limit: tenant.quotaDaily,
-          used: current,
-          limit_type: 'daily_quota',
-        })
-        return
-      }
-    }
-
-    // 2b. Monthly quota（自然月窗口；与日配额并列，超限同样 429）
-    if (tenant.quotaMonthly > 0) {
-      const monthKey = quotaMonthKey(tenant.id)
-      const usedMonth = parseInt((await r.get(monthKey)) ?? '0', 10)
-      if (usedMonth >= tenant.quotaMonthly) {
-        res.status(429).json({
-          error: 'Monthly quota exceeded. Upgrade your plan or switch to BYOK mode.',
-          limit: tenant.quotaMonthly,
-          used: usedMonth,
-          limit_type: 'monthly_quota',
-        })
-        return
-      }
-    }
-
-    // 3. Concurrency check
+    // 2. Concurrency check
     const concurrencyKey = `concurrent:${tenant.id}`
     const currentConcurrent = await r.incr(concurrencyKey)
     await r.expire(concurrencyKey, 300)
@@ -129,19 +102,22 @@ export function quotaMonthKey(tenantId: string, now: Date = new Date()): string 
   return `quota:month:${tenantId}:${stamp}`
 }
 
-export async function updateQuota(tenantId: string, tokens: number): Promise<void> {
+/**
+ * 累加日 / 月 token 计数。
+ * @returns 累加后的自然月用量；Redis 不可用（回落 DB 计数）时返回 null，
+ *          调用方无法据此判定「月度溢出」，应跳过包额度扣减。
+ */
+export async function updateQuota(tenantId: string, tokens: number): Promise<number | null> {
   const r = getRedis()
   if (r) {
     const quotaKey = `quota:${tenantId}`
     await r.incrby(quotaKey, tokens)
     await r.expire(quotaKey, 86400)
     const monthKey = quotaMonthKey(tenantId)
-    await r.incrby(monthKey, tokens)
+    const monthly = await r.incrby(monthKey, tokens)
     await r.expire(monthKey, 32 * 86400)
-  } else {
-    await getPool().query(
-      'UPDATE tenants SET quota_used = quota_used + $2 WHERE id = $1',
-      [tenantId, tokens]
-    )
+    return Number(monthly)
   }
+  await incrementTenantQuotaUsed(tenantId, tokens)
+  return null
 }

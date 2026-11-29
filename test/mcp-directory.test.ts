@@ -37,7 +37,7 @@ describe('MCP directory metadata', () => {
 
   it('exposes title and annotations on every platform tool', async () => {
     const tools = await listTools('/mcp/platform')
-    expect(tools).toHaveLength(43)
+    expect(tools).toHaveLength(44)
     for (const tool of tools) {
       expect(tool.title).toBeTruthy()
       expect(tool.annotations?.title).toBe(tool.title)

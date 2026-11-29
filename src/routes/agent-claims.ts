@@ -6,7 +6,9 @@
 // GET  /:chain/:agentId     查询认领状态
 //
 // 前置：agent 必须已进入候选池（agent_candidates，由发现器写入），
-// 或已被平台引入（platform_agents 有对应行）。
+// 或已被平台引入（platform_agents 有对应行）—— 该要求可通过
+// AGENT_CLAIM_REQUIRE_CANDIDATE=1 保留；默认关闭（canonical 链发现器关闭，
+// 自发布的新 Agent 进不了候选池），此时仅凭「签名 + 链上 ownerOf 复核」认领。
 // 链上 owner 以 ownerOf 为准，owner 变更后旧挑战失效（claim 时二次复核）。
 // ---------------------------------------------------------------------------
 
@@ -14,8 +16,11 @@ import crypto from 'crypto'
 import { Router, Request, Response } from 'express'
 import { verifyMessage } from 'viem'
 import { getPool } from '../lib/db'
-import { parseAgentChain, parseAgentId, readAgentOwner } from '../services/agent-chain'
+import { config } from '../config'
+import { parseAgentChain } from '../platform/lib/agent-chain-key'
+import { parseAgentId, readAgentOwner } from '../services/agent-chain'
 import { syncAgentSpecFromAgent } from '../services/agent-spec'
+import { syncClaimedAgent } from '../services/agent-indexer'
 
 const router = Router()
 
@@ -75,18 +80,20 @@ router.post('/challenge', async (req: Request, res: Response) => {
     if (!isAddress(ownerAddress)) return fail(res, 400, 'INVALID_ADDRESS', 'ownerAddress 不是合法地址')
 
     const pool = getPool()
-    // 候选池只是发现器的产物。平台自己引入（source='platform'）的 agent 不会经过
-    // 发现器，若只认 candidate 会让这批 agent 永远无法被 owner 认领上架，
-    // 因此 platform_agents 里已有的行同样视为可认领。
-    const eligible = await pool.query(
-      `SELECT 1 FROM agent_candidates WHERE chain = $1 AND agent_id = $2
-       UNION ALL
-       SELECT 1 FROM platform_agents WHERE chain = $1 AND agent_id = $2
-       LIMIT 1`,
-      [chain, agentId],
-    )
-    if (eligible.rows.length === 0) {
-      return fail(res, 404, 'NOT_CANDIDATE', '该 agent 不在候选池，无法认领')
+    // 候选池只是「发现器找到的 agent」的登记簿。canonical 链（BSC/ETH/Base 共享单例）
+    // 的自动发现被关闭，自发布的新 agent 不会进候选池，因此默认不再强制该前置：
+    // 真正的权限边界是下面这次 ownerOf 复核 + claim 时的签名校验。
+    if (config.agentClaimRequireCandidate) {
+      const eligible = await pool.query(
+        `SELECT 1 FROM agent_candidates WHERE chain = $1 AND agent_id = $2
+         UNION ALL
+         SELECT 1 FROM platform_agents WHERE chain = $1 AND agent_id = $2
+         LIMIT 1`,
+        [chain, agentId],
+      )
+      if (eligible.rows.length === 0) {
+        return fail(res, 404, 'NOT_CANDIDATE', '该 agent 不在候选池，无法认领')
+      }
     }
 
     const onchainOwner = await readAgentOwner(chain, BigInt(agentId))
@@ -172,6 +179,15 @@ router.post('/claim', async (req: Request, res: Response) => {
       return fail(res, 403, 'NOT_OWNER', '链上 owner 已变化')
     }
 
+    // platform_agents 有 (chain, agent_id) → agents 的外键；canonical 链自发布的新
+    // agent 可能尚未入库（发现器对该链关闭），因此认领前必须按 id 精确索引一次。
+    // 索引失败直接返回 —— 挑战未被消费（事务未提交），客户端可重试。
+    const indexed = await syncClaimedAgent(agentId, chain).catch((err) => {
+      console.error(`[agent-claims] pre-claim index failed (${chain}#${agentId}):`, err?.message)
+      return false
+    })
+    if (!indexed) return fail(res, 502, 'INDEX_FAILED', '链上索引失败，请稍后重试')
+
     const { tenantId } = requester(req)
 
     client = await (pool as any).connect()
@@ -206,9 +222,11 @@ router.post('/claim', async (req: Request, res: Response) => {
     client = null
 
     // 064：认领后补一份 AgentSpec（该 agent 从此进入市场描述集）。
+    // 上面的 syncClaimedAgent 已刷新一次；这里再调一次作兜底（从 DB 行派生 spec，
+    // 不依赖 RPC）。
     await syncAgentSpecFromAgent(chain, agentId, ownerAddress)
 
-    res.json({ ok: true })
+    res.json({ ok: true, indexed })
   } catch (err: any) {
     if (client) {
       try {

@@ -3,7 +3,8 @@
 // ---------------------------------------------------------------------------
 // 全部接口按 token owner（tenant.walletAddress）隔离；secret 只在创建时返回一次。
 // 事件：`receipt.created`（回执签发）/ `endpoint.down` / `endpoint.recovered`
-// （端点探活状态翻转，070），`'*'` 可订阅全部；默认只订阅 `receipt.created`。
+// （端点探活状态翻转，070）/ `order.grant_failed` / `x402.commit_failed` /
+// `x402.loop_detected`（用户级告警，2026-11-16）；默认只订阅 `receipt.created`。
 // ---------------------------------------------------------------------------
 
 import { Router, Request, Response } from 'express'

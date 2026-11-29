@@ -3,6 +3,12 @@
 
 import { config } from '../config'
 
+/**
+ * SSE 连接超时：只约束「建立连接 + 等到响应头」的时间；响应头一到就清除，
+ * 不限制流的总时长（长对话可能持续数分钟）。
+ */
+const SSE_CONNECT_TIMEOUT_MS = 10_000
+
 export class ConversationProxy {
   constructor(
     private readonly serviceUrl: string = config.conversationServiceUrl,
@@ -15,6 +21,38 @@ export class ConversationProxy {
       'Content-Type': 'application/json',
       'X-Internal-Token': this.internalToken,
       ...extra,
+    }
+  }
+
+  /**
+   * SSE 请求头：声明期望事件流，并要求上游关闭缓冲（X-Accel-Buffering 对
+   * nginx 生效）。网关→客户端一侧的响应头由路由层 writeHead 统一设置。
+   */
+  private sseHeaders(extra: Record<string, string> = {}): Record<string, string> {
+    return this.baseHeaders({
+      Accept: 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      ...extra,
+    })
+  }
+
+  /**
+   * 流式 fetch：仅对「连接 + 首字节」设超时，响应头到达后立即清除计时器。
+   * 不能用 AbortSignal.timeout —— 它覆盖整条流，会截断长 SSE。
+   */
+  private async fetchStream(
+    url: string,
+    init: RequestInit,
+    connectTimeoutMs = SSE_CONNECT_TIMEOUT_MS,
+  ): Promise<Response> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), connectTimeoutMs)
+    try {
+      return await fetch(url, { ...init, signal: controller.signal })
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -99,8 +137,8 @@ export class ConversationProxy {
 
   /** Open the SSE event stream of a task (piped through to the client). */
   async streamTaskEvents(taskId: string): Promise<Response> {
-    return fetch(`${this.serviceUrl}/tasks/${encodeURIComponent(taskId)}/events`, {
-      headers: this.baseHeaders(),
+    return this.fetchStream(`${this.serviceUrl}/tasks/${encodeURIComponent(taskId)}/events`, {
+      headers: this.sseHeaders(),
     })
   }
 
@@ -126,11 +164,7 @@ export class ConversationProxy {
     /** 多链：判权所用链，取上下文时按同链精确命中（缺省由网关详情接口跨链解析） */
     chain?: string
   }): Promise<Response> {
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-      'X-Tenant-Address': params.tenantAddress,
-      'X-Internal-Token': this.internalToken,
-    }
+    const headers = this.sseHeaders({ 'X-Tenant-Address': params.tenantAddress })
     if (params.endUserId) {
       headers['X-End-User-Id'] = params.endUserId
     }
@@ -143,7 +177,7 @@ export class ConversationProxy {
     if (params.headerModel) {
       headers['X-Llm-Model'] = params.headerModel
     }
-    return fetch(`${this.serviceUrl}/runs`, {
+    return this.fetchStream(`${this.serviceUrl}/runs`, {
       method: 'POST',
       headers,
       body: JSON.stringify({

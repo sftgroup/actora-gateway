@@ -15,13 +15,13 @@
 import { Router, Request, Response } from 'express'
 import { authMiddleware } from '../middleware/auth'
 import { getPool } from '../lib/db'
-import { parseAgentChain, readAgentOwner } from '../services/agent-chain'
+import { parseAgentChain } from '../platform/lib/agent-chain-key'
+import { readAgentOwner } from '../services/agent-chain'
 import { listAgentEndpoints } from '../services/agent-spec'
 import { assertSafeSkillEndpoint } from './agent-mcp'
 import { readFirstJsonRpc } from '../services/agent-listing-probe'
-import { checkTenantQuota, estimateTokens } from '../services/tenant-quota'
-import { recordUsage } from '../services/usage'
-import { updateQuota } from '../middleware/rate-limiter'
+import { estimateTokens } from '../shared/tokens'
+import { usagePort } from '../shared/contracts'
 
 const router = Router()
 
@@ -118,26 +118,9 @@ router.post('/:chain/:agentId/mcp-test', authMiddleware, async (req: Request, re
       return
     }
 
-    // 配额预检（T5）：超限直接 429，不消耗上游调用。
-    const tenant = (req as any).tenant
-    if (tenant) {
-      const exceeded = await checkTenantQuota(tenant.id, {
-        quotaDaily: tenant.quotaDaily ?? 0,
-        quotaMonthly: tenant.quotaMonthly ?? 0,
-      })
-      if (exceeded) {
-        res.status(429).json({
-          error: 'QUOTA_EXCEEDED',
-          message: exceeded.limitType === 'daily_quota'
-            ? 'Daily quota exceeded. Upgrade your plan or switch to BYOK mode.'
-            : 'Monthly quota exceeded. Upgrade your plan or switch to BYOK mode.',
-          limit: exceeded.limit,
-          used: exceeded.used,
-          limit_type: exceeded.limitType,
-        })
-        return
-      }
-    }
+    // MCP 代理不消耗平台 LLM token，因此不做 token 配额预检：quota_daily 是
+    // 平台模型额度，把 MCP 估算 token 混进去会让 LLM 配额被工具调用吃掉。
+    // 滥用防护由 owner 校验 + RPM / 并发限流承担。
 
     const rpcId = Date.now()
     const rpcRequest = method === 'tools/call'
@@ -174,11 +157,12 @@ router.post('/:chain/:agentId/mcp-test', authMiddleware, async (req: Request, re
 
     const result = (payload as { result?: { tools?: unknown[]; content?: { type?: string; text?: string }[] } } | null)?.result
 
-    // 计费（T5，按 token 口径）：MCP 代理没有上游 usage，按请求 + 响应载荷估算，
-    // 记入 usage_logs(key_source='mcp_test') 并累加到日 / 月配额。
+    // 审计（T5）：MCP 代理没有上游 usage，按请求 + 响应载荷估算，仅写入
+    // usage_logs(key_source='mcp_test')，不计入 LLM token 配额。
     const tokens = estimateTokens(JSON.stringify(rpcRequest), bodyText)
+    const tenant = (req as any).tenant
     if (tenant) {
-      recordUsage({
+      usagePort().recordUsage({
         tenantId: tenant.id,
         keySource: 'mcp_test',
         model: 'mcp-proxy',
@@ -186,7 +170,6 @@ router.post('/:chain/:agentId/mcp-test', authMiddleware, async (req: Request, re
         toolCalls: method === 'tools/call' ? 1 : 0,
         agentId,
       })
-      void updateQuota(tenant.id, tokens).catch(() => { /* 配额累加失败不影响回放 */ })
     }
 
     res.json({

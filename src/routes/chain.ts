@@ -10,7 +10,7 @@ import { Router, Request, Response } from 'express'
 import type { PlanDetail } from '@actora/sdk'
 import { chainDataReader, log } from '../services/chain-data-reader'
 import type { ChainKey } from '../services/chain-data-reader'
-import { hasSubscriptionAccess } from '../services/subscription-access'
+import { hasSubscriptionAccess } from '../entries/u3-http-clients/payments'
 import { normalizeChain } from '../services/chain-config'
 import { BadRequestError } from '../middleware/error-handler'
 

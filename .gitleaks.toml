@@ -19,6 +19,10 @@ regexes = [
   '''0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC''',
   # Base USDC 合约地址（公开链上常量）
   '''0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913''',
+  # BSC USDT 合约地址（公开链上常量，测试夹具 token）
+  '''0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d''',
+  # .env.example 注释掉的空占位
+  '''KEEL_X402_PAYMENTS_KEY=\s*''',
   # 测试用 webhook 签名密钥
   '''whsec_(publisher|attacker)_secret_[0-9]+''',
   # .env.example 空占位

@@ -1,7 +1,8 @@
 // ---------------------------------------------------------------------------
-// Actora Gateway — 配额中间件：月配额（T5）
+// Actora Gateway — 限流中间件：token 配额已下沉到平台 LLM 路径（T5 后续）
 // ---------------------------------------------------------------------------
-// 日配额此前已有（Redis 计数器）；本轮补上自然月窗口与 updateQuota 的月累加。
+// 全局中间件只负责 RPM 与并发；日 / 月 token 配额由 checkTenantQuota() 在
+// chat / agent-runs / chat-tasks / mcp-test 上判定，避免误伤 BYOK 流量。
 // ---------------------------------------------------------------------------
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -67,36 +68,10 @@ beforeEach(() => {
   state.store.clear()
 })
 
-describe('tenantRateLimiter — 月配额', () => {
-  it('月配额用尽 → 429 monthly_quota', async () => {
-    const tenant = makeTenant({ quotaMonthly: 100 })
-    state.store.set(quotaMonthKey('t-1'), '100')
-    const next = vi.fn()
-    const res = makeRes()
-
-    await tenantRateLimiter({ tenant } as any, res, next)
-
-    expect(res.statusCode).toBe(429)
-    expect(res.body.limit_type).toBe('monthly_quota')
-    expect(res.body.used).toBe(100)
-    expect(next).not.toHaveBeenCalled()
-  })
-
-  it('月配额未用尽 → 放行', async () => {
-    const tenant = makeTenant({ quotaMonthly: 100 })
-    state.store.set(quotaMonthKey('t-1'), '40')
-    const next = vi.fn()
-    const res = makeRes()
-
-    await tenantRateLimiter({ tenant } as any, res, next)
-
-    expect(next).toHaveBeenCalled()
-    expect(res.json).toBeTypeOf('function')
-    expect(res.body).toBeNull()
-  })
-
-  it('quotaMonthly=0（无套餐）→ 不判定', async () => {
-    const tenant = makeTenant({ quotaMonthly: 0 })
+describe('tenantRateLimiter — token 配额不再由此拦截', () => {
+  it('日 / 月配额都已用尽仍然放行（配额下沉到平台 LLM 路径）', async () => {
+    const tenant = makeTenant({ quotaDaily: 100, quotaMonthly: 100 })
+    state.store.set('quota:t-1', '999999')
     state.store.set(quotaMonthKey('t-1'), '999999')
     const next = vi.fn()
     const res = makeRes()
@@ -104,6 +79,20 @@ describe('tenantRateLimiter — 月配额', () => {
     await tenantRateLimiter({ tenant } as any, res, next)
 
     expect(next).toHaveBeenCalled()
+    expect(res.body).toBeNull()
+  })
+
+  it('RPM 超限仍然 429（与配额无关）', async () => {
+    const tenant = makeTenant({ rateLimitRpm: 1 })
+    state.store.set('rpm:t-1', '1')
+    const next = vi.fn()
+    const res = makeRes()
+
+    await tenantRateLimiter({ tenant } as any, res, next)
+
+    expect(res.statusCode).toBe(429)
+    expect(res.body.limit_type).toBe('rpm')
+    expect(next).not.toHaveBeenCalled()
   })
 })
 

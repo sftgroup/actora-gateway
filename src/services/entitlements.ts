@@ -11,6 +11,7 @@
 
 import { getPool } from '../lib/db'
 import { log } from './chain-data-reader'
+import type { EntitlementPort } from '../shared/contracts'
 
 /** 调用权来源：必须与迁移 061 的 CHECK 约束一致。 */
 export type EntitlementSource = 'central_plan' | 'x402_per_call' | 'free_quota' | 'manual'
@@ -169,14 +170,72 @@ export async function grantFreeQuotaOnce(input: {
 /**
  * 消耗一次配额（原子自增）。只有「未撤销 + 未过期 + 设了 quota 且未用尽」的行会
  * 被扣减；不限次 / 已用尽的授权行返回 false（不影响订阅 / owner 等其他判权路径）。
+ *
+ * 传入 `refId` 时走**幂等台账**（键 = refId，P6-2 G-7）：台账写入与 `used+1` 同事务，
+ * 同一 refId 重放只扣一次并返回首次结果；该路径下 DB 错误向上抛出，供调用方做
+ * 503 / fail-closed（不带 refId 的旧路径保持吞错返回 false 的语义）。
  */
 export async function consumeEntitlement(
   subject: string,
   agentId: number,
   chain = 'central',
+  refId?: string,
 ): Promise<boolean> {
   const sub = (subject || '').toLowerCase()
   if (!sub || sub === 'unknown') return false
+
+  if (refId) {
+    const client = await getPool().connect()
+    try {
+      await client.query('BEGIN')
+      const ledger = await client.query(
+        `INSERT INTO entitlement_consumptions (run_id, subject, agent_id, chain, consumed)
+         VALUES ($1, $2, $3, $4, FALSE)
+         ON CONFLICT (run_id) DO NOTHING
+         RETURNING run_id`,
+        [refId, sub, agentId, chain],
+      )
+      if (ledger.rows.length === 0) {
+        // 重放：读取首次结果，不再扣减。
+        const prev = await client.query(
+          `SELECT consumed FROM entitlement_consumptions WHERE run_id = $1`,
+          [refId],
+        )
+        await client.query('ROLLBACK')
+        return prev.rows[0]?.consumed === true
+      }
+      const { rows } = await client.query(
+        `UPDATE entitlements
+            SET used = used + 1, updated_at = NOW()
+          WHERE chain = $1 AND agent_id = $2 AND subject = $3
+            AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > NOW())
+            AND quota IS NOT NULL AND used < quota
+          RETURNING id`,
+        [chain, agentId, sub],
+      )
+      const consumed = rows.length > 0
+      if (consumed) {
+        await client.query(
+          `UPDATE entitlement_consumptions SET consumed = TRUE WHERE run_id = $1`,
+          [refId],
+        )
+      }
+      await client.query('COMMIT')
+      if (consumed) clearEntitlementCache(agentId, sub)
+      return consumed
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {
+        /* 回滚失败忽略，保留原始错误 */
+      }
+      throw err
+    } finally {
+      client.release()
+    }
+  }
+
   try {
     const { rows } = await getPool().query(
       `UPDATE entitlements
@@ -316,4 +375,10 @@ export async function grantEntitlements(
     `entitlements bulk grant: agent=${input.agentId} source=${input.source} granted=${granted.length} failed=${failed.length}`,
   )
   return { granted, failed }
+}
+
+/** P3-2c：G3/G2 → G4 端口薄绑定（hasActive/consume 直连原函数；30s 缓存与 clearEntitlementCache 留实现侧）。 */
+export const entitlementPort: EntitlementPort = {
+  hasActive: hasActiveEntitlement,
+  consume: consumeEntitlement,
 }

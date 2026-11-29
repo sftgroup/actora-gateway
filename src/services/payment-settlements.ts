@@ -7,6 +7,7 @@
 
 import { getPool } from '../lib/db'
 import { log } from './chain-data-reader'
+import type { PaymentSettlementsPort } from '../shared/contracts'
 
 export const SETTLEMENT_REFERENCE_MAX = 100
 export const JOB_ID_MAX = 64
@@ -176,3 +177,6 @@ export async function recordSettlement(
   log.info(`settlement duplicate ignored (reference=${reference})`)
   return { record: existing, created: false }
 }
+
+/** P3-3b 序2：G5 → G4 端口薄绑定（SettlementRecord 与 SettlementLike 逐字段同构，直连）。 */
+export const paymentSettlementsPort: PaymentSettlementsPort = { getSettlement }

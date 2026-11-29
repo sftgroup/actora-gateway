@@ -18,6 +18,7 @@
 
 import { getPool } from '../lib/db'
 import { isPrimaryInstance } from '../lib/instance'
+import { readIndexerCursor, advanceIndexerCursor } from '../shared/indexer-cursor'
 import { MARKET_CHAINS } from './chain-config'
 import type { ChainKey } from './chain-config'
 import {
@@ -44,23 +45,11 @@ export interface ReputationIndexerResult {
 // ── 游标 ────────────────────────────────────────────────────────────────────
 
 async function readCursor(chain: ChainKey): Promise<number | null> {
-  const { rows } = await getPool().query(
-    `SELECT last_block FROM indexer_cursors WHERE name = $1 AND chain = $2`,
-    [CURSOR_NAME, chain],
-  )
-  if (rows.length === 0) return null
-  return Number(rows[0].last_block)
+  return readIndexerCursor(CURSOR_NAME, chain)
 }
 
 async function writeCursor(chain: ChainKey, block: number): Promise<void> {
-  await getPool().query(
-    `INSERT INTO indexer_cursors (name, chain, last_block, updated_at)
-     VALUES ($1, $2, $3, NOW())
-     ON CONFLICT (name, chain) DO UPDATE SET
-       last_block = GREATEST(indexer_cursors.last_block, EXCLUDED.last_block),
-       updated_at = NOW()`,
-    [CURSOR_NAME, chain, block],
-  )
+  await advanceIndexerCursor(CURSOR_NAME, chain, block)
 }
 
 // ── 落库 ────────────────────────────────────────────────────────────────────

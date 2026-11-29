@@ -6,27 +6,25 @@
 // (tables, subscription business) lives in payments-bridge.ts.
 // ---------------------------------------------------------------------------
 
-import { PaymentsService, PgAuthorizationStore } from '@keelcodes/payments'
+import { PaymentsService, type ChainKey as PaymentsChainKey } from '@keelcodes/payments'
 import { config } from '../config'
-import { getPool } from '../lib/db'
-import { x402ChainKey, x402CollectorFor, x402EscrowFor, CHAINS, SETTLEMENT_CHAINS, type ChainKey } from './chain-config'
-import { isAaChain } from '../lib/aa-relay'
-import { keelStablecoinDecimals } from '../lib/aa-keel'
-import { actoraPaymentStore } from './payments-bridge'
+import { x402ChainKey, x402CollectorFor, CHAINS, SETTLEMENT_CHAINS } from './chain-config'
+import { isSettlementChain, stablecoinDecimals } from '../lib/stablecoins'
+import { actoraPaymentStore, accessComposer } from './payments-bridge'
+import type { PaymentAccessPort } from '../shared/contracts'
 
 /** 引擎未导出该类型（adapters/x402.d.ts 内部类型），按契约本地声明。 */
 interface X402CollectorConfig {
   payTo: string
   priceWei: string
   maxAmountWei?: string
-  escrow?: { address: string }
 }
 
-/** x402 结算链（配置值，非法则回退 bsc）——引擎与其 escrow 地址共用同一判定。 */
+/** x402 结算链（配置值，非法则回退 bsc）——引擎与逐链 collector 共用同一判定。 */
 const chain = x402ChainKey()
 
 /**
- * P6.1：逐链 collector。默认链的取值在顶层字段（payTo/priceWei/maxAmountWei/escrow），
+ * P6.1：逐链 collector。默认链的取值在顶层字段（payTo/priceWei/maxAmountWei），
  * 其它链写入 `collectors`；引擎对「不在 collectors 且不等于默认链」的链抛
  * `NOT_CONFIGURED`（409）—— 绝不拿默认链收款人顶替。
  */
@@ -36,17 +34,12 @@ for (const slot of SETTLEMENT_CHAINS) {
   if (slot === chain) continue
   const col = x402CollectorFor(slot)
   if (!col) continue
-  const escrow = x402EscrowFor(slot)
   collectors[slot] = {
     payTo: col.payTo,
     priceWei: col.priceWei,
     ...(col.maxAmountWei ? { maxAmountWei: col.maxAmountWei } : {}),
-    ...(escrow ? { escrow: { address: escrow } } : {}),
   }
 }
-
-/** 默认链的 escrow（逐链配置优先；sepolia 用顶层 `X402_ESCROW_ADDRESS`）。 */
-const defaultEscrow = x402EscrowFor(chain as ChainKey)
 
 /**
  * 链槽位。`rpcHeaders` 是 Keel Chain RPC 的鉴权头：SDK 运行时（adapters/chain.js）
@@ -99,10 +92,6 @@ export const paymentsService = new PaymentsService({
     priceWei: defaultCollector?.priceWei ?? config.x402PriceWei,
     chain: x402ChainKey(),
     ...(defaultCollector?.maxAmountWei ? { maxAmountWei: defaultCollector.maxAmountWei } : {}),
-    // OE-5 escrow（金库托管）：@0xinfrax/payments ≥0.1.4（AX-1 服务层透传已修复）。
-    // 配置后 verify 双路径兼容：native 直转 payTo 仍可入账；资金优先经 InfraXEscrow
-    // 托管（tx.to==escrow + Deposited 事件）。地址按 x402 结算链取（未配置则该链只走 EOA 直转）。
-    escrow: defaultEscrow ? { address: defaultEscrow } : undefined,
     // P6.1：非默认链的 collector（缺配的链不入表 → 引擎 409 NOT_CONFIGURED）。
     collectors: Object.keys(collectors).length > 0 ? collectors : undefined,
     // P3 形状变更（payments 0.2.2）：`stablecoin` 单对象 → `stablecoins` **数组**
@@ -115,7 +104,7 @@ export const paymentsService = new PaymentsService({
               asset: config.stablecoinAsset,
               // 精度按结算链取：BSC 的 Binance-Peg USDC 是 18 位，ETH/Base 是 6 位。
               // 显式 STABLECOIN_DECIMALS 仍可覆盖（如接入其他币种的包装版本）。
-              decimals: config.stablecoinDecimals ?? (isAaChain(chain) ? keelStablecoinDecimals(chain) : 6),
+              decimals: config.stablecoinDecimals ?? (isSettlementChain(chain) ? stablecoinDecimals(chain) : 6),
               priceWei: config.stablecoinPriceWei,
               domainName: config.stablecoinDomainName,
               permit2: config.stablecoinPermit2,
@@ -125,11 +114,19 @@ export const paymentsService = new PaymentsService({
   },
   // a2a rail: enabled when the x402 verification engine is on (module default).
   a2a: { enabled: config.x402Enabled },
-  // Period-authorization seam: module-owned payment_authorizations table.
-  authorizations: new PgAuthorizationStore(getPool()),
   logger: {
     info: (msg) => console.log(`[payments] ${msg}`),
     warn: (msg) => console.warn(`[payments] ${msg}`),
     error: (msg) => console.error(`[payments] ${msg}`),
   },
 })
+
+/**
+ * P3-2d：G2 → G4 端口薄绑定。chain 从 string 收窄为引擎的 PaymentsChainKey（同
+ * subscription-access.ts 口径）；30s 缓存 / accessInflight 去重 / 失败不缓存
+ * 留在 G2 的 subscription-access.ts，本端口不搬进实现。
+ */
+export const paymentAccessPort: PaymentAccessPort = {
+  resolveAccess: (sub, agentId, chain) =>
+    paymentsService.resolveAccess(sub, agentId, { chain: chain as PaymentsChainKey, composer: accessComposer(chain) }),
+}

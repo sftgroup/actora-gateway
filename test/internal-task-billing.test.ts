@@ -24,6 +24,10 @@ vi.mock('../src/lib/db', () => ({ getPool: state.getPool }))
 
 import billingRouter from '../src/routes/internal-task-billing'
 
+import { bindTokenBillingPort } from '../src/shared/contracts'
+import { tokenBillingPort } from '../src/services/token-credits'
+bindTokenBillingPort(tokenBillingPort)
+
 const app = express()
 app.use(express.json())
 app.use('/api/v1/internal/task-billing', billingRouter)

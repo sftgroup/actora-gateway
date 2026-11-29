@@ -9,7 +9,6 @@ const subscribeMock = vi.hoisted(() => vi.fn())
 const verifyDirectMock = vi.hoisted(() => vi.fn())
 const COLLECTOR = vi.hoisted(() => '0x1111111111111111111111111111111111111111')
 
-vi.mock('../src/services/agent-payout', () => ({ resolveAgentPayee: payeeMock }))
 vi.mock('../src/services/payments-bridge', () => ({ paymentsBridge: { subscribeX402: subscribeMock } }))
 vi.mock('../src/services/x402-direct', () => ({ verifyNativePaymentTo: verifyDirectMock }))
 vi.mock('../src/services/chain-data-reader', () => ({
@@ -39,11 +38,14 @@ vi.mock('../src/services/x402', () => ({
   stablecoinEntries: () => [],
   x402Guard: (_req: unknown, _res: unknown, next: () => void) => next(),
   collectorEntries: () => [
-    { chain: 'bsc', payTo: COLLECTOR, priceWei: '1000', maxAmountWei: '', escrow: null, source: 'default' },
+    { chain: 'bsc', payTo: COLLECTOR, priceWei: '1000', maxAmountWei: '', source: 'default' },
   ],
 }))
 
 import x402Router from '../src/routes/x402'
+import { bindAgentPayeePort } from '../src/shared/contracts'
+
+bindAgentPayeePort({ payee: payeeMock })
 
 const PAYEE = '0x2222222222222222222222222222222222222222'
 const SUBSCRIBER = '0x3333333333333333333333333333333333333333'
