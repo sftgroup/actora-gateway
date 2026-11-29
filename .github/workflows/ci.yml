@@ -6,7 +6,7 @@ on:
 jobs:
   secrets:
     name: Secrets (gitleaks)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, actora-ci]
     steps:
       - uses: actions/checkout@v4
       - name: Install gitleaks
@@ -17,7 +17,7 @@ jobs:
       - run: ./gitleaks dir -c .gitleaks.toml --no-banner --redact --exit-code 1 .
   gateway:
     name: Gateway (typecheck + test + build)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, x64, actora-ci]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
