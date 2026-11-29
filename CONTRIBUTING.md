@@ -17,6 +17,12 @@ npm test
 npm run build
 ```
 
+> **Public mirror notice.** This repository is a public mirror of a private
+> monorepo; sourced files are overwritten on the next sync. Its CI is a public
+> subset of the upstream gate (no `check-u3-boundaries` / `check-route-ownership`
+> / `u2-split-routing`), so a green check here does **not** guarantee the upstream
+> (private) pipeline passes. See README →「部署与 CI 差异」.
+
 Route changes need unit tests under `test/` covering both success and error paths.
 
 ## Developer Certificate of Origin
