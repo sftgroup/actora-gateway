@@ -1,0 +1,126 @@
+# Actora Gateway — 构建公开发布构件（路线 a：公开构件 + 私有部署件）
+#
+# 手动触发（Actions → Release Gateway Artifact (public) → Run workflow）。
+# 产出与私有主仓 `release-gateway.yml` **同规格**的不可变构件
+# `gateway-<sha12>.tgz`，内容固定为：
+#   index.js / entries/ …（dist 内容，位于包根）
+#   package.json / package-lock.json / ecosystem.config.js / db/migrations/
+#   ARTIFACT.json（unit/version/commit/built_at/node）
+#
+# 契约（见私有主仓 docs/PUBLISH_UNIT_PLAN.md §13）：
+#   - 本仓（公开镜像）只产出**构件**，供审计 / 自建 / 交叉校验；
+#   - 部署件（`deploy/`、凭据、`gw_deploy.py`）只在私有主仓，本 workflow **不部署**；
+#   - 生产消费由私有主仓 `gw_deploy.py --from-artifact <tgz>` 完成，且校验
+#     ARTIFACT.json.commit == 部署机 HEAD（fail-closed）。
+#
+# 不依赖任何仓库 Secret：仅上传 GitHub artifact（30 天）+ 记录 sha256。
+name: Release Gateway Artifact (public)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref to build'
+        required: false
+        default: 'main'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-gateway-public-${{ inputs.ref }}
+  cancel-in-progress: false
+
+jobs:
+  artifact:
+    name: Build & package gateway artifact (no deploy)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, x64, actora-ci]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Build (tsc)
+        run: npm run build
+
+      - name: Verify entries
+        run: |
+          set -euo pipefail
+          test -f dist/index.js
+          test -f dist/entries/u3.js
+
+      - name: Package artifact
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sha12="${SHA:0:12}"
+          spec="gateway-${sha12}"
+          rm -rf "stage/${spec}"
+          mkdir -p "stage/${spec}"
+          # dist 内容放在包根，与生产快照布局一致（releases/<rev>/<entry>）
+          cp -a dist/. "stage/${spec}/"
+          cp package.json package-lock.json ecosystem.config.js "stage/${spec}/"
+          cp -a db "stage/${spec}/db"
+          node -e '
+            const fs = require("fs");
+            const p = require("./package.json");
+            fs.writeFileSync(process.argv[1], JSON.stringify({
+              unit: "gateway",
+              version: p.version,
+              commit: process.env.SHA,
+              built_at: new Date().toISOString(),
+              node: process.version,
+            }, null, 2) + "\n");
+          ' "stage/${spec}/ARTIFACT.json"
+          tar -czf "${spec}.tgz" -C stage "${spec}"
+          echo "   制品内容（前 10 项）："
+          tar -tzf "${spec}.tgz" | sed -n '1,10p'
+          sha256sum "${spec}.tgz" | tee "${spec}.sha256"
+          echo "ARTIFACT=${spec}.tgz" >> "$GITHUB_ENV"
+
+      - name: Verify ARTIFACT.json commit
+        env:
+          SHA: ${{ github.sha }}
+          ARTIFACT: ${{ env.ARTIFACT }}
+        run: |
+          set -euo pipefail
+          got=$(tar -xzOf "${ARTIFACT}" --wildcards '*/ARTIFACT.json' | node -e '
+            let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).commit))')
+          test "${got}" = "${SHA}"
+          echo "ARTIFACT.json commit=${got} 已校验"
+
+      - name: Summary
+        env:
+          ARTIFACT: ${{ env.ARTIFACT }}
+          SHA: ${{ github.sha }}
+        run: |
+          {
+            echo "## Gateway 公开构件"
+            echo ""
+            echo "- 构件：\`${ARTIFACT}\`"
+            echo "- 提交：\`${SHA}\`"
+            echo "- 部署：**不部署**。生产由私有主仓 \`gw_deploy.py --from-artifact\` 消费。"
+            echo ""
+            echo '```'
+            cat "${ARTIFACT}.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gateway-public-${{ github.sha }}
+          path: |
+            gateway-*.tgz
+            gateway-*.sha256
+          retention-days: 30
