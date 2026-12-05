@@ -113,7 +113,7 @@ jobs:
             echo "- 部署：**不部署**。生产由私有主仓 \`gw_deploy.py --from-artifact\` 消费。"
             echo ""
             echo '```'
-            cat "${ARTIFACT}.sha256"
+            cat "${ARTIFACT%.tgz}.sha256"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
